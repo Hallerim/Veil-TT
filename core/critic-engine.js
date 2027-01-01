@@ -67,7 +67,10 @@ export function buildPostGenerationCriticProbes({
     if (innerEvents.length > 0) {
         blocks.push(
             '<PREVIOUS_USER_INNER_THOUGHTS>\n' +
-                innerEvents.map((e) => `[${e.id}] ${sanitizeForXmlContainer(e.text)}`).join('\n') +
+                innerEvents.map((e) => {
+                    const source = Number.isInteger(e.messageIndex) ? `[#${e.messageIndex}]` : '';
+                    return `${source}[${e.id}] ${sanitizeForXmlContainer(e.text)}`;
+                }).join('\n') +
                 '\n</PREVIOUS_USER_INNER_THOUGHTS>',
         );
     }

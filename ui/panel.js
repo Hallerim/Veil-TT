@@ -765,6 +765,11 @@ export function createVeilUI(controller) {
         const chars = ledger?.characters || [];
         const facts = ledger?.facts || [];
         const readOnly = state.ledgerLoadState === 'LOAD_FAILED' && !state.isDemoSandbox;
+        const mergeableChars = chars.filter((ch) => !ch.isPlayer);
+        const mergeDisabled = readOnly || mergeableChars.length < 2;
+        const mergeOptions = mergeableChars.map((ch) =>
+            `<option value="${escHtml(ch.id)}">${escHtml(ch.name)}${ch.aliases?.length ? `（${escHtml(ch.aliases.slice(0, 2).join('、'))}）` : ''}</option>`
+        ).join('');
 
         const readOnlyBanner = readOnly
             ? `<div class="veil-alert-item" style="display:flex;justify-content:space-between;align-items:center;">
@@ -868,7 +873,7 @@ export function createVeilUI(controller) {
                         <button type="button" class="veil-btn" id="veil_export_json">导出备份</button>
                         <button type="button" class="veil-btn" id="veil_import_btn" ${readOnly ? 'disabled' : ''}>导入备份</button>
                         <input type="file" id="veil_import_file" accept=".json,application/json" style="display:none;" />
-                        ${state.canUndoLedger ? '<button type="button" class="veil-btn primary" id="veil_undo_ledger">撤销上次清空/导入</button>' : ''}
+                        ${state.canUndoLedger ? '<button type="button" class="veil-btn primary" id="veil_undo_ledger">撤销上次账本操作</button>' : ''}
                         <button type="button" class="veil-btn danger" id="veil_clear_ledger" ${readOnly ? 'disabled' : ''}>${pendingConfirmAction === 'clear_ledger' ? '确认清空？' : '清空当前'}</button>
                     </div>
                 </div>
@@ -896,6 +901,20 @@ export function createVeilUI(controller) {
                         <input class="veil-input" id="veil_new_char_alias" placeholder="例如：福尔摩斯, 调查官" ${readOnly ? 'disabled' : ''} />
                     </div>
                     <button type="button" class="veil-btn primary" id="veil_add_char_btn" ${readOnly ? 'disabled' : ''}>添加人物</button>
+                    <h4>合并重复角色</h4>
+                    <div class="veil-field">
+                        <label for="veil_merge_primary">保留角色</label>
+                        <select class="veil-select" id="veil_merge_primary" ${mergeDisabled ? 'disabled' : ''}>
+                            <option value="">选择要保留的角色</option>${mergeOptions}
+                        </select>
+                    </div>
+                    <div class="veil-field">
+                        <label for="veil_merge_duplicate">并入上方角色</label>
+                        <select class="veil-select" id="veil_merge_duplicate" ${mergeDisabled ? 'disabled' : ''}>
+                            <option value="">选择要并入的角色</option>${mergeOptions}
+                        </select>
+                    </div>
+                    <button type="button" class="veil-btn primary" id="veil_merge_char_btn" disabled>合并角色</button>
                 </div>
 
                 <div class="veil-box">
@@ -997,6 +1016,30 @@ export function createVeilUI(controller) {
             await controller.addCharacter(name, aliases);
             refresh(true);
         });
+
+        const mergePrimary = container.querySelector('#veil_merge_primary');
+        const mergeDuplicate = container.querySelector('#veil_merge_duplicate');
+        const mergeButton = container.querySelector('#veil_merge_char_btn');
+        if (mergePrimary && mergeDuplicate && mergeButton) {
+            const updateMergeButton = () => {
+                mergeButton.disabled = mergeDisabled || !mergePrimary.value || !mergeDuplicate.value ||
+                    mergePrimary.value === mergeDuplicate.value;
+            };
+            updateMergeButton();
+            mergePrimary.addEventListener('change', updateMergeButton);
+            mergeDuplicate.addEventListener('change', updateMergeButton);
+            mergeButton.addEventListener('click', async () => {
+                if (mergeButton.disabled) return;
+                mergeButton.disabled = true;
+                try {
+                    await controller.mergeCharacters(mergePrimary.value, mergeDuplicate.value);
+                    refresh(true);
+                } catch (err) {
+                    alert(err?.message || err);
+                    refresh(true);
+                }
+            });
+        }
 
         container.querySelector('#veil_add_fact_btn')?.addEventListener('click', async () => {
             const title = container.querySelector('#veil_new_fact_title')?.value?.trim();
@@ -1638,6 +1681,15 @@ export function createVeilUI(controller) {
                     </div>
                 </div>
 
+                <div class="veil-field">
+                    <label for="veil_set_projection_tone">认知边界注入语气</label>
+                    <select class="veil-select" id="veil_set_projection_tone">
+                        <option value="gentle" ${s.projectionTone === 'gentle' ? 'selected' : ''}>柔和 · 自然演绎</option>
+                        <option value="standard" ${(s.projectionTone || 'standard') === 'standard' ? 'selected' : ''}>标准 · 客观边界</option>
+                        <option value="strict" ${s.projectionTone === 'strict' ? 'selected' : ''}>严格 · 禁止越权暗示</option>
+                    </select>
+                </div>
+
                 <div style="display:flex;flex-wrap:wrap;gap:14px;margin:10px 0;">
                     <label><input type="checkbox" id="veil_chk_enabled" ${s.enabled ? 'checked' : ''} /> 启用 Veil</label>
                     <label><input type="checkbox" id="veil_chk_auto" ${s.enableAutoDiscovery !== false ? 'checked' : ''} /> 全自动反全知（自动发现人物与私密事件）</label>
@@ -1683,6 +1735,7 @@ export function createVeilUI(controller) {
                     enableAutoDiscovery: Boolean(container.querySelector('#veil_chk_auto')?.checked),
                     shadowMode: Boolean(container.querySelector('#veil_chk_shadow')?.checked),
                     enableEpistemicProjection: Boolean(container.querySelector('#veil_chk_proj')?.checked),
+                    projectionTone: container.querySelector('#veil_set_projection_tone')?.value || 'standard',
                     enablePostCritic: Boolean(container.querySelector('#veil_chk_critic')?.checked),
                     enableAssistantIngestion: Boolean(container.querySelector('#veil_chk_ai_ingest')?.checked),
                     enableWorldInfoAugment: Boolean(container.querySelector('#veil_chk_wi')?.checked),

@@ -374,7 +374,7 @@ async function initOnce() {
     if (disposed) return;
     if (!et?.WORLD_INFO_ACTIVATED) void bindTTWorldInfoAudit();
     ui.refresh();
-    console.info(`[Veil-TT] Initialized successfully (v1.1.2, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
+    console.info(`[Veil-TT] Initialized successfully (v1.2.0, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
 }
 
 function disposeVeil() {

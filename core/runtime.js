@@ -30,6 +30,8 @@ import {
     buildAutoSecretProbes,
     evaluateAutoEntityVerifications,
     evaluateAutoSecretDetections,
+    equivalentCharacterNames,
+    normalizeCharacterName,
     proposeEntityCandidates,
 } from './auto-discovery.js';
 import {
@@ -85,6 +87,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     const notifyUser = host.notifyUser || (() => {});
 
     let settings = { ...DEFAULT_SETTINGS };
+    const buildProjection = (ledger, options) => buildEpistemicProjection(ledger, { ...options, tone: settings.projectionTone });
+    const normalizeProjectionTone = (tone) => ['gentle', 'standard', 'strict'].includes(tone) ? tone : DEFAULT_SETTINGS.projectionTone;
     let secretApiKeys = '';
     let settingsWrite = Promise.resolve();
     let usingTTStore = false;
@@ -229,18 +233,34 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         return rules;
     }
 
-    function getPreviousUserEvents(chatArr, beforeIndex = chatArr.length) {
-        for (let i = beforeIndex - 1; i >= 0; i -= 1) {
+    function getRecentUserInnerEvents(chatArr, beforeIndex = chatArr.length) {
+        const innerEvents = [];
+        const seen = new Set();
+        let userMessages = 0;
+        let remainingChars = 900;
+        for (let i = beforeIndex - 1; i >= 0 && userMessages < 3; i -= 1) {
             const msg = chatArr[i];
             if (!msg?.is_user || msg.is_system) continue;
-            return segmentEvents(msg.mes ?? msg.content ?? '', { speaker: msg.name || 'Player', isUser: true });
+            userMessages += 1;
+            const events = segmentEvents(msg.mes ?? msg.content ?? '', {
+                speaker: msg.name || 'Player', isUser: true, sample: false,
+            });
+            for (const event of events.reverse()) {
+                if (event.channel !== 'inner') continue;
+                const text = event.text.replace(/\s+/g, ' ').trim();
+                if (!text || seen.has(text)) continue;
+                seen.add(text);
+                innerEvents.push({ ...event, messageIndex: i, text: text.slice(0, remainingChars) });
+                remainingChars -= innerEvents.at(-1).text.length;
+                if (innerEvents.length >= 6 || remainingChars <= 0) return innerEvents;
+            }
         }
-        return [];
+        return innerEvents;
     }
 
-    function extractRecentAmbientConstraints(chatArr = [], latestEvents = [], sceneSummary = null) {
+    function extractRecentAmbientConstraints(chatArr = [], latestEvents = [], sceneSummary = null, recentInnerEvents = null) {
         const hasInner = latestEvents.some((e) => e.channel === 'inner') ||
-            getPreviousUserEvents(chatArr).some((e) => e.channel === 'inner');
+            (recentInnerEvents ?? getRecentUserInnerEvents(chatArr)).length > 0;
 
         const recentMwTexts = [];
         for (const msg of (chatArr || []).slice(-3)) {
@@ -290,144 +310,166 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         });
     }
 
-    /**
-     * 实时同步 MVU 人物外号/表层姓名/当前伪装到账本，并自动合并外号分裂出的重复自动角色（防左右脑互搏！）
-     */
-    function syncMvuAliasesIntoLedger(workLedger, mvuDir) {
-        if (!workLedger || !mvuDir?.available || !Array.isArray(mvuDir.characters) || mvuDir.characters.length === 0) {
-            return false;
+    function mergeDuplicateCharInto(workLedger, primary, dup) {
+        if (!primary || !dup || primary.id === dup.id || primary.isPlayer || dup.isPlayer) return false;
+        const aliasSet = new Set([
+            ...(Array.isArray(primary.aliases) ? primary.aliases : []),
+            dup.name,
+            ...(Array.isArray(dup.aliases) ? dup.aliases : []),
+        ]);
+        aliasSet.delete(primary.name);
+        primary.aliases = [...aliasSet].filter(Boolean);
+        if (Number(dup.lastActiveTurn) > Number(primary.lastActiveTurn ?? -1)) primary.lastActiveTurn = dup.lastActiveTurn;
+        if (primary.autoDiscovered && dup.discoveredByMvu) primary.discoveredByMvu = true;
+        const movePresence = (bucket, preferSource = () => false) => {
+            if (!bucket || !Object.hasOwn(bucket, dup.id)) return;
+            if (!Object.hasOwn(bucket, primary.id) || preferSource(bucket[dup.id], bucket[primary.id])) {
+                bucket[primary.id] = bucket[dup.id];
+            }
+            delete bucket[dup.id];
+        };
+        const preferOverride = (source, target) => Boolean(source?.locked) !== Boolean(target?.locked)
+            ? Boolean(source?.locked)
+            : Number(source?.updatedAt || 0) > Number(target?.updatedAt || 0);
+        movePresence(workLedger.manualPresenceOverrides, preferOverride);
+        const checkpointPresence = workLedger.checkpoint?.presentMap;
+        const verified = workLedger.checkpoint?.verifiedPresenceIds;
+        const verifiedAtCheckpoint = (ch) => !ch.autoDiscovered || (Array.isArray(verified)
+            ? verified.includes(ch.id)
+            : Object.hasOwn(checkpointPresence || {}, ch.id) &&
+                Boolean(checkpointPresence[ch.id]) !== Boolean(ch.initialPresent ?? ch.present));
+        movePresence(checkpointPresence, () => verifiedAtCheckpoint(dup) && !verifiedAtCheckpoint(primary));
+        if (Array.isArray(verified) && verified.includes(dup.id)) {
+            workLedger.checkpoint.verifiedPresenceIds = [...new Set(verified.map((id) => id === dup.id ? primary.id : id))];
         }
-        let changed = false;
-        const chars = workLedger.characters || [];
+        primary.initialPresent ??= primary.present;
+        primary.initialPresent ||= Boolean(dup.initialPresent ?? dup.present);
 
-        const mergeDuplicateCharInto = (primary, dup) => {
-            if (!primary || !dup || primary.id === dup.id) return;
-            const aliasSet = new Set([
-                ...(Array.isArray(primary.aliases) ? primary.aliases : []),
-                dup.name,
-                ...(Array.isArray(dup.aliases) ? dup.aliases : []),
-            ]);
-            aliasSet.delete(primary.name);
-            primary.aliases = [...aliasSet].filter(Boolean).slice(0, 10);
-            const movePresence = (bucket, preferSource = () => false) => {
-                if (!bucket || !Object.hasOwn(bucket, dup.id)) return;
-                if (!Object.hasOwn(bucket, primary.id) || preferSource(bucket[dup.id], bucket[primary.id])) {
-                    bucket[primary.id] = bucket[dup.id];
-                }
-                delete bucket[dup.id];
+        // 将分身已有的认知记录无损合并给主角色（仅在主角色尚无更强认知时）
+        const moveBeliefs = (bucket) => {
+            if (!bucket || typeof bucket !== 'object') return;
+            const preferBelief = (source, target) => {
+                const deeperClue = Number(source.maxClueLevel ?? -1) > Number(target.maxClueLevel ?? -1);
+                return !target.locked && (source.locked || (!target.knowsTruth && (source.knowsTruth || deeperClue)));
             };
-            const preferOverride = (source, target) => Boolean(source?.locked) !== Boolean(target?.locked)
-                ? Boolean(source?.locked)
-                : Number(source?.updatedAt || 0) > Number(target?.updatedAt || 0);
-            movePresence(workLedger.manualPresenceOverrides, preferOverride);
-            const checkpointPresence = workLedger.checkpoint?.presentMap;
-            const verified = workLedger.checkpoint?.verifiedPresenceIds;
-            const verifiedAtCheckpoint = (ch) => !ch.autoDiscovered || (Array.isArray(verified)
-                ? verified.includes(ch.id)
-                : Object.hasOwn(checkpointPresence || {}, ch.id) &&
-                    Boolean(checkpointPresence[ch.id]) !== Boolean(ch.initialPresent ?? ch.present));
-            movePresence(checkpointPresence, () => verifiedAtCheckpoint(dup) && !verifiedAtCheckpoint(primary));
-            if (Array.isArray(verified) && verified.includes(dup.id)) {
-                workLedger.checkpoint.verifiedPresenceIds = [...new Set(verified.map((id) => id === dup.id ? primary.id : id))];
-            }
-            primary.initialPresent ??= primary.present;
-            primary.initialPresent ||= Boolean(dup.initialPresent ?? dup.present);
-
-            // 将分身已有的认知记录无损合并给主角色（仅在主角色尚无更强认知时）
-            const moveBeliefs = (bucket) => {
-                if (!bucket || typeof bucket !== 'object') return;
-                const preferBelief = (source, target) => {
-                    const deeperClue = Number(source.maxClueLevel ?? -1) > Number(target.maxClueLevel ?? -1);
-                    return !target.locked && (source.locked || (!target.knowsTruth && (source.knowsTruth || deeperClue)));
-                };
-                const preferSource = bucket === workLedger.manualOverrides ? preferOverride : preferBelief;
-                for (const key of Object.keys(bucket)) {
-                    if (!key.startsWith(`${dup.id}::`)) continue;
-                    const factId = key.slice(dup.id.length + 2);
-                    const targetKey = `${primary.id}::${factId}`;
-                    const source = bucket[key];
-                    const target = bucket[targetKey];
-                    if (!target || preferSource(source, target)) {
-                        bucket[targetKey] = source;
-                    }
-                    delete bucket[key];
+            const preferSource = bucket === workLedger.manualOverrides ? preferOverride : preferBelief;
+            for (const key of Object.keys(bucket)) {
+                if (!key.startsWith(`${dup.id}::`)) continue;
+                const factId = key.slice(dup.id.length + 2);
+                const targetKey = `${primary.id}::${factId}`;
+                const source = bucket[key];
+                const target = bucket[targetKey];
+                if (!target || preferSource(source, target)) {
+                    bucket[targetKey] = source;
                 }
-            };
-            for (const bucket of [workLedger.initialBeliefs, workLedger.beliefs, workLedger.manualOverrides, workLedger.checkpoint?.beliefs]) {
-                moveBeliefs(bucket);
-            }
-            for (const delta of Object.values(workLedger.nodeDeltas || {})) {
-                movePresence(delta?.presenceUpdates);
-                moveBeliefs(delta?.beliefUpdates);
-                for (const change of delta?.changes || []) {
-                    if (change.charId === dup.id) Object.assign(change, { charId: primary.id, charName: primary.name });
-                }
+                delete bucket[key];
             }
         };
-
-        const nameKey = (name) => String(name || '').trim().toLowerCase();
-        const rosterNames = new Set(mvuDir.characters.map((c) => nameKey(c.name)));
-        const reverseClaims = new Map(chars.map((ch) => [
-            ch.id, new Set((ch.aliases || []).map(nameKey).filter((key) => rosterNames.has(key))),
-        ]));
-        const aliasOwners = new Map();
-        for (const mc of mvuDir.characters) {
-            for (const key of new Set((mc.aliases || []).map(nameKey))) {
-                aliasOwners.set(key, (aliasOwners.get(key) || 0) + 1);
+        for (const bucket of [workLedger.initialBeliefs, workLedger.beliefs, workLedger.manualOverrides, workLedger.checkpoint?.beliefs]) {
+            moveBeliefs(bucket);
+        }
+        for (const delta of Object.values(workLedger.nodeDeltas || {})) {
+            movePresence(delta?.presenceUpdates);
+            moveBeliefs(delta?.beliefUpdates);
+            for (const change of delta?.changes || []) {
+                if (change.charId === dup.id) Object.assign(change, { charId: primary.id, charName: primary.name });
             }
         }
-        for (const mc of mvuDir.characters) {
-            const canonical = nameKey(mc.name);
-            const aliases = (mc.aliases || []).filter((a) => !rosterNames.has(nameKey(a)) && aliasOwners.get(nameKey(a)) === 1);
-            const mvuAllNames = [mc.name, ...aliases]
-                .map((s) => String(s || '').trim())
-                .filter(Boolean);
-            if (mvuAllNames.length === 0) continue;
-            const mvuLowerSet = new Set(mvuAllNames.map((s) => s.toLowerCase()));
+        workLedger.characters.splice(workLedger.characters.indexOf(dup), 1);
+        return true;
+    }
 
-            const matchedChars = chars.filter((ch) => {
-                if (ch.isPlayer) return false;
-                const key = nameKey(ch.name);
-                const claims = reverseClaims.get(ch.id);
-                return mvuLowerSet.has(key) || (!rosterNames.has(key) && claims?.size === 1 && claims.has(canonical));
-            });
-
-            if (matchedChars.length === 0 || matchedChars.filter((c) => !c.autoDiscovered).length > 1) continue;
-
-            // 优先选本名等于 MVU 主名（或手动创建的）角色作为主记录
-            const primary =
-                matchedChars.find((c) => !c.autoDiscovered) ||
-                matchedChars.find((c) => c.name.toLowerCase() === mc.name.toLowerCase()) ||
-                matchedChars[0];
-
-            // 同步 MVU 的全部外号/表层名/马甲
-            const prevAliases = Array.isArray(primary.aliases) ? primary.aliases : [];
-            const nextAliasSet = new Set(prevAliases);
-            for (const an of mvuAllNames) {
-                if (an.toLowerCase() !== primary.name.toLowerCase()) {
-                    nextAliasSet.add(an);
-                }
+    function syncCharacterIdentities(workLedger, mvuDir) {
+        const chars = workLedger.characters || [];
+        const roster = mvuDir?.available && Array.isArray(mvuDir.characters) ? mvuDir.characters : [];
+        const nameKey = normalizeCharacterName;
+        const names = new Map();
+        const aliases = new Map();
+        const addOwner = (map, label, owner) => {
+            const key = nameKey(label);
+            if (!key) return;
+            if (!map.has(key)) map.set(key, new Set());
+            map.get(key).add(owner);
+        };
+        for (const entry of roster) {
+            addOwner(names, entry.name, entry);
+            for (const alias of entry.aliases || []) addOwner(aliases, alias, entry);
+        }
+        const rosterClaims = (ch) => {
+            const byName = names.get(nameKey(ch.name));
+            if (byName) return byName;
+            const claims = new Set(aliases.get(nameKey(ch.name)));
+            for (const alias of ch.aliases || []) {
+                for (const entry of names.get(nameKey(alias)) || []) claims.add(entry);
             }
-            const nextAliases = [...nextAliasSet].slice(0, 10);
-            if (nextAliases.length !== prevAliases.length) {
-                primary.aliases = nextAliases;
+            return claims;
+        };
+
+        let changed = false;
+        for (const entry of roster) {
+            if (names.get(nameKey(entry.name))?.size !== 1) continue;
+            const entryAliases = (entry.aliases || []).filter((alias) =>
+                !names.has(nameKey(alias)) && aliases.get(nameKey(alias))?.size === 1);
+            const labels = [entry.name, ...entryAliases];
+            const matched = chars.filter((ch) => {
+                const claims = rosterClaims(ch);
+                if (ch.isPlayer || claims.size !== 1 || !claims.has(entry)) return false;
+                return labels.some((label) => equivalentCharacterNames(ch.name, label)) ||
+                    (ch.aliases || []).some((alias) => equivalentCharacterNames(alias, entry.name));
+            });
+            const manual = matched.filter((c) => !c.autoDiscovered);
+            if (matched.length === 0 || manual.length > 1) continue;
+            const ambiguousSpelling = matched.some((ch) => matched.some((other) =>
+                nameKey(ch.name) === nameKey(other.name) && !equivalentCharacterNames(ch.name, other.name)));
+            if (ambiguousSpelling) continue;
+
+            const primary = manual[0] || matched.find((c) => c.name === entry.name) ||
+                matched.find((c) => equivalentCharacterNames(c.name, entry.name)) || matched[0];
+            const nextAliases = new Set(primary.aliases || []);
+            for (const label of labels) {
+                if (label !== primary.name && nextAliases.size < 10) nextAliases.add(label);
+            }
+            if (nextAliases.size !== (primary.aliases || []).length) {
+                primary.aliases = [...nextAliases];
                 changed = true;
             }
-            if (!primary.discoveredByMvu && primary.autoDiscovered) {
+            if (primary.autoDiscovered && !primary.discoveredByMvu) {
                 primary.discoveredByMvu = true;
                 changed = true;
             }
-
-            // 合并所有因外号/马甲分裂出的自动分身角色
-            for (const other of matchedChars) {
-                if (other.id === primary.id || !other.autoDiscovered) continue;
-                mergeDuplicateCharInto(primary, other);
-                const idx = chars.indexOf(other);
-                if (idx >= 0) chars.splice(idx, 1);
-                changed = true;
+            for (const other of matched) {
+                if (other !== primary && other.autoDiscovered) changed = mergeDuplicateCharInto(workLedger, primary, other) || changed;
             }
         }
 
+        // 无权威名录时，只归并全名繁简等价，或自动记录命中唯一别名的情况。
+        // 同一比较键下存在互不等价的字形、多个手动记录或玩家时，保留整组。
+        const byName = new Map();
+        const byAlias = new Map();
+        for (const ch of chars) {
+            addOwner(byName, ch.name, ch);
+            for (const alias of ch.aliases || []) addOwner(byAlias, alias, ch);
+        }
+        for (const [key, group] of byName) {
+            const matched = [...group].filter((ch) => chars.includes(ch));
+            if (matched.length === 0 || matched.some((ch) => ch.isPlayer || rosterClaims(ch).size > 0)) continue;
+            if (!matched.every((ch) => matched.every((other) => equivalentCharacterNames(ch.name, other.name)))) continue;
+            const aliasOwners = [...(byAlias.get(key) || [])].filter((ch) =>
+                chars.includes(ch) && !group.has(ch));
+            if (aliasOwners.length > 1) continue;
+            const owner = aliasOwners[0];
+            if (owner && (owner.isPlayer || rosterClaims(owner).size > 0 ||
+                [...(byAlias.get(nameKey(owner.name)) || [])].some((ch) => ch !== owner) ||
+                matched.some((ch) => (ch.aliases || []).some((alias) =>
+                    [...(byName.get(nameKey(alias)) || [])].some((other) => other !== ch && other !== owner))))) continue;
+            const primary = owner || matched.find((ch) => !ch.autoDiscovered) || matched[0];
+            if (matched.some((ch) => ch !== primary && !ch.autoDiscovered)) continue;
+            for (const other of matched) {
+                if (other === primary) continue;
+                if (owner && !owner.aliases.some((alias) => equivalentCharacterNames(alias, other.name))) continue;
+                changed = mergeDuplicateCharInto(workLedger, primary, other) || changed;
+            }
+        }
         return changed;
     }
 
@@ -595,7 +637,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         const { apiKeys: legacyValue, ...config } = saved && typeof saved === 'object' ? saved : {};
         const legacySecret = typeof legacyValue === 'string' ? legacyValue.trim() : '';
-        settings = { ...DEFAULT_SETTINGS, ...config };
+        settings = { ...DEFAULT_SETTINGS, ...config, projectionTone: normalizeProjectionTone(config.projectionTone) };
         try {
             const record = await store.getSecretRecord('api_keys');
             secretApiKeys = record?.secret ?? legacySecret;
@@ -733,7 +775,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 loaded = res.status === 'ok' ? migrateLedgerToV2(res.value, targetChatId) : createEmptyEpistemicLedger(targetChatId);
                 loaded.chatId = targetChatId;
                 syncLedgerWithChat(loaded, getChatArray());
-                lastProjection = buildEpistemicProjection(loaded);
+                lastProjection = buildProjection(loaded);
             } catch {
                 error = '当前聊天账本格式无效，已锁定只读防止覆盖存档';
             }
@@ -767,16 +809,16 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
      * 统一版本化替换当前账本（清空/导入均走此入口，取消旧任务并递增版本，彻底消灭 P0-H / R35！）
      */
     async function replaceActiveLedger(nextLedger, options = {}) {
-        if (ledgerLoadState === 'LOADING' || (!isDemoSandbox && getChatId() !== currentChatId)) {
+        if (!isDemoSandbox && (ledgerLoadState === 'LOADING' || getChatId() !== currentChatId)) {
             throw new Error('正在切换聊天账本，请稍后重试');
         }
-        if (ledgerLoadState === 'LOAD_FAILED' && !options.allowFromFailed) {
+        if (!isDemoSandbox && ledgerLoadState === 'LOAD_FAILED' && !options.allowFromFailed) {
             throw new Error('当前账本处于读取失败只读保护态，请先点击“重试加载”避免覆盖磁盘旧档');
         }
         const prepared = structuredClone(nextLedger);
         prepared.chatId = isDemoSandbox ? 'demo_sandbox' : currentChatId;
         syncLedgerWithChat(prepared, getChatArray());
-        const projection = buildEpistemicProjection(prepared);
+        const projection = buildProjection(prepared);
         sessionEpoch += 1;
         cancelAllInFlightTasks();
 
@@ -799,10 +841,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         );
         bus.resetForChat(currentChatId, currentLedger);
 
-        if (!isDemoSandbox) {
-            await enqueuePersistLedger(currentChatId, currentLedger, myRev);
-        }
+        const persisted = !isDemoSandbox ? await enqueuePersistLedger(currentChatId, currentLedger, myRev) : { ok: true };
         notifyUI();
+        return persisted;
     }
 
     function isTaskValid(token) {
@@ -979,6 +1020,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 : mvuDir?.available
                   ? ['MVU']
                   : [];
+            if (syncCharacterIdentities(workLedger, mvuDir)) {
+                syncLedgerWithChat(workLedger, chatArr);
+                await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
+                if (!isPreCurrent()) return { skipped: true, reason: 'stale_after_identity_persist' };
+                bus.update({ ledger: workLedger });
+            }
             const mvuSnap = enrichMvuSnapshotWithLocations(extractMvuFn(chatArr), mvuDir, workLedger.characters);
             const framed = buildDecisionContext({
                 chat: chatArr,
@@ -1079,7 +1126,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             if (!result.ok) {
                 applyWorldInfoAugmentInjection('');
                 lastError = result.error || '判别失败';
-                lastProjection = buildEpistemicProjection(workLedger, {
+                lastProjection = buildProjection(workLedger, {
                     worldInfoIsolationRules: lastWiAudit?.nodeKey === latestNodeKey ? buildSanitizedWorldInfoIsolationRules(lastWiAudit, workLedger) : [],
                 });
                 applyEpistemicPromptInjection(!settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '');
@@ -1152,18 +1199,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     { chatArr },
                 );
 
-                const aliasMerged = syncMvuAliasesIntoLedger(workLedger, mvuDir);
-                if (commitRes.committed || entityChanged || aliasMerged) {
+                if (entityChanged) syncCharacterIdentities(workLedger, mvuDir);
+                if (commitRes.committed || entityChanged) {
                     syncLedgerWithChat(workLedger, chatArr);
                     await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
                     if (!isPreCurrent()) return { skipped: true, reason: 'stale_after_persist' };
                 }
-            }
-
-            if (!shouldIngestUser && syncMvuAliasesIntoLedger(workLedger, mvuDir)) {
-                syncLedgerWithChat(workLedger, chatArr);
-                await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
-                if (!isPreCurrent()) return { skipped: true, reason: 'stale_after_persist' };
             }
 
             // 物理认知投影注入（含零配置内心独白、平行场景、现实层与上一刷 L3 越权自动纠偏闭环）
@@ -1187,7 +1228,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             lastProjectionSwipeRules = activeSwipeRules;
             const wiIsolationRules = lastWiAudit?.nodeKey === latestNodeKey
                 ? buildSanitizedWorldInfoIsolationRules(lastWiAudit, workLedger) : [];
-            lastProjection = buildEpistemicProjection(workLedger, {
+            lastProjection = buildProjection(workLedger, {
                 ambientConstraints: ambient,
                 swipeCorrectionRules: activeSwipeRules,
                 worldInfoIsolationRules: wiIsolationRules,
@@ -1345,10 +1386,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     })),
                 };
 
-                const recentUserEvents = getPreviousUserEvents(chatArr, latestIdx);
+                const recentUserEvents = getRecentUserInnerEvents(chatArr, latestIdx);
 
                 // 提取最近两条前置消息中的 <meanwhile> 供零配置平行视口穿帮审计
-                const prevAmbient = extractRecentAmbientConstraints(chatArr.slice(0, latestIdx), recentUserEvents);
+                const prevAmbient = extractRecentAmbientConstraints(chatArr.slice(0, latestIdx), [], null, recentUserEvents);
 
                 // 精审模型支持独立选用 gemini-decision-2（未填则沿用主模型）
                 const criticModel = String(settings.criticModel || settings.model || 'gemini-decision-1').trim();
@@ -1631,13 +1672,13 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             { chatArr },
                         );
 
-                        const aliasMerged = syncMvuAliasesIntoLedger(workLedger, aiMvuDir);
+                        const aliasMerged = syncCharacterIdentities(workLedger, aiMvuDir);
                         if (commitRes.committed || aiEntityChanged || aliasMerged) {
                             const liveNowChat = getChatArray();
                             const replayChat = Array.isArray(liveNowChat) && liveNowChat.length >= chatArr.length ? liveNowChat : chatArr;
                             syncLedgerWithChat(workLedger, replayChat);
                             const postAmbient = extractRecentAmbientConstraints(replayChat, framedAi.events, aiSceneSummary);
-                            lastProjection = buildEpistemicProjection(workLedger, { ambientConstraints: postAmbient });
+                            lastProjection = buildProjection(workLedger, { ambientConstraints: postAmbient });
                             await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
                             if (!isTaskValid(taskToken) || myTaskId !== postGenTaskId) {
                                 return { skipped: true, reason: 'stale_after_ai_persist' };
@@ -1714,7 +1755,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         const wiIsolationRules = buildSanitizedWorldInfoIsolationRules(lastWiAudit, currentLedger);
         const hadGuard = Boolean(lastProjection?.text && lastProjection.text.includes('<WORLDINFO_ISOLATION_GUARD>'));
         if (wiIsolationRules.length > 0 || hadGuard) {
-            lastProjection = buildEpistemicProjection(currentLedger, {
+            lastProjection = buildProjection(currentLedger, {
                 ambientConstraints: lastProjectionAmbient || {},
                 swipeCorrectionRules: lastProjectionSwipeRules,
                 worldInfoIsolationRules: wiIsolationRules,
@@ -1741,7 +1782,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         for (const key of Object.keys(wiHysteresis)) delete wiHysteresis[key];
         applyWorldInfoAugmentInjection('');
         syncLedgerWithChat(currentLedger, getChatArray());
-        lastProjection = buildEpistemicProjection(currentLedger);
+        lastProjection = buildProjection(currentLedger);
         applyEpistemicPromptInjection(
             settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
         );
@@ -1824,6 +1865,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 const nextOrigin = getOriginSafe(cleanPatch.endpoint !== undefined ? cleanPatch.endpoint : settings.endpoint);
                 if (nextOrigin !== previousOrigin && !Object.hasOwn(cleanPatch, 'customHeadersJson')) cleanPatch.customHeadersJson = '';
                 const nextSettings = { ...settings, ...cleanPatch };
+                nextSettings.projectionTone = normalizeProjectionTone(nextSettings.projectionTone);
                 if (nextSettings.enabled && nextOrigin) {
                     nextSettings.consentAccepted = true;
                     nextSettings.consentEndpointOrigin = nextOrigin;
@@ -1920,7 +1962,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             }
             demoLedger = createDemoMysteryPreset('demo_sandbox');
             currentLedger = demoLedger;
-            lastProjection = buildEpistemicProjection(currentLedger);
+            lastProjection = buildProjection(currentLedger);
             clearAllPromptInjections();
             notifyUI();
         },
@@ -1935,7 +1977,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             savedRealLedgerRef = null;
             demoLedger = null;
             syncLedgerWithChat(currentLedger, getChatArray());
-            lastProjection = buildEpistemicProjection(currentLedger);
+            lastProjection = buildProjection(currentLedger);
             applyEpistemicPromptInjection(
                 settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
             );
@@ -2013,12 +2055,24 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 present: true,
                 initialPresent: true,
             });
-            lastProjection = buildEpistemicProjection(currentLedger);
+            lastProjection = buildProjection(currentLedger);
             if (!isDemoSandbox) {
                 await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
                 bus.update({ ledger: currentLedger });
             }
             notifyUI();
+        },
+
+        async mergeCharacters(primaryId, duplicateId) {
+            assertLedgerEditable();
+            const nextLedger = structuredClone(currentLedger);
+            const primary = nextLedger.characters.find((c) => c.id === primaryId);
+            const duplicate = nextLedger.characters.find((c) => c.id === duplicateId);
+            if (!mergeDuplicateCharInto(nextLedger, primary, duplicate)) {
+                throw new Error('请选择两条不同的非玩家角色记录');
+            }
+            const persisted = await replaceActiveLedger(nextLedger);
+            if (persisted?.ok === false) throw new Error(persisted.error || '合并结果保存失败');
         },
 
         async removeCharacter(charId) {
@@ -2048,7 +2102,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     if (k.startsWith(`${charId}::`)) delete map[k];
                 }
             }
-            lastProjection = buildEpistemicProjection(currentLedger);
+            lastProjection = buildProjection(currentLedger);
             if (!isDemoSandbox) {
                 await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
                 bus.update({ ledger: currentLedger });
@@ -2064,7 +2118,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 .map((s) => String(s || '').trim())
                 .filter((s) => s.length >= 1 && s.length <= 16 && s.toLowerCase() !== ch.name.toLowerCase());
             ch.aliases = [...new Set(list)].slice(0, 10);
-            lastProjection = buildEpistemicProjection(currentLedger);
+            lastProjection = buildProjection(currentLedger);
             if (!isDemoSandbox) {
                 await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
                 bus.update({ ledger: currentLedger });
@@ -2095,7 +2149,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     updatedAt: Date.now(),
                 };
             }
-            lastProjection = buildEpistemicProjection(currentLedger);
+            lastProjection = buildProjection(currentLedger);
             if (!isDemoSandbox) {
                 await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
                 bus.update({ ledger: currentLedger });
@@ -2124,7 +2178,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             if (!Array.isArray(currentLedger.manualFacts)) currentLedger.manualFacts = [];
             currentLedger.manualFacts.push(fact);
             currentLedger.facts.push(fact);
-            lastProjection = buildEpistemicProjection(currentLedger);
+            lastProjection = buildProjection(currentLedger);
             if (!isDemoSandbox) {
                 await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
                 bus.update({ ledger: currentLedger });
@@ -2149,7 +2203,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     if (k.endsWith(`::${factId}`)) delete map[k];
                 }
             }
-            lastProjection = buildEpistemicProjection(currentLedger);
+            lastProjection = buildProjection(currentLedger);
             if (!isDemoSandbox) {
                 await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
                 bus.update({ ledger: currentLedger });
@@ -2224,7 +2278,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 updatedAt: Date.now(),
             };
             currentLedger.beliefs[key] = structuredClone(next);
-            lastProjection = buildEpistemicProjection(currentLedger);
+            lastProjection = buildProjection(currentLedger);
             if (!isDemoSandbox) {
                 await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
                 bus.update({ ledger: currentLedger });
@@ -2382,8 +2436,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     present: c.id in beforeState.presentMap ? beforeState.presentMap[c.id] : c.present,
                 })),
             };
-            const prevUserEvents = getPreviousUserEvents(chatArr, targetIdx);
-            const prevAmbient = extractRecentAmbientConstraints(chatArr.slice(0, targetIdx), prevUserEvents);
+            const prevUserEvents = getRecentUserInnerEvents(chatArr, targetIdx);
+            const prevAmbient = extractRecentAmbientConstraints(chatArr.slice(0, targetIdx), [], null, prevUserEvents);
             const criticModel = String(settings.criticModel || settings.model || 'gemini-decision-1').trim();
             const criticTimeout = Math.max(Number(settings.criticTimeoutMs) || 22000, /decision-2/i.test(criticModel) ? 25000 : 15000);
 

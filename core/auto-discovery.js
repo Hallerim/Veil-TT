@@ -11,6 +11,42 @@ import { shortHash } from './store.js';
 import { cleanMessageText } from './context-framer.js';
 import { normalizeFact } from './knowledge-policy.js';
 
+// 比较键只用于匹配，显示名与别名保留原文。
+const TRADITIONAL_NAME_CHARS = new Map(
+    `
+    瑪玛 麗丽 亞亚 爾尔 凱凯 薩萨 蘭兰 潔洁 華华 國国 風风 雲云 龍龙 鳳凤 劍剑 靈灵 聖圣 戰战 鐵铁 銀银
+    鐘钟 陳陈 趙赵 孫孙 張张 劉刘 楊杨 黃黄 吳吴 鄭郑 謝谢 葉叶 蘇苏 盧卢 蕭萧 關关 陸陆 馬马 許许 鄧邓
+    韓韩 馮冯 羅罗 韋韦 喬乔 歐欧 陽阳 東东 長长 門门 開开 見见 貝贝 車车 鳥鸟 魚鱼 麥麦 齊齐 齒齿 澤泽
+    淵渊 嵐岚 塵尘 夢梦 遙遥 寧宁 靜静 櫻樱 蓮莲 藍蓝 紅红 綠绿 愛爱 義义 禮礼 樂乐 書书 畫画 詩诗 韻韵
+    語语 軒轩 輝辉 曉晓 霧雾 電电 陰阴 俠侠 師师 爺爷 將将 軍军 帥帅 衛卫 醫医 藥药 館馆 閣阁 樓楼 宮宫
+    鎮镇 島岛 寶宝 環环 鏡镜 燈灯 燭烛 陣阵 訣诀 錄录 記记 傳传 說说 話话 聲声 淚泪 嘆叹 驚惊 憂忧 懼惧
+    覺觉 飛飞 躍跃 來来 歸归 還还 離离 別别 滅灭 絕绝 無无 盡尽 極极 巔巅 獄狱 紀纪 歲岁 時时 間间 點点
+    線线 體体 與与 為为 於于 從从 對对 讓让 給给 這这 裡里 裏里 後后 發发 髮发 復复 複复 變变 轉转 換换
+    動动 進进 啟启 閉闭 斷断 續续 連连 總总 結结 實实 虛虚 惡恶 醜丑 強强 舊旧 遠远 內内 邊边 頭头 腦脑
+    腳脚 鬚须 鱗鳞 絲丝 繩绳 鏈链 鎖锁 鑰钥 牆墙 頂顶 階阶 橋桥 園园 灣湾 峽峡 嶺岭 嶽岳 巖岩 礦矿 銅铜
+    錫锡 鉛铅 鋼钢 鑽钻 幹干 種种 穀谷 麵面 釀酿 湯汤 煙烟 燼烬 剛刚 頓顿 緊紧 緩缓 頃顷 奧奥 維维 鍾钟
+    圖图 庫库 譚谭 聶聂 駱骆 曠旷 斕斓 懷怀 慶庆 煒炜 榮荣 傑杰 鵬鹏 鶴鹤 鴻鸿 濤涛 瀾澜 當当 鶯莺
+    `.trim().split(/\s+/).map((pair) => [pair[0], pair[1]]),
+);
+const TRADITIONAL_NAME_RE = new RegExp('[' + [...TRADITIONAL_NAME_CHARS.keys()].join('') + ']', 'g');
+
+function foldTraditionalChars(text) {
+    return text.replace(TRADITIONAL_NAME_RE, (ch) => TRADITIONAL_NAME_CHARS.get(ch));
+}
+
+export function normalizeCharacterName(name) {
+    return foldTraditionalChars(String(name || '').trim().toLowerCase());
+}
+
+export function equivalentCharacterNames(left, right) {
+    const a = String(left || '').trim().toLowerCase();
+    const b = String(right || '').trim().toLowerCase();
+    if (!a || normalizeCharacterName(a) !== normalizeCharacterName(b)) return false;
+    // 两个不同的繁体字可能映射到同一个简体字。
+    return !a.split('').some((ch, i) =>
+        ch !== b[i] && TRADITIONAL_NAME_CHARS.has(ch) && TRADITIONAL_NAME_CHARS.has(b[i]));
+}
+
 const NARRATOR_NAMES = new Set([
     'narrator', 'system', 'assistant', 'ai', 'gm', 'dm', 'story', 'bot', 'character', 'unknown',
     '旁白', '系统', '叙事', '叙述者', '主持人', '助手', '剧情',
@@ -20,10 +56,19 @@ const NARRATOR_NAMES = new Set([
 const WORLD_CARD_SUFFIX_RE =
     /(?:prime|rpg|mod|world|simulator|sandbox|chronicle|archive|plus|pro|max|ultra|beta|alpha|v\d+(?:\.\d+)?|模拟器|世界|剧场|剧本|合集|系统|物语|纪元|传说|酒馆|群像|后宫|攻略)$/i;
 
+const TIME_ENTITY_WORDS = [
+    '此刻', '此时', '这时', '那时', '刚才', '刚刚', '现在', '如今', '今天', '今晚', '昨天', '明天', '随后', '接着', '然后', '突然', '忽然', '顿时', '立刻', '马上',
+    '昨晚', '明晚', '昨夜', '今夜', '明夜', '今早', '昨早', '明早', '当晚', '当天', '当日', '次日', '次晨', '翌日', '隔天', '前夜', '后夜',
+    '片刻', '顷刻', '瞬间', '半晌', '许久', '良久', '不久', '一会儿', '稍后', '稍早', '其后', '此后', '此前', '过后', '随即', '旋即', '转眼', '转瞬', '顷刻间', '与此同时',
+    '清晨', '凌晨', '拂晓', '黎明', '上午', '中午', '午后', '下午', '傍晚', '黄昏', '入夜', '深夜', '半夜', '午夜',
+];
+const TIME_SUBJECT_PREFIX_RE = new RegExp('^(?:' +
+    [...TIME_ENTITY_WORDS].sort((a, b) => b.length - a.length).join('|') + ')');
+
 // 常见中文非人名动作主语停用词，防止把代词/时间词/景物词误抓成角色
 const STOP_ENTITY_WORDS = new Set([
     '我们', '你们', '他们', '她们', '它们', '自己', '大家', '众人', '人们', '有人', '无人', '没人', '人人', '某人', '旁人', '他人', '别人', '对方',
-    '此刻', '此时', '这时', '那时', '刚才', '刚刚', '现在', '如今', '今天', '今晚', '昨天', '明天', '随后', '接着', '然后', '突然', '忽然', '顿时', '立刻', '马上',
+    ...TIME_ENTITY_WORDS,
     '这里', '那里', '门外', '门内', '屋内', '室内', '走廊', '大厅', '房间', '窗外', '远处', '眼前', '身旁', '身边', '身后', '面前', '空气', '四周', '周围', '中央', '下方', '上方', '后方', '前方', '尽头', '角落', '地面', '墙皮', '铁皮', '黑夜', '夜风', '寒风', '冷风', '白雾', '雾气', '热气', '阴影', '光柱', '光束', '灯光', '月光', '满月', '黑蛇', '冰海', '寒潮', '铁罐', '麦粥', '夜宵', '电棍', '棉服', '制服', '大衣', '手电', '锅炉',
     '声音', '脚步', '目光', '眼神', '脸色', '表情', '嘴角', '眉头', '心中', '心里', '脑海', '话音', '语气', '神色', '神情', '双手', '左手', '右手', '单手', '手掌', '手指', '双脚', '左脚', '右脚', '双腿', '胳膊', '肩膀', '呼吸', '心跳', '眼眸', '瞳仁', '脊背', '胸口', '鼻尖', '身影', '身形', '视线', '视界', '意识', '神智', '血统', '权柄', '气息', '威压', '动作', '举动', '叮嘱', '香气', '碎发', '麻花辫', '脸颊',
     '湛蓝', '深蓝', '浅蓝', '淡金', '金黄', '银灰', '银白', '雪白', '惨白', '苍白', '漆黑', '乌黑', '猩红', '暗红', '通红', '墨绿', '翠绿', '昏黄',
@@ -75,7 +120,7 @@ const EN_OBJECT_ADDRESSEE_RE =
 function extractPlayerSelfAliases(chat = [], playerName = '') {
     const aliases = new Set();
     if (playerName) {
-        const cleanP = String(playerName).trim().toLowerCase();
+        const cleanP = normalizeCharacterName(playerName);
         if (cleanP) aliases.add(cleanP);
     }
     for (const msg of chat || []) {
@@ -86,15 +131,15 @@ function extractPlayerSelfAliases(chat = [], playerName = '') {
         const idMatch = text.match(/主角(?:身份|姓名|名字|名称)?[:：]\s*([一-龥A-Za-z·]{2,20})/);
         if (idMatch?.[1]) {
             const full = idMatch[1].trim();
-            aliases.add(full.toLowerCase());
+            aliases.add(normalizeCharacterName(full));
             const firstPart = full.split('·')[0];
-            if (firstPart && firstPart.length >= 2) aliases.add(firstPart.toLowerCase());
+            if (firstPart && firstPart.length >= 2) aliases.add(normalizeCharacterName(firstPart));
         }
         // 提取主角昵称（如“喜欢别人亲昵地喊她“塔莎”” / “昵称：塔莎”）
         const nickRe = /(?:昵称|小名|代号|喊她|喊他|叫她|叫他|唤她|唤他)[:：为成]?\s*[“"「『]?([一-龥A-Za-z]{2,8})[”"」』]?/g;
         let nm;
         while ((nm = nickRe.exec(text)) !== null) {
-            if (nm[1]) aliases.add(nm[1].trim().toLowerCase());
+            if (nm[1]) aliases.add(normalizeCharacterName(nm[1]));
         }
     }
     return aliases;
@@ -103,7 +148,7 @@ function extractPlayerSelfAliases(chat = [], playerName = '') {
 function isValidEntityName(name, playerAliases = new Set(), ignoredSet = new Set()) {
     const clean = String(name || '').trim();
     if (!clean || clean.length < 2 || clean.length > 16) return false;
-    const lower = clean.toLowerCase();
+    const lower = normalizeCharacterName(clean);
     if (NARRATOR_NAMES.has(lower)) return false;
     if (playerAliases.has(lower)) return false;
     for (const pa of playerAliases) {
@@ -114,23 +159,12 @@ function isValidEntityName(name, playerAliases = new Set(), ignoredSet = new Set
         if (clean.length < 3 || EN_STOP_WORDS.has(lower)) return false;
         return true;
     }
-    if (STOP_ENTITY_WORDS.has(clean)) return false;
-    if (MODIFIER_NOISE_RE.test(clean)) return false;
+    if (STOP_ENTITY_WORDS.has(lower)) return false;
+    if (MODIFIER_NOISE_RE.test(lower)) return false;
     // 剔除以代词、数词、虚词或明显动作副词开头的伪主语（如“我压”“他轻”“五转剑”“地提醒”）
     if (/^[我你他她它咱俺的了着在把被对向从与和将不没很太更最也又都就还却只才已仍再正地一二三四五六七八九十百千万半带]/.test(clean)) return false;
     if (NON_PERSON_SUFFIX_RE.test(clean)) return false;
     return true;
-}
-
-function isDuplicateOfExisting(name, existingNamesList) {
-    const lower = String(name || '').trim().toLowerCase();
-    for (const ex of existingNamesList) {
-        if (!ex) continue;
-        if (lower === ex) return true;
-        // 拦截“王后亲口”“公爵微笑”等以已有角色名为前缀的伪派生幽灵角色，或“黑天鹅港护士长”与“护士长”重叠
-        if (ex.length >= 2 && (lower.startsWith(ex) || lower.endsWith(ex))) return true;
-    }
-    return false;
 }
 
 function countOccurrences(haystack, needle) {
@@ -159,21 +193,36 @@ export function proposeEntityCandidates({
 }) {
     const ignoredSet = new Set(
         [...(ignoredNames || []), ...(rejectedNames || [])]
-            .map((s) => String(s || '').trim().toLowerCase())
+            .map(normalizeCharacterName)
             .filter(Boolean),
     );
     const playerAliases = extractPlayerSelfAliases(chat, playerName);
     for (const pa of mvuDirectory?.playerAliases || []) {
-        const cleanP = String(pa || '').trim().toLowerCase();
+        const cleanP = normalizeCharacterName(pa);
         if (cleanP) playerAliases.add(cleanP);
     }
 
-    const existingSet = new Set();
-    for (const c of existingCharacters || []) {
-        existingSet.add(String(c.name || '').trim().toLowerCase());
-        for (const a of c.aliases || []) existingSet.add(String(a || '').trim().toLowerCase());
+    const roster = mvuDirectory?.available && Array.isArray(mvuDirectory.characters) ? mvuDirectory.characters : [];
+    const rosterNameCounts = new Map();
+    const rosterAliasCounts = new Map();
+    for (const entry of roster) {
+        const key = normalizeCharacterName(entry?.name);
+        rosterNameCounts.set(key, (rosterNameCounts.get(key) || 0) + 1);
+        for (const alias of new Set((entry?.aliases || []).map(normalizeCharacterName))) {
+            rosterAliasCounts.set(alias, (rosterAliasCounts.get(alias) || 0) + 1);
+        }
     }
-    const existingList = [...existingSet];
+    const exactName = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+    const sameName = (a, b) => exactName(a, b) ||
+        ((rosterNameCounts.get(normalizeCharacterName(a)) || 0) < 2 && equivalentCharacterNames(a, b));
+    const uniqueRosterAliases = (entry) => (entry.aliases || []).filter((alias) => {
+        const key = normalizeCharacterName(alias);
+        return key && !rosterNameCounts.has(key) && rosterAliasCounts.get(key) === 1;
+    });
+    const tracked = existingCharacters || [];
+    const isTracked = (name) => tracked.some((c) => sameName(c.name, name)) ||
+        (!rosterNameCounts.has(normalizeCharacterName(name)) &&
+            tracked.some((c) => (c.aliases || []).some((alias) => sameName(alias, name))));
 
     const recent = (chat || []).slice(-12);
     const cleanedEntries = [];
@@ -183,6 +232,7 @@ export function proposeEntityCandidates({
         cleanedEntries.push({ msg, cleaned });
     }
     const combinedText = cleanedEntries.map((x) => x.cleaned).filter(Boolean).join('\n');
+    const normalizedText = roster.length ? normalizeCharacterName(combinedText) : '';
 
     const candidateScores = new Map();
     const mvuMetaByName = new Map(); // name -> { aliases, location, presentHint }
@@ -190,24 +240,23 @@ export function proposeEntityCandidates({
     const addScore = (name, delta) => {
         const clean = String(name || '').trim();
         if (!isValidEntityName(clean, playerAliases, ignoredSet)) return;
-        if (isDuplicateOfExisting(clean, existingList)) return;
+        if (isTracked(clean)) return;
         candidateScores.set(clean, (candidateScores.get(clean) || 0) + delta);
     };
 
     // 0. MVU 联动零误差人物发现：仅激活近期正文提及或 MVU 明确在当前地点的角色，绝不把未出场的几十个远方角色一次性塞爆热路径！
-    if (mvuDirectory?.available && Array.isArray(mvuDirectory.characters) && mvuDirectory.characters.length > 0) {
-        for (const mc of mvuDirectory.characters) {
+    if (roster.length > 0) {
+        for (const mc of roster) {
             const clean = String(mc?.name || '').trim();
             if (!clean) continue;
-            const lower = clean.toLowerCase();
-            if (ignoredSet.has(lower) || isDuplicateOfExisting(clean, existingList)) continue;
-            if ((mc.aliases || []).some((a) => existingSet.has(String(a || '').trim().toLowerCase()))) continue;
-            if (playerAliases.has(lower)) continue;
+            const key = normalizeCharacterName(clean);
+            if (ignoredSet.has(key) || STOP_ENTITY_WORDS.has(key) || playerAliases.has(key) || isTracked(clean)) continue;
+            const aliases = uniqueRosterAliases(mc);
+            if (aliases.some(isTracked)) continue;
 
-            const nameTokens = [clean, ...(mc.aliases || [])].filter((t) => String(t || '').trim().length >= 1);
-            const mentionedInRecent = nameTokens.some((tok) => {
-                const t = String(tok).trim();
-                return t.length >= 2 ? combinedText.includes(t) : false;
+            const mentionedInRecent = [clean, ...aliases].some((token) => {
+                const key = normalizeCharacterName(token);
+                return key.length >= 2 && normalizedText.includes(key);
             });
             const atCurrentLocation = mc.presentHint === true && !mc.archived;
 
@@ -225,7 +274,7 @@ export function proposeEntityCandidates({
                 const boost = baseBoost + importanceBonus;
                 candidateScores.set(clean, (candidateScores.get(clean) || 0) + boost);
                 mvuMetaByName.set(clean, {
-                    aliases: Array.isArray(mc.aliases) ? mc.aliases : [],
+                    aliases,
                     location: String(mc.location || ''),
                     presentHint: mc.presentHint ?? null,
                 });
@@ -247,31 +296,37 @@ export function proposeEntityCandidates({
             }
         }
         if (!cleaned) continue;
+        const folded = foldTraditionalChars(cleaned);
+        const originalName = (match, candidate) => {
+            const end = match.index + match[0].length;
+            return cleaned.slice(end - candidate.length, end);
+        };
 
         EXPLICIT_SPEAKER_RE.lastIndex = 0;
         let m;
         while ((m = EXPLICIT_SPEAKER_RE.exec(cleaned)) !== null) {
             const cand = m[1] || m[2];
-            if (cand) addScore(cand, 6);
-        }
-
-        CN_SUBJECT_ACTION_RE.lastIndex = 0;
-        while ((m = CN_SUBJECT_ACTION_RE.exec(cleaned)) !== null) {
-            addScore(m[1], 2);
-        }
-
-        CN_DE_ENTITY_RE.lastIndex = 0;
-        while ((m = CN_DE_ENTITY_RE.exec(cleaned)) !== null) {
-            const cand = m[1];
-            if (cand && countOccurrences(combinedText, cand) >= 2) {
-                addScore(cand, 2);
+            if (cand && (m[1] || !/(?:说道|问道|答道|喊道|笑道|低语)$/.test(foldTraditionalChars(cand)))) {
+                addScore(cand, 6);
             }
         }
 
+        CN_SUBJECT_ACTION_RE.lastIndex = 0;
+        while ((m = CN_SUBJECT_ACTION_RE.exec(folded)) !== null) {
+            const timePrefix = TIME_SUBJECT_PREFIX_RE.exec(m[1])?.[0] || '';
+            addScore(originalName(m, m[1]).slice(timePrefix.length), 2);
+        }
+
+        CN_DE_ENTITY_RE.lastIndex = 0;
+        while ((m = CN_DE_ENTITY_RE.exec(folded)) !== null) {
+            const cand = originalName(m, m[1]);
+            if (countOccurrences(combinedText, cand) >= 2) addScore(cand, 2);
+        }
+
         CN_OBJECT_ADDRESSEE_RE.lastIndex = 0;
-        while ((m = CN_OBJECT_ADDRESSEE_RE.exec(cleaned)) !== null) {
+        while ((m = CN_OBJECT_ADDRESSEE_RE.exec(folded)) !== null) {
             const cand = m[1] || m[2];
-            if (cand) addScore(cand, 2);
+            if (cand) addScore(originalName(m, cand), 2);
         }
 
         EN_SUBJECT_ACTION_RE.lastIndex = 0;
@@ -289,36 +344,48 @@ export function proposeEntityCandidates({
         .filter(([, score]) => score >= 2)
         .sort((a, b) => b[1] - a[1]);
 
+    const variantsByKey = new Map();
+    for (const [name] of rawRanked) {
+        const key = normalizeCharacterName(name);
+        if (!variantsByKey.has(key)) variantsByKey.set(key, []);
+        variantsByKey.get(key).push(name);
+    }
+    const ambiguousKeys = new Set([...variantsByKey].filter(([, variants]) =>
+        variants.some((a) => variants.some((b) => !equivalentCharacterNames(a, b))))
+        .map(([key]) => key));
+    const sameCandidateName = (a, b) => exactName(a, b) ||
+        (!ambiguousKeys.has(normalizeCharacterName(a)) && sameName(a, b));
+
     const merged = [];
     for (const [name, score] of rawRanked) {
-        const lower = name.toLowerCase();
-        const existingIdx = merged.findIndex(([exName]) => {
-            const exLower = exName.toLowerCase();
-            return exLower.length >= 2 && (lower.endsWith(exLower) || exLower.endsWith(lower) || lower.startsWith(exLower));
+        const meta = mvuMetaByName.get(name);
+        const match = merged.find((entry) => {
+            if (meta && entry.meta) return sameCandidateName(entry.name, name);
+            if (entry.variants.every((variant) => sameCandidateName(variant, name))) return true;
+            if (entry.meta?.aliases.some((alias) => sameCandidateName(alias, name))) return true;
+            if (meta?.aliases.some((alias) => sameCandidateName(alias, entry.name))) return true;
+            return false;
         });
-        if (existingIdx >= 0) {
-            const [exName, exScore] = merged[existingIdx];
-            // 优先保留 MVU 官方全名，其次保留更简洁核心称呼
-            const exIsMvu = mvuMetaByName.has(exName);
-            const curIsMvu = mvuMetaByName.has(name);
-            const preferred = curIsMvu && !exIsMvu ? name : exIsMvu && !curIsMvu ? exName : name.length < exName.length ? name : exName;
-            merged[existingIdx] = [preferred, exScore + score];
-        } else {
-            merged.push([name, score]);
+        if (!match) {
+            merged.push({ name, score, meta, variants: [name] });
+            continue;
         }
+        if (meta && !match.meta) match.name = name;
+        match.meta ||= meta;
+        match.score += score;
+        match.variants.push(name);
     }
 
     return merged
-        .sort((a, b) => b[1] - a[1])
+        .sort((a, b) => b.score - a.score)
         .slice(0, Math.max(0, Number(maxCandidates) || 4))
-        .map(([name, score]) => {
-            const mvuMeta = mvuMetaByName.get(name);
+        .map(({ name, score, meta: mvuMeta, variants }) => {
             return {
                 id: `auto_c_${shortHash(name).slice(0, 8)}`,
                 name,
                 score,
                 verifiedByMvu: Boolean(mvuMeta),
-                aliases: mvuMeta?.aliases || [],
+                aliases: [...new Set([...(mvuMeta?.aliases || []), ...variants.filter((variant) => variant !== name)])],
                 mvuLocation: mvuMeta?.location || '',
                 mvuPresentHint: mvuMeta?.presentHint ?? null,
             };

@@ -203,7 +203,10 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
         mvuDirectory: options.mvuDirectory || null,
         maxActiveChars: options.maxActiveChars || 12,
     });
-    const facts = (ledger?.facts || []).map((f) => normalizeFact(f));
+    const facts = (ledger?.facts || []).map((f) => ({
+        ...normalizeFact(f),
+        autoDiscovered: f.autoDiscovered === true,
+    }));
     // 即使尚无登记秘密，只要有追踪角色就构建物理在场探针（支撑全自动反全知！）
     if (characters.length === 0) {
         return { questions, probeMap };
@@ -286,6 +289,10 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
 
     for (const fact of facts) {
         if (count >= maxQuestions) break;
+        if (fact.autoDiscovered && allCharacters.every((ch) => {
+            const belief = getBelief(ledger, ch.id, fact.id);
+            return belief.awareness === 'known' && belief.knowsTruth === true;
+        })) continue;
         const qId = `ep_fact_${safeProbeId(fact.id)}`;
         questions[qId] = {
             type: 'choice',
@@ -541,6 +548,12 @@ function sanitizeProjectionText(text) {
     return String(text || '').replace(/<\/?(?:VEIL_CHARACTER_EPISTEMIC_STATE|VEIL_WORLD_INFO_AUGMENT|WORLDINFO_ISOLATION_GUARD|SWIPE_CORRECTION_GUARD)\b[^>]*>/gi, '[tag_escaped]');
 }
 
+const PROJECTION_INTROS = {
+    gentle: '让对话和行动自然流动，按以下视角与认知边界演绎。每位角色只依据自己可见、可知的信息行动，禁止共享其他角色的视角、偷听玩家内心独白或得知平行场景信息。',
+    standard: '以下为本轮场景的客观视角与认知边界约束。演绎时严格遵循各自可见范围，禁止跨角色共享视角、偷听玩家内心独白或跨场景全知。',
+    strict: '严格隔离每位角色的视角与知情范围。任何未授权信息都不得通过台词、影射或行动泄露。严禁共享其他角色的视角、读取玩家内心独白或得知平行场景信息。',
+};
+
 /**
  * 物理认知投影：
  *  - 把在场 NPC 获准知晓的内容编排为干净提示块，绝不反向泄密离场角色或未知真相；
@@ -633,7 +646,7 @@ export function buildEpistemicProjection(ledger, options = {}) {
 
     const text = [
         '<VEIL_CHARACTER_EPISTEMIC_STATE>',
-        '以下为本轮场景的客观视角与认知边界约束。演绎时严格遵循各自可见范围，禁止跨角色共享视角、偷听玩家内心独白或跨场景全知。',
+        Object.hasOwn(PROJECTION_INTROS, options.tone) ? PROJECTION_INTROS[options.tone] : PROJECTION_INTROS.standard,
         ...ambientLines,
         ...sections,
         '</VEIL_CHARACTER_EPISTEMIC_STATE>',

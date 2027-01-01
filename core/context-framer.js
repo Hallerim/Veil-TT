@@ -489,7 +489,7 @@ function buildRawEventsFromText(cleanText, sceneName, speaker, isUser) {
 export function segmentEvents(rawText, options = {}) {
     const speaker = options.speaker || 'Unknown';
     const isUser = Boolean(options.isUser);
-    const maxEvents = Math.max(2, Number(options.maxEvents) || 8);
+    const maxEvents = options.sample === false ? Infinity : Math.max(2, Number(options.maxEvents) || 8);
 
     const { mainText, meanwhileText } = extractNarrativeChannels(rawText);
     const mainRaw = mainText ? buildRawEventsFromText(mainText, 'main', speaker, isUser) : [];
@@ -768,6 +768,38 @@ export function extractMvuSnapshot(win = globalThis, chat = []) {
     }
 }
 
+const HISTORY_INTERACTION_RE = /(?:说道|问道|答道|低语|喊道|看向|望向|转身|走向|递给|交给|告诉|握住|抓住|伸手|拔剑|推门|推开|点头|摇头|牵住|招手|拥抱|拦住|跟上|冲进|冲出|承认|质问|回应|\b(?:said|asked|replied|whispered|told|handed|grabbed|turned|stepped|nodded)\b)/i;
+
+function compactHistoryTurn(text) {
+    if (text.length <= 420) return text;
+    if (text.length <= 1200) return `${text.slice(0, 210)} ... ${text.slice(-190)}`;
+
+    const picks = [];
+    let order = 0;
+    const excerpt = (line, focus = 0, limit = 148) => {
+        if (line.length <= limit) return line;
+        const start = Math.min(Math.max(0, focus - 28), line.length - limit);
+        return `${start ? '…' : ''}${line.slice(start, start + limit)}${start + limit < line.length ? '…' : ''}`;
+    };
+    for (const paragraph of text.split(/\n+/)) {
+        if (OOC_LINE_RE.test(paragraph) || HEADER_LINE_RE.test(paragraph)) continue;
+        const segments = paragraph.length > 200 ? splitSentencesPreservingQuotes(paragraph) : [paragraph];
+        for (const line of segments) {
+            const quote = QUOTE_RE.exec(line);
+            const action = HISTORY_INTERACTION_RE.exec(line);
+            const score = (quote ? 2 : 0) + (action ? 1 : 0);
+            if (!score) continue;
+            picks.push({ line, score, focus: quote?.index ?? action.index, order: order++ });
+            picks.sort((a, b) => b.score - a.score || b.order - a.order);
+            if (picks.length > 2) picks.pop();
+        }
+    }
+    if (picks.length === 0) return `${text.slice(0, 100)} … ${text.slice(-80)}`;
+    return picks.sort((a, b) => a.order - b.order)
+        .map(({ line, focus }) => excerpt(line, focus))
+        .join(' … ');
+}
+
 export function buildDecisionContext({
     chat = [],
     targetIndex = null,
@@ -778,35 +810,32 @@ export function buildDecisionContext({
     mvuSnapshot = null,
     extraReference = '',
 }) {
-    const nonSystem = [];
-    for (let i = 0; i < chat.length; i++) {
+    const readTurn = (i) => {
         const m = chat[i];
-        if (!m || m.is_system) continue;
+        if (!m || m.is_system) return null;
         const raw = m.mes ?? m.content ?? '';
         const channels = extractNarrativeChannels(raw);
-        if (!channels.mainText && !channels.meanwhileText) continue;
-        nonSystem.push({
+        if (!channels.mainText && !channels.meanwhileText) return null;
+        return {
             index: i,
             isUser: Boolean(m.is_user),
             speaker: m.name || (m.is_user ? 'Player' : 'Character'),
             raw,
-            mainText: channels.mainText,
-            meanwhileText: channels.meanwhileText,
-            hasMeanwhile: channels.hasMeanwhile,
-        });
-    }
+            ...channels,
+        };
+    };
 
-    // 显式判断 targetIndex == null，防止 Number(null) === 0 错取首条！(P2-12)
-    let targetItem = nonSystem[nonSystem.length - 1] || null;
-    if (targetIndex !== null && targetIndex !== undefined && Number.isFinite(Number(targetIndex))) {
-        const idxNum = Number(targetIndex);
-        const found = nonSystem.find((item) => item.index === idxNum);
-        if (found) targetItem = found;
+    const requestedIndex = targetIndex == null ? -1 : Number(targetIndex);
+    let targetItem = Number.isInteger(requestedIndex) ? readTurn(requestedIndex) : null;
+    const recentSlice = [];
+    const historyLimit = Math.max(1, Math.trunc(contextTurns - 1) || 1);
+    for (let i = (targetItem?.index ?? chat.length) - 1; i >= 0 && recentSlice.length < historyLimit; i--) {
+        const turn = readTurn(i);
+        if (!turn) continue;
+        if (targetItem) recentSlice.push(turn);
+        else targetItem = turn;
     }
-
-    const recentSlice = nonSystem
-        .filter((item) => !targetItem || item.index < targetItem.index)
-        .slice(-Math.max(1, contextTurns - 1));
+    recentSlice.reverse();
 
     const events =
         targetEvents ||
@@ -861,7 +890,7 @@ export function buildDecisionContext({
     if (recentSlice.length > 0) {
         const historyLines = recentSlice.map((t) => {
             const roleTag = t.isUser ? 'USER' : 'CHAR';
-            const snippet = t.mainText.length > 420 ? `${t.mainText.slice(0, 210)} ... ${t.mainText.slice(-190)}` : t.mainText;
+            const snippet = compactHistoryTurn(t.mainText);
             return `[${roleTag}:${sanitizeForXmlContainer(t.speaker)}] ${snippet}`;
         });
         blocks.push(`<RECENT_TURNS>\n${historyLines.join('\n')}\n</RECENT_TURNS>`);
@@ -871,14 +900,14 @@ export function buildDecisionContext({
         const evLines = mainEvents.map((ev) => `[${ev.id}][${ev.channel}][${sanitizeForXmlContainer(ev.speaker)}] ${sanitizeForXmlContainer(ev.text)}`);
         blocks.push(`<LATEST_ACTION>\n${evLines.join('\n')}\n</LATEST_ACTION>`);
     } else if (targetItem?.mainText) {
-        blocks.push(`<LATEST_ACTION>[E01][narration][${sanitizeForXmlContainer(targetItem.speaker)}] ${targetItem.mainText.slice(0, 900)}</LATEST_ACTION>`);
+        blocks.push(`<LATEST_ACTION>[E01][narration][${sanitizeForXmlContainer(targetItem.speaker)}] ${targetItem.mainText}</LATEST_ACTION>`);
     }
 
     if (hasMeanwhile) {
         const mwLines =
             mwEvents.length > 0
                 ? mwEvents.map((ev) => `[${ev.id}][meanwhile][${sanitizeForXmlContainer(ev.speaker)}] ${sanitizeForXmlContainer(ev.text)}`)
-                : [`[MW01][meanwhile] ${targetItem.meanwhileText.slice(0, 900)}`];
+                : [`[MW01][meanwhile] ${(targetItem?.meanwhileText || '')}`];
         blocks.push(`<PARALLEL_MEANWHILE_SCENE>\n${mwLines.join('\n')}\n</PARALLEL_MEANWHILE_SCENE>`);
     }
 
@@ -916,13 +945,9 @@ export function buildDecisionContext({
             input = cur.join('\n');
         }
         if (input.length > maxContextChars) {
-            // 最后兜底：保留头尾，不丢结尾标签
-            const tailKeep = Math.min(900, Math.floor(maxContextChars * 0.35));
-            const headKeep = Math.max(200, maxContextChars - tailKeep - 36);
-            input = `${input.slice(0, headKeep)}\n...(超长截断)...\n${input.slice(-tailKeep)}`;
-            if (!input.endsWith('</DECISION_CONTEXT>')) {
-                input = `${input.slice(0, maxContextChars - 22)}\n</DECISION_CONTEXT>`;
-            }
+            // 当前主线与平行场景可超过软预算，避免切断事件文本或标签。
+            cur = cur.filter((b) => !b.startsWith('<CANON_STATE>') && !b.startsWith('<ACTIVE_SCENE>'));
+            input = cur.join('\n');
         }
     }
 

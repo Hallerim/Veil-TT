@@ -56,6 +56,7 @@ export const DEFAULT_SETTINGS = {
     maxWiInjectEntries: 3,
     maxWiInjectChars: 2400,
     projectionDepth: 1,
+    projectionTone: 'standard', // 'gentle' | 'standard' | 'strict'
     enableEpistemicProjection: true,
     enableAutoDiscovery: true,
     enablePostCritic: true,
