@@ -160,12 +160,14 @@ export async function loadSingleWorldEntries(worldName, win = globalThis, option
             book = null;
         }
     }
+    if (options.signal?.aborted) return [];
     if (!book && typeof fetchImpl === 'function') {
         try {
             const res = await fetchImpl('/api/worldinfo/get', {
                 method: 'POST',
                 headers,
                 body: JSON.stringify({ name: cleanName }),
+                signal: options.signal,
             });
             if (res.ok) book = await res.json();
         } catch {
@@ -173,7 +175,7 @@ export async function loadSingleWorldEntries(worldName, win = globalThis, option
         }
     }
 
-    if (!book || typeof book !== 'object') return [];
+    if (options.signal?.aborted || !book || typeof book !== 'object') return [];
     const rawEntries = book.entries || {};
     const list = Array.isArray(rawEntries) ? rawEntries : Object.values(rawEntries);
     const out = [];
@@ -451,7 +453,7 @@ function extractFactCoreTokens(text) {
     const clean = String(text || '')
         .replace(/[“”"‘’'《》「」『』（）()【】\[\]，,。！？!?：:；;\s]+/g, ' ')
         .trim();
-    if (clean.length < 4) return [];
+    if (clean.length < 2) return [];
     const tokens = new Set();
     // 提取英文词（长度 >= 3）
     for (const m of clean.matchAll(/[A-Za-z][A-Za-z0-9_-]{2,}/g)) {
@@ -474,20 +476,22 @@ function extractFactCoreTokens(text) {
 }
 
 function doesContentRevealFact(content, fact) {
-    const text = String(content || '');
-    const truth = String(fact?.truth || '').trim();
-    if (!text || truth.length < 4) return false;
-    // 1. 直接子串命中（兼容短真相与原句引用）
-    if (text.includes(truth.slice(0, Math.min(10, truth.length)))) return true;
+    const text = String(content || '').normalize('NFKC').toLowerCase();
+    const truth = String(fact?.truth || '').normalize('NFKC').trim().toLowerCase();
+    if (!text || truth.length < 2) return false;
+    const words = new Set(text.match(/[a-z][a-z0-9_-]*/g) || []);
+    const literal = truth.replace(/[\p{P}\s]+/gu, '');
+    if (literal.length >= 2 && (!/^[a-z][a-z0-9_-]*$/.test(truth) || words.has(truth)) &&
+        text.replace(/[\p{P}\s]+/gu, '').includes(literal)) return true;
     // 2. 换词表述的关键词重叠检测（命中 >= 3 个核心词块，或命中 >= 2 且占比 >= 0.40）
     const tokens = extractFactCoreTokens(truth);
     if (tokens.length < 2) return false;
     const lowerText = text.toLowerCase();
     let hitCount = 0;
     for (const tok of tokens) {
-        if (lowerText.includes(tok)) hitCount += 1;
+        if (/^[a-z]/.test(tok) ? words.has(tok) : lowerText.includes(tok)) hitCount += 1;
     }
-    return hitCount >= 2 && (hitCount >= 3 || hitCount / tokens.length >= 0.4);
+    return hitCount >= 2 && hitCount / tokens.length >= 0.4;
 }
 
 /**
@@ -514,6 +518,7 @@ export function auditNativeWorldInfoActivation(activationBatch, ledger, sidecarM
     }
 
     for (const item of entries) {
+        if (!item || typeof item !== 'object') continue;
         const worldName = String(item.world || item.worldName || '');
         const uid = String(item.uid ?? item.id ?? '');
         const entryKey = `${worldName}::${uid}`;

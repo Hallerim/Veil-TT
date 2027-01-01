@@ -139,6 +139,8 @@ function injectStyles() {
         #${MODAL_ID} .veil-dialog {
             width: min(1040px, 96vw);
             height: min(760px, 92vh);
+            max-height: calc(100dvh - 36px);
+            max-width: 100%;
             background: #141824;
             color: #e9eefb;
             border: 1px solid rgba(130, 156, 220, 0.32);
@@ -187,9 +189,12 @@ function injectStyles() {
         }
         #${MODAL_ID} .veil-grid-2 {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
             gap: 12px;
         }
+        #${MODAL_ID} .veil-field [hidden] { display: none; }
+        #${MODAL_ID} .veil-inline-input { display: flex; gap: 6px; }
+        #${MODAL_ID} .veil-inline-input > input { flex: 1; min-width: 0; }
         #${MODAL_ID} .veil-box {
             background: #1a2030;
             border: 1px solid rgba(130, 156, 220, 0.18);
@@ -297,7 +302,7 @@ function injectStyles() {
                 width: 100vw;
                 max-width: 100vw;
                 height: 100dvh;
-                max-height: 100dvh;
+                max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
                 border-radius: 0;
                 border: none;
             }
@@ -317,7 +322,7 @@ function injectStyles() {
                 -webkit-overflow-scrolling: touch;
             }
             #${MODAL_ID} .veil-grid-2 {
-                grid-template-columns: 1fr;
+                grid-template-columns: minmax(0, 1fr);
             }
             #${MODAL_ID} .veil-btn {
                 min-height: 36px;
@@ -339,6 +344,7 @@ export function createVeilUI(controller) {
     let lastLabOutput = '点击下方按钮，使用当前表单配置直接测试接口连通性与反全知判别（不会覆盖已保存设置）。';
     let pendingConfirmAction = '';
     let settingsFormDirty = false;
+    let modelFetchAbort = null;
     let lastPickedWorld = '';
     let wiFilterWorld = '';
     let wiSearchKeyword = '';
@@ -478,6 +484,7 @@ export function createVeilUI(controller) {
     }
 
     function unmount() {
+        closeModal();
         if (drawerMountObserver) {
             drawerMountObserver.disconnect();
             drawerMountObserver = null;
@@ -517,6 +524,7 @@ export function createVeilUI(controller) {
             });
             el.querySelectorAll('.veil-tab').forEach((btn) => {
                 btn.addEventListener('click', () => {
+                    modelFetchAbort?.abort();
                     activeTab = btn.dataset.tab;
                     pendingConfirmAction = '';
                     settingsFormDirty = false;
@@ -528,7 +536,10 @@ export function createVeilUI(controller) {
     }
 
     function openModal(tab) {
-        if (tab) activeTab = tab;
+        if (tab && tab !== activeTab) {
+            modelFetchAbort?.abort();
+            activeTab = tab;
+        }
         if (!modalEl) mountModal();
         modalEl.classList.add('open');
         pendingConfirmAction = '';
@@ -536,6 +547,7 @@ export function createVeilUI(controller) {
     }
 
     function closeModal() {
+        modelFetchAbort?.abort();
         const keyInput = modalEl?.querySelector('#veil_set_keys');
         if (keyInput) keyInput.value = '';
         pendingConfirmAction = '';
@@ -1436,25 +1448,29 @@ export function createVeilUI(controller) {
     function renderSettingsTab(container) {
         const state = controller.getState();
         const s = state.settings;
-        const fetched = Array.isArray(state.fetchedModels) ? state.fetchedModels : [];
+        let fetched = state.fetchedModelsEndpoint === s.endpoint?.trim() && Array.isArray(state.fetchedModels) ? state.fetchedModels : [];
 
-        const mergedOptionItems = [];
-        const seenModelIds = new Set();
-        for (const fm of fetched) {
-            if (!fm?.id || seenModelIds.has(fm.id)) continue;
-            seenModelIds.add(fm.id);
-            mergedOptionItems.push({
-                id: fm.id,
-                label: fm.isDecision ? `★ [决策模型] ${fm.id}` : fm.id,
-                isDecision: Boolean(fm.isDecision),
-            });
-        }
-        for (const rm of RECOMMENDED_DECISION_MODELS) {
-            if (seenModelIds.has(rm.id)) continue;
-            seenModelIds.add(rm.id);
-            mergedOptionItems.push({ id: rm.id, label: rm.label, isDecision: true });
-        }
+        const mergeModelOptions = (remoteModels) => {
+            const mergedOptionItems = [];
+            const seenModelIds = new Set();
+            for (const fm of remoteModels) {
+                if (!fm?.id || seenModelIds.has(fm.id)) continue;
+                seenModelIds.add(fm.id);
+                mergedOptionItems.push({
+                    id: fm.id,
+                    label: fm.isDecision ? `★ [决策模型] ${fm.id}` : fm.id,
+                    isDecision: Boolean(fm.isDecision),
+                });
+            }
+            for (const rm of RECOMMENDED_DECISION_MODELS) {
+                if (seenModelIds.has(rm.id)) continue;
+                seenModelIds.add(rm.id);
+                mergedOptionItems.push({ id: rm.id, label: rm.label, isDecision: true });
+            }
 
+            return mergedOptionItems;
+        };
+        let mergedOptionItems = mergeModelOptions(fetched);
         const buildGroupedPickerHtml = (keyword = '') => {
             const q = String(keyword || '').trim().toLowerCase();
             const matchFn = (m) => !q || m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q);
@@ -1475,7 +1491,7 @@ export function createVeilUI(controller) {
             return html;
         };
 
-        const modelDatalist = mergedOptionItems.map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`).join('');
+        const buildDatalist = () => mergedOptionItems.map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`).join('');
         const pickerOptions = buildGroupedPickerHtml('');
 
         const hasOriginMismatch = Boolean(state.lastError && state.lastError.includes('绑定'));
@@ -1505,7 +1521,7 @@ export function createVeilUI(controller) {
 
                 <div class="veil-field">
                     <label>API 地址（支持 <code>https://域名</code>、<code>https://域名/v1</code>、<code>/v1/chat/completions</code> 或 <code>/v1beta/decisions</code>）</label>
-                    <div style="display:flex;gap:6px;">
+                    <div class="veil-inline-input">
                         <input class="veil-input" id="veil_set_endpoint" value="${escHtml(s.endpoint)}" placeholder="https://generativelanguage.googleapis.com 或 https://your-api-host/v1" />
                         <button type="button" class="veil-btn primary" id="veil_fetch_models_btn" style="white-space:nowrap;">拉取模型</button>
                     </div>
@@ -1523,40 +1539,28 @@ export function createVeilUI(controller) {
                     </select>
                 </div>
 
-                ${
-                    fetched.length > 0
-                        ? `<div class="veil-field" style="margin-bottom:8px;">
-                            <label>筛选已拉取的远端模型（共 ${fetched.length} 个，不同渠道任意命名均可手动挑选）</label>
-                            <input class="veil-input" id="veil_model_filter" placeholder="输入关键词快速筛选下拉列表，如 official / decision / 自定义渠道名..." />
-                           </div>`
-                        : ''
-                }
+                <div class="veil-field">
+                    <label id="veil_model_filter_label" for="veil_model_filter" ${fetched.length ? '' : 'hidden'}>筛选模型列表</label>
+                    <input class="veil-input" id="veil_model_filter" ${fetched.length ? '' : 'hidden'} placeholder="输入模型名或渠道名筛选" />
+                </div>
 
                 <div class="veil-grid-2">
                     <div class="veil-field">
                         <label>主模型（生成前热路径，支持手填或从下拉列表任选）</label>
                         <input class="veil-input" id="veil_set_model" list="veil_model_options" value="${escHtml(s.model)}" placeholder="gemini-decision-1 或 渠道/自定义模型名" />
-                        ${
-                            fetched.length > 0
-                                ? `<select class="veil-select" id="veil_pick_main_model" style="margin-top:5px;">${pickerOptions}</select>`
-                                : ''
-                        }
+                        <select class="veil-select" id="veil_pick_main_model" style="margin-top:5px;" ${fetched.length ? '' : 'hidden'}>${pickerOptions}</select>
                     </div>
                     <div class="veil-field">
                         <label>生成后精审模型（可选，留空跟随主模型，支持从下拉列表任选）</label>
                         <input class="veil-input" id="veil_set_critic_model" list="veil_model_options" value="${escHtml(s.criticModel || '')}" placeholder="留空跟随主模型，或填任意自定义模型名" />
-                        ${
-                            fetched.length > 0
-                                ? `<select class="veil-select" id="veil_pick_critic_model" style="margin-top:5px;">${pickerOptions}</select>`
-                                : ''
-                        }
+                        <select class="veil-select" id="veil_pick_critic_model" style="margin-top:5px;" ${fetched.length ? '' : 'hidden'}>${pickerOptions}</select>
                     </div>
                 </div>
-                <datalist id="veil_model_options">${modelDatalist}</datalist>
+                <datalist id="veil_model_options">${buildDatalist()}</datalist>
 
                 <div class="veil-field">
                     <label>API Key（当前：<b>${state.hasApiKey ? '已保存' : '未配置'}</b>，留空保持不变，多个 Key 用逗号分隔）</label>
-                    <div style="display:flex;gap:6px;">
+                    <div class="veil-inline-input">
                         <input class="veil-input" type="password" id="veil_set_keys" placeholder="${state.hasApiKey ? '已安全保存（如需更换请重新输入）' : '输入网关 Key 或 Google AI Studio API Key'}" autocomplete="off" />
                         <button type="button" class="veil-btn danger" id="veil_clear_key_btn" style="white-space:nowrap;">清除</button>
                     </div>
@@ -1600,7 +1604,7 @@ export function createVeilUI(controller) {
                 </div>
 
                 <div style="font-size:11.5px;color:#8c9ec6;margin-bottom:10px;">
-                    启用后会将最近 ${s.contextTurns} 轮清洗后的剧情正文发往你配置的端点做判别。
+                    启用后会将最近 ${escHtml(s.contextTurns)} 轮清洗后的剧情正文发往你配置的端点做判别。
                 </div>
 
                 <button type="button" class="veil-btn primary" id="veil_save_settings_btn">保存配置</button>
@@ -1665,14 +1669,28 @@ export function createVeilUI(controller) {
         container.querySelector('#veil_set_model')?.addEventListener('input', updateEpHint);
         container.querySelector('#veil_set_protocol')?.addEventListener('change', updateEpHint);
 
-        container.querySelector('#veil_model_filter')?.addEventListener('input', (ev) => {
-            const q = ev.target?.value || '';
-            const html = buildGroupedPickerHtml(q);
-            const mainSel = container.querySelector('#veil_pick_main_model');
-            const criticSel = container.querySelector('#veil_pick_critic_model');
-            if (mainSel) mainSel.innerHTML = html;
-            if (criticSel) criticSel.innerHTML = html;
-        });
+        const filter = container.querySelector('#veil_model_filter');
+        const refreshModelOptions = () => {
+            const html = buildGroupedPickerHtml(filter.value);
+            for (const id of ['veil_pick_main_model', 'veil_pick_critic_model']) {
+                const picker = container.querySelector('#' + id);
+                picker.innerHTML = html;
+                picker.hidden = fetched.length === 0;
+            }
+            container.querySelector('#veil_model_options').innerHTML = buildDatalist();
+            container.querySelector('#veil_model_filter_label').hidden = fetched.length === 0;
+            filter.hidden = fetched.length === 0;
+        };
+        filter.addEventListener('input', refreshModelOptions);
+        const onModelSourceChange = () => {
+            modelFetchAbort?.abort();
+            fetched = [];
+            mergedOptionItems = mergeModelOptions(fetched);
+            refreshModelOptions();
+        };
+        for (const id of ['veil_set_endpoint', 'veil_set_keys', 'veil_set_protocol', 'veil_set_proxy']) {
+            container.querySelector('#' + id).addEventListener('input', onModelSourceChange);
+        }
 
         container.querySelector('#veil_pick_main_model')?.addEventListener('change', (ev) => {
             const v = ev.target?.value;
@@ -1694,49 +1712,35 @@ export function createVeilUI(controller) {
         container.querySelector('#veil_fetch_models_btn')?.addEventListener('click', async (ev) => {
             const btn = ev.currentTarget;
             const { patch, newKey } = collectForm();
+            modelFetchAbort?.abort();
+            const abortCtrl = new AbortController();
+            modelFetchAbort = abortCtrl;
             btn.disabled = true;
             btn.textContent = '拉取中...';
             const pre = container.querySelector('#veil_lab_output');
             if (pre) pre.textContent = '正在拉取远端模型列表...';
+            settingsFormDirty = true;
             try {
-                const res = await controller.fetchAvailableModels({ patch, newKey });
+                const res = await controller.fetchAvailableModels({ patch, newKey, signal: abortCtrl.signal });
+                if (!btn.isConnected || abortCtrl.signal.aborted) return;
                 if (res.ok) {
-                    const decNames = (res.decisionModels || []).map((m) => m.id);
-                    lastLabOutput =
-                        `拉取成功 (${res.latencyMs}ms · ${res.route})\n来源：${res.sourceUrl}\n共获取全部 ${res.models.length} 个远端模型（已全部放入下方下拉列表，任意命名均可手动选择），其中按名称/能力识别到决策模型 ${decNames.length} 个：` +
-                        (decNames.length ? `\n  ★ ${decNames.join('\n  ★ ')}` : '\n  （未检测到常见 decision 命名，可直接在下方筛选框或下拉列表里手动挑选你的渠道模型）');
-                    // 保留用户正在编辑的表单字段，只刷新下拉模型选项避免把未保存输入冲掉！
-                    const savedPatch = { ...patch, _rawKey: newKey || '' };
-                    refresh(true);
-                    const epEl = document.querySelector('#veil_set_endpoint');
-                    const protoEl = document.querySelector('#veil_set_protocol');
-                    if (protoEl) protoEl.value = savedPatch.apiProtocol || 'auto';
-                    if (epEl) {
-                        epEl.value = savedPatch.endpoint;
-                        const hintEl = document.querySelector('#veil_ep_resolved_hint');
-                        const tgt = resolveActualRequestTarget(savedPatch.endpoint, savedPatch.model, savedPatch.apiProtocol || 'auto');
-                        const tag = tgt.protocol === 'openai_chat' ? 'OpenAI Chat 结构化判别' : 'Gemini Decisions 零输出';
-                        if (hintEl) hintEl.textContent = tgt.endpoint ? `实际主请求 [${tag}]：${tgt.endpoint}` : '请输入有效的 http(s) API 地址';
-                    }
-                    const mEl = document.querySelector('#veil_set_model');
-                    if (mEl) mEl.value = savedPatch.model;
-                    const cmEl = document.querySelector('#veil_set_critic_model');
-                    if (cmEl) cmEl.value = savedPatch.criticModel;
-                    const kEl = document.querySelector('#veil_set_keys');
-                    if (kEl && savedPatch._rawKey) kEl.value = savedPatch._rawKey;
-                    const pEl = document.querySelector('#veil_set_proxy');
-                    if (pEl) pEl.value = savedPatch.proxyMode;
-                    settingsFormDirty = true;
+                    fetched = res.models;
+                    mergedOptionItems = mergeModelOptions(fetched);
+                    refreshModelOptions();
+                    lastLabOutput = `拉取成功（${res.latencyMs}ms · ${res.route}）\n来源：${res.sourceUrl}\n共 ${fetched.length} 个模型，其中 ${res.decisionModels.length} 个识别为决策模型。`;
                 } else {
                     lastLabOutput = `拉取模型失败：${res.error || '未知错误'}`;
-                    if (pre) pre.textContent = lastLabOutput;
                 }
-            } catch (err) {
-                lastLabOutput = `拉取模型异常：${err?.message || err}`;
                 if (pre) pre.textContent = lastLabOutput;
+            } catch {
+                if (pre && btn.isConnected && !abortCtrl.signal.aborted) pre.textContent = '拉取模型失败，请重试。';
             } finally {
-                btn.disabled = false;
-                btn.textContent = '拉取模型';
+                if (modelFetchAbort === abortCtrl) {
+                    modelFetchAbort = null;
+                    btn.disabled = false;
+                    btn.textContent = '拉取模型';
+                    if (pre && abortCtrl.signal.aborted) pre.textContent = '已取消拉取模型。';
+                }
             }
         });
 
@@ -1744,6 +1748,7 @@ export function createVeilUI(controller) {
             btn.addEventListener('click', () => {
                 const p = CHANNEL_PRESETS[btn.dataset.preset];
                 if (!p) return;
+                onModelSourceChange();
                 settingsFormDirty = true;
                 const epInput = container.querySelector('#veil_set_endpoint');
                 if (p.endpoint) epInput.value = p.endpoint;

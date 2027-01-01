@@ -129,6 +129,7 @@ export function migrateLedgerToV2(raw, chatId = 'default') {
         present: Boolean(c.present),
         initialPresent: c.initialPresent !== undefined ? Boolean(c.initialPresent) : Boolean(c.present),
         autoDiscovered: Boolean(c.autoDiscovered),
+        discoveredByMvu: Boolean(c.discoveredByMvu),
         presenceVerified: c.presenceVerified !== undefined ? Boolean(c.presenceVerified) : !c.autoDiscovered,
         lastActiveTurn: Number(c.lastActiveTurn || 0),
     }));
@@ -256,7 +257,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
         const cpPos = chainNodes.findIndex((n) => n && n.chainKey === ledger.checkpoint.chainKey);
         if (cpPos >= 0) {
             for (const f of ledger.checkpoint.autoFacts || []) {
-                if (!f?.id || ignoredFactSet.has(f.id)) continue;
+                if (!f?.id || ignoredFactSet.has(f.id) || (activeFactsMap.has(f.id) && !activeFactsMap.get(f.id).autoDiscovered)) continue;
                 const nf = normalizeFact(f);
                 nf.autoDiscovered = true;
                 nf.covert = Boolean(f.covert);
@@ -325,6 +326,32 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
 
     for (const item of rootBeliefOverrides) beliefs[item.bKey] = structuredClone(item.belief);
     for (const item of rootPresenceOverrides) presentMap[item.cid] = item.present;
+
+    const trackedNpcIds = (ledger.characters || []).filter((c) => !c.isPlayer).map((c) => c.id);
+    const enforceAutoFactLimit = () => {
+        while (autoFactOrder.length > 16) {
+            let victimIdx = 0;
+            let bestEvictScore = -1;
+            for (const [index, factId] of autoFactOrder.entries()) {
+                const knownCount = trackedNpcIds.filter((charId) => {
+                    const key = charId + '::' + factId;
+                    return beliefs[key]?.knowsTruth;
+                }).length;
+                const knownRatio = trackedNpcIds.length ? knownCount / trackedNpcIds.length : 0;
+                const score = knownRatio * 2 + (1 - index / autoFactOrder.length) * 0.5;
+                if (score > bestEvictScore) {
+                    bestEvictScore = score;
+                    victimIdx = index;
+                }
+            }
+            const [victimId] = autoFactOrder.splice(victimIdx, 1);
+            activeFactsMap.delete(victimId);
+            for (const key of Object.keys(beliefs)) {
+                if (key.split('::')[1] === victimId) delete beliefs[key];
+            }
+        }
+    };
+    enforceAutoFactLimit();
 
     // 统计 contentFp 在当前 chat 中的出现次数，用于杜绝 R32 连续同文误继承
     const currentContentFreq = new Map();
@@ -399,10 +426,10 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
         if (delta) {
             usedDeltaKeys.add(delta.nodeKey);
 
-            // 分支级自动秘密注册：Swipe 切走自动消失、切回自动恢复，最多保留最近 12 条自动秘密！
+            // 分支级自动秘密注册：Swipe 切走自动消失、切回自动恢复，最多保留 16 条活跃自动秘密。
             if (Array.isArray(delta.addedFacts) && delta.addedFacts.length > 0) {
                 for (const rawF of delta.addedFacts) {
-                    if (!rawF?.id || ignoredFactSet.has(rawF.id)) continue;
+                    if (!rawF?.id || ignoredFactSet.has(rawF.id) || (activeFactsMap.has(rawF.id) && !activeFactsMap.get(rawF.id).autoDiscovered)) continue;
                     const nf = normalizeFact(rawF);
                     nf.autoDiscovered = true;
                     nf.covert = Boolean(rawF.covert);
@@ -412,30 +439,6 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
                         autoFactOrder.push(nf.id);
                     }
                     activeFactsMap.set(nf.id, nf);
-                }
-                // 活跃自动秘密上限扩容至 16 条：超限时优先淘汰“已几乎全员公开”的旧秘密，死保仍有角色不知情的核心秘密！
-                while (autoFactOrder.length > 16) {
-                    const trackedChars = (ledger.characters || []).filter((c) => !c.isPlayer);
-                    let victimIdx = 0;
-                    if (trackedChars.length > 0) {
-                        let bestEvictScore = -1;
-                        for (let ai = 0; ai < autoFactOrder.length; ai++) {
-                            const candId = autoFactOrder[ai];
-                            const knownCnt = trackedChars.filter((c) => beliefs[`${c.id}::${candId}`]?.knowsTruth).length;
-                            const knownRatio = knownCnt / trackedChars.length;
-                            // 越接近全员公开（无信息不对称）且越老，越优先淘汰
-                            const ageBonus = (autoFactOrder.length - ai) / autoFactOrder.length;
-                            const evictScore = knownRatio * 2 + ageBonus * 0.5;
-                            if (evictScore > bestEvictScore) {
-                                bestEvictScore = evictScore;
-                                victimIdx = ai;
-                            }
-                        }
-                    }
-                    const [oldestId] = autoFactOrder.splice(victimIdx, 1);
-                    if (oldestId && activeFactsMap.get(oldestId)?.autoDiscovered) {
-                        activeFactsMap.delete(oldestId);
-                    }
                 }
             }
 
@@ -483,6 +486,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
                 verifiedPresenceSet.add(item.cid);
             }
         }
+        enforceAutoFactLimit();
     }
 
     // 清理已不在当前活跃分支秘密集合中的孤立 belief 键
@@ -509,7 +513,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
         verifiedPresenceSet,
         activeFacts: [...activeFactsMap.values()],
         appliedNodes,
-        activeLogs: activeLogs.slice(0, 60),
+        activeLogs: activeLogs.filter((change) => activeFactsMap.has(change.factId)).slice(0, 60),
         effectiveParentKey,
         lastChainKey: [...chainNodes].reverse().find(Boolean)?.chainKey || 'ROOT',
         checkpointBroken,

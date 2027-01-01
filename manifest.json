@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "",
     "author": "Hallerim",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "homePage": "https://github.com/Hallerim/Veil-TT",
     "generate_interceptor": "veilGenerateInterceptor",
     "description": "兼容 TauriTavern / 原版 SillyTavern / 咕咕酒馆 (GuGu Universe) 的全自动反全知、防读心与防剧透扩展（同时支持 Gemini Decisions API 与通用 OpenAI Chat 兼容模型）。"

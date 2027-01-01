@@ -542,8 +542,7 @@ function collectAliasStrings(raw, depth = 0) {
         }
     } else if (typeof raw === 'object') {
         for (const [k, v] of Object.entries(raw)) {
-            if (k.startsWith('$') || k.startsWith('_')) continue;
-            if (MVU_FORBIDDEN_SEGMENTS.has(k.toLowerCase())) continue;
+            if (!MVU_ALIAS_KEYS.has(k.toLowerCase()) && !/^\d+$/.test(k)) continue;
             if (typeof v === 'string') pushStr(v);
             else if (Array.isArray(v) || (v && typeof v === 'object')) {
                 out.push(...collectAliasStrings(v, depth + 1));
@@ -556,7 +555,7 @@ function collectAliasStrings(raw, depth = 0) {
 /**
  * 从 MVU stat_data 安全提取角色名录、主角自称与当前空间地点（绝不读取任何内心想法/秘密/真相字段！）
  */
-export function extractMvuCharacterDirectory(win = globalThis, chat = []) {
+export function extractMvuCharacterDirectory(win = globalThis, chat = [], options = {}) {
     const empty = { available: false, currentLocation: '', playerAliases: [], characters: [] };
     const statData = resolveLatestMvuStatData(win, chat);
     if (!statData) return empty;
@@ -593,9 +592,6 @@ export function extractMvuCharacterDirectory(win = globalThis, chat = []) {
         if (MVU_NON_CHAR_META_RE.test(clean)) return;
         const lower = clean.toLowerCase();
         if (playerLowerSet.has(lower)) return;
-        for (const pl of playerLowerSet) {
-            if (pl.length >= 2 && (lower === pl || lower.startsWith(pl) || pl.startsWith(lower))) return;
-        }
         if (charMap.has(lower)) return;
 
         const aliases = [];
@@ -632,15 +628,12 @@ export function extractMvuCharacterDirectory(win = globalThis, chat = []) {
         }
 
         // 若 MVU 同时给了主角当前地点与该角色所在地点，推导客观空间在场提示
-        if (presentHint === null && currentLocation && location) {
+        if (options.inferPresence !== false && presentHint === null && currentLocation && location) {
             const normCur = currentLocation.replace(/[·\s\-—]/g, '');
             const normChar = location.replace(/[·\s\-—]/g, '');
             if (normCur.length >= 2 && normChar.length >= 2) {
-                if (normCur === normChar || normCur.includes(normChar) || normChar.includes(normCur)) {
-                    presentHint = true;
-                } else {
-                    presentHint = false;
-                }
+                if (normCur === normChar) presentHint = true;
+                else if (!normCur.includes(normChar) && !normChar.includes(normCur)) presentHint = false;
             }
         }
 

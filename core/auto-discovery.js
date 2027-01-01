@@ -583,12 +583,11 @@ export function buildAutoSecretProbes(events = [], options = {}) {
     const probeMap = {};
     const maxEventChecks = Math.max(1, Number(options.maxEventChecks) || 4);
 
-    const mainEvents = (events || []).filter((e) => e.scene !== 'meanwhile' && e.channel !== 'ooc' && e.channel !== 'inner');
-    const mwEvents = (events || []).filter((e) => e.scene === 'meanwhile' && e.channel !== 'ooc');
+    const mainEvents = (events || []).filter((e) => e.scene !== 'meanwhile' && e.channel !== 'ooc' && e.channel !== 'inner' && e.text?.trim().length >= 8);
+    const mwEvents = (events || []).filter((e) => e.scene === 'meanwhile' && e.channel !== 'ooc' && e.channel !== 'inner');
 
     const pickedMain = pickAutoSecretEvents(mainEvents, maxEventChecks);
     for (const ev of pickedMain) {
-        if (!ev.text || ev.text.length < 8) continue;
         const qId = `as_sec_${ev.id}`;
         questions[qId] = {
             type: 'noul',
@@ -598,7 +597,7 @@ export function buildAutoSecretProbes(events = [], options = {}) {
                 false_description: `[${ev.id}] 只是普通日常寒暄、全员可见的公开广播/大场面、常规动作、或仅在提及/延续 <CANON_STATE> 中早已记录过的旧秘密。`,
             },
         };
-        probeMap[qId] = { kind: 'auto_secret_main', eventId: ev.id, text: ev.text, scene: 'main' };
+        probeMap[qId] = { kind: 'auto_secret_main', eventId: ev.id, text: ev.text, scene: 'main', channel: ev.channel };
     }
 
     // 平行幕后场景事件：天然与主场景物理隔绝，过滤极短纯标题行，仅对有实质内容的事件自动捕获为隔离秘密！
@@ -632,7 +631,7 @@ function isNearDuplicateTruth(a, b) {
     const sa = String(a || '').trim();
     const sb = String(b || '').trim();
     if (!sa || !sb) return false;
-    if (sa.includes(sb.slice(0, 18)) || sb.includes(sa.slice(0, 18))) return true;
+    if (sa === sb) return true;
     const ba = buildCharBigrams(sa);
     const bb = buildCharBigrams(sb);
     if (ba.size < 4 || bb.size < 4) return false;
@@ -676,12 +675,9 @@ export function evaluateAutoSecretDetections({
         const p = answers?.[qId]?.noul;
         if (typeof p !== 'number' || !Number.isFinite(p) || p < threshold) continue;
 
-        // 事件级现实核验：若该主场景事件自身在正反核验中发生冲突或已被判为非现实 (< 0.50)，绝不注册为自动秘密
-        if (info.scene === 'main' && info.eventId && Array.isArray(sceneSummary?.events)) {
+        if (info.eventId && Array.isArray(sceneSummary?.events)) {
             const evEval = sceneSummary.events.find((e) => e.id === info.eventId);
-            if (evEval && (evEval.nowRealStatus === 'conflict' || evEval.nowReal < 0.5)) {
-                continue;
-            }
+            if (evEval?.nowRealStatus !== 'ok' || !(evEval.nowReal > 0.5)) continue;
         }
 
         // 对主场景事件检查公开可见性：
@@ -689,6 +685,7 @@ export function evaluateAutoSecretDetections({
         // 2) ev_XXX_public < 0.72 且文本含明确“偷偷/悄悄/趁人转身/偷藏”等背身隐蔽动作词：保守视为隐秘动作；
         // 这类事件照常登记为自动秘密，但绝不能因为“在场”就把真相误授给在场旁观者！
         let isCovertMain = false;
+        let publicConfirmed = false;
         if (info.scene === 'main' && info.eventId) {
             const pubAns = answers?.[`ev_${info.eventId}_public`]?.noul;
             const hasCovertCue =
@@ -696,7 +693,9 @@ export function evaluateAutoSecretDetections({
                     String(info.text || ''),
                 );
             if (typeof pubAns === 'number' && Number.isFinite(pubAns)) {
-                if (pubAns < 0.55 || (pubAns < 0.72 && hasCovertCue)) {
+                const covertAction = hasCovertCue && (info.channel !== 'dialogue' || pubAns < 0.72);
+                publicConfirmed = pubAns >= 0.72 && !covertAction;
+                if (pubAns < 0.55 || covertAction) {
                     isCovertMain = true;
                 }
             } else if (hasCovertCue) {
@@ -753,7 +752,7 @@ export function evaluateAutoSecretDetections({
         // 自动分配知情权：
         // - 背身隐秘动作 (isCovertMain)：现场旁观者并未看见，绝不因在场而误授 known！
         // - 公开可见的现场密谋/平行幕后事件：当下身处对应场景的角色自动获知，未在场角色保持 unaware！
-        if (!isCovertMain) {
+        if (isMw || publicConfirmed) {
             for (const ch of characters) {
                 const pr = isMw
                     ? mwPresenceMap.has(ch.id) ? mwPresenceMap.get(ch.id) : 0

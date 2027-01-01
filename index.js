@@ -178,12 +178,10 @@ async function bindTTWorldInfoAudit() {
         if (wiApi) {
             if (typeof wiApi.getLastActivation === 'function') {
                 const lastBatch = await wiApi.getLastActivation();
-                if (lastBatch) runtime.handleNativeWorldInfoBatch(lastBatch);
+                if (lastBatch) await runtime.handleNativeWorldInfoBatch(lastBatch);
             }
             if (typeof wiApi.subscribeActivations === 'function') {
-                const unsub = await wiApi.subscribeActivations((batch) => {
-                    runtime.handleNativeWorldInfoBatch(batch);
-                });
+                const unsub = await wiApi.subscribeActivations((batch) => runtime.handleNativeWorldInfoBatch(batch));
                 if (typeof unsub === 'function') {
                     disposers.push(unsub);
                 }
@@ -279,8 +277,8 @@ async function initOnce() {
             // 原版 SillyTavern 与咕咕酒馆的原生世界书激活泄密审计入口（跳过 Veil 自身发出的批次防自回环）
             registerEvent(es, et.WORLD_INFO_ACTIVATED, (entries) => {
                 if (emittingOwnWorldInfo) return;
-                if (Array.isArray(entries) && entries.length > 0) {
-                    runtime.handleNativeWorldInfoBatch(entries);
+                if (Array.isArray(entries) || Array.isArray(entries?.entries)) {
+                    return runtime.handleNativeWorldInfoBatch(entries);
                 }
             });
         }
@@ -305,7 +303,7 @@ async function initOnce() {
     }
 
     ui.refresh();
-    console.info(`[Veil-TT] Initialized successfully (v1.1.0, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
+    console.info(`[Veil-TT] Initialized successfully (v1.1.1, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
 }
 
 function disposeVeil() {

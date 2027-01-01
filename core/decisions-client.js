@@ -35,7 +35,8 @@ export function normalizeDecisionsEndpoint(raw) {
     if (!trimmed) return '';
     try {
         const u = new URL(trimmed);
-        if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+        if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) return '';
+        u.hash = '';
         let p = u.pathname.replace(/\/+$/, '');
         if (!/\/v1beta\/decisions$/i.test(p)) {
             if (/\/v1beta\/openai(?:\/(?:chat\/completions|completions|responses|models))?$/i.test(p)) {
@@ -68,12 +69,11 @@ export function normalizeOpenAIChatEndpoint(raw) {
     if (!trimmed) return '';
     try {
         const u = new URL(trimmed);
-        if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+        if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) return '';
+        u.hash = '';
         let p = u.pathname.replace(/\/+$/, '');
         if (isOfficialGoogleEndpoint(trimmed)) {
-            if (!/\/chat\/completions$/i.test(p)) {
-                p = '/v1beta/openai/chat/completions';
-            }
+            p = '/v1beta/openai/chat/completions';
         } else if (!/\/chat\/completions$/i.test(p)) {
             if (/\/v1beta\/decisions$/i.test(p)) p = p.replace(/\/v1beta\/decisions$/i, '/v1/chat/completions');
             else if (/\/v1beta\/models$/i.test(p)) p = p.replace(/\/v1beta\/models$/i, '/v1/chat/completions');
@@ -178,7 +178,7 @@ function extractJsonObjectFromText(rawText) {
     if (fence?.[1]) text = fence[1].trim();
     try {
         const direct = JSON.parse(text);
-        if (direct && typeof direct === 'object' && !Array.isArray(direct)) return direct;
+        return direct && typeof direct === 'object' && !Array.isArray(direct) ? direct : null;
     } catch {
         // continue to brace scan
     }
@@ -200,6 +200,7 @@ function extractJsonObjectFromText(rawText) {
  */
 export function parseOpenAIChatAnswers(chatResponse, requestedQuestions = {}) {
     const choice0 = Array.isArray(chatResponse?.choices) ? chatResponse.choices[0] : null;
+    if (choice0?.finish_reason === 'length' || choice0?.finish_reason === 'content_filter' || choice0?.message?.refusal) return null;
     let rawContent = choice0?.message?.content;
     if (Array.isArray(rawContent)) {
         rawContent = rawContent.map((part) => (typeof part === 'string' ? part : part?.text || '')).join('\n');
@@ -227,12 +228,11 @@ export function parseOpenAIChatAnswers(chatResponse, requestedQuestions = {}) {
                 else if (typeof val.value === 'boolean') p = val.value ? 0.92 : 0.08;
                 else if (typeof val.answer === 'boolean') p = val.answer ? 0.92 : 0.08;
             }
-            if (p !== null) {
-                const clamped = Math.min(1, Math.max(0, p));
+            if (p !== null && p >= 0 && p <= 1) {
                 normalized[qId] = {
                     type: 'noul',
-                    noul: clamped,
-                    confidence: Number(Math.abs(clamped * 2 - 1).toFixed(4)),
+                    noul: p,
+                    confidence: Number(Math.abs(p * 2 - 1).toFixed(4)),
                 };
             }
         } else if (spec?.type === 'choice') {
@@ -270,16 +270,16 @@ export function parseOpenAIChatAnswers(chatResponse, requestedQuestions = {}) {
             let sc = null;
             let conf = 0.8;
             let probs = null;
-            if (typeof val === 'number' && Number.isFinite(val)) sc = Math.round(val);
+            if (typeof val === 'number' && Number.isFinite(val)) sc = val;
             else if (val && typeof val === 'object') {
-                if (typeof val.score === 'number' && Number.isFinite(val.score)) sc = Math.round(val.score);
-                else if (typeof val.level === 'number' && Number.isFinite(val.level)) sc = Math.round(val.level);
+                if (typeof val.score === 'number' && Number.isFinite(val.score)) sc = val.score;
+                else if (typeof val.level === 'number' && Number.isFinite(val.level)) sc = val.level;
                 if (typeof val.confidence === 'number' && Number.isFinite(val.confidence)) {
                     conf = Math.min(1, Math.max(0, val.confidence));
                 }
                 if (Array.isArray(val.probabilities)) probs = val.probabilities;
             }
-            if (sc !== null && sc >= 0 && sc <= maxLevel) {
+            if (Number.isInteger(sc) && sc >= 0 && sc <= maxLevel) {
                 if (!probs) {
                     const totalLevels = maxLevel + 1;
                     const rest = totalLevels > 1 ? Math.max(0, (1 - conf) / (totalLevels - 1)) : 0;
@@ -301,21 +301,17 @@ export function parseOpenAIChatAnswers(chatResponse, requestedQuestions = {}) {
 /**
  * 从任意 Base URL / OpenAI URL / Decisions URL 推导同源模型列表接口（优先 Gemini /v1beta/models，其次 OpenAI /v1/models）
  */
-export function deriveModelsListEndpoints(raw) {
+export function deriveModelsListEndpoints(raw, protocol = 'decisions') {
     const normDec = normalizeDecisionsEndpoint(raw);
     if (!normDec) return [];
     try {
         const u1 = new URL(normDec);
         u1.pathname = u1.pathname.replace(/\/v1beta\/decisions$/i, '/v1beta/models');
-        const urls = [u1.toString()];
-
-        if (!isOfficialGoogleEndpoint(normDec)) {
-            const u2 = new URL(normDec);
-            u2.pathname = u2.pathname.replace(/\/v1beta\/decisions$/i, '/v1/models');
-            const s2 = u2.toString();
-            if (!urls.includes(s2)) urls.push(s2);
-        }
-        return urls;
+        const chat = new URL(normalizeOpenAIChatEndpoint(raw));
+        chat.pathname = chat.pathname.replace(/\/chat\/completions$/i, '/models');
+        if (protocol === 'openai_chat') return [...new Set([chat.toString(), u1.toString()])];
+        if (isOfficialGoogleEndpoint(normDec)) return [u1.toString()];
+        return [...new Set([u1.toString(), chat.toString()])];
     } catch {
         return [];
     }
@@ -328,9 +324,8 @@ export function deriveModelsListEndpoints(raw) {
 export function parseModelsListResponse(payload) {
     const map = new Map();
     const pushItem = (rawId, isDecisionFlag = false, displayName = '') => {
-        const cleaned = String(rawId || '')
-            .trim()
-            .replace(/^models\//i, '');
+        if (typeof rawId !== 'string') return;
+        const cleaned = rawId.trim();
         if (!cleaned) return;
         const isDecision = Boolean(isDecisionFlag || /decision/i.test(cleaned));
         const existing = map.get(cleaned);
@@ -350,7 +345,7 @@ export function parseModelsListResponse(payload) {
             if (!m || typeof m !== 'object') continue;
             const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
             const isDec = methods.some((x) => /decision/i.test(String(x || '')));
-            pushItem(m.name || m.id, isDec, m.displayName || m.name || m.id);
+            pushItem(typeof m.name === 'string' ? m.name.replace(/^models\//i, '') : m.id, isDec, m.displayName || m.name || m.id);
         }
     }
     if (Array.isArray(payload?.data)) {
@@ -375,7 +370,7 @@ export function parseModelsListResponse(payload) {
 export function isOfficialGoogleEndpoint(urlStr) {
     try {
         const h = new URL(String(urlStr || '').trim()).hostname.toLowerCase();
-        return h === 'generativelanguage.googleapis.com' || h.endsWith('.googleapis.com');
+        return h.replace(/\.$/, '') === 'generativelanguage.googleapis.com';
     } catch {
         return false;
     }
@@ -397,7 +392,7 @@ export function parseCustomHeaders(rawJson) {
         const safe = {};
         for (const [k, v] of Object.entries(parsed)) {
             const key = String(k).trim();
-            if (!key || /[\r\n]/.test(key)) continue;
+            if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key)) continue;
             safe[key] = String(v ?? '').replace(/[\r\n]/g, ' ');
         }
         return safe;
@@ -474,7 +469,7 @@ export function validateAndNormalizeAnswers(rawAnswers, requestedQuestions = {})
             validAnswers[qId] = { ...ans, choice: ans.choice, confidence: derivedConf };
         } else if (spec?.type === 'score') {
             const maxLevel = Array.isArray(spec.criteria) && spec.criteria.length > 0 ? spec.criteria.length - 1 : 254;
-            if (!isStrictFiniteNumber(ans.score) || ans.score < 0 || ans.score > maxLevel) {
+            if (!Number.isInteger(ans.score) || ans.score < 0 || ans.score > maxLevel) {
                 invalidIds.push(qId);
                 continue;
             }
@@ -566,26 +561,26 @@ export function createDecisionsClient(options = {}) {
         }
     }
 
-    function pickKey(keys) {
+    function pickKey(keys, origin) {
         if (!keys.length) return '';
         const now = Date.now();
         pruneCooldowns(now);
         for (let i = 0; i < keys.length; i++) {
             const idx = (rrCursor + i) % keys.length;
             const k = keys[idx];
-            const kHash = shortHash(k);
+            const kHash = `${origin}::${shortHash(k)}`;
             const until = keyCooldownUntil.get(kHash) || 0;
             if (until <= now) {
                 rrCursor = (idx + 1) % keys.length;
                 return k;
             }
         }
-        return keys[0];
+        return null;
     }
 
-    function markKeyCooldown(key, ms) {
+    function markKeyCooldown(key, ms, origin) {
         if (!key) return;
-        keyCooldownUntil.set(shortHash(key), Date.now() + ms);
+        keyCooldownUntil.set(`${origin}::${shortHash(key)}`, Date.now() + ms);
     }
 
     function buildAttemptPlan(endpoint, proxyMode, apiKey, customHeaders, protocol = 'decisions') {
@@ -594,11 +589,10 @@ export function createDecisionsClient(options = {}) {
             ...customHeaders,
         };
         if (apiKey) {
-            remoteHeaders['x-goog-api-key'] = apiKey;
-            // Google 官方原生 Decisions 接口收到 Authorization: Bearer AIza... 会误判为 OAuth2 Token 并直接 401；
-            // 但 OpenAI Chat 兼容接口（含 Google /v1beta/openai/chat/completions 与所有第三方 OpenAI 网关）需要 Bearer 鉴权。
             const officialGoogle = isOfficialGoogleEndpoint(endpoint);
-            if ((protocol === 'openai_chat' || !officialGoogle) && !remoteHeaders.Authorization && !remoteHeaders.authorization) {
+            const hasHeader = (name) => Object.keys(remoteHeaders).some((key) => key.toLowerCase() === name);
+            if (protocol === 'decisions' && !hasHeader('x-goog-api-key')) remoteHeaders['x-goog-api-key'] = apiKey;
+            if ((protocol === 'openai_chat' || !officialGoogle) && !hasHeader('authorization')) {
                 remoteHeaders.Authorization = `Bearer ${apiKey}`;
             }
         }
@@ -644,7 +638,7 @@ export function createDecisionsClient(options = {}) {
 
     function isLikelySafetyBlock(status, rawText) {
         if (status !== 400 && status !== 403 && status !== 422) return false;
-        return /SAFETY|PROHIBITED_CONTENT|BLOCKED|HARM_CATEGORY|CONTENT_FILTER|POLICY/i.test(String(rawText || ''));
+        return /\b(?:SAFETY|PROHIBITED_CONTENT|HARM_CATEGORY(?:_[A-Z_]+)?|CONTENT_FILTER|CONTENT_POLICY_VIOLATION)\b/i.test(String(rawText || ''));
     }
 
     function resetBreaker(bucketKey = null) {
@@ -688,7 +682,8 @@ export function createDecisionsClient(options = {}) {
         pruneCooldowns(now);
 
         const origin = getOriginSafe(endpoint) || 'unknown';
-        const bucketKey = `${origin}::${purpose}`;
+        const { pathname } = new URL(endpoint);
+        const bucketKey = `${origin}::${pathname}::${protocol}::${purpose}`;
         const br = getBreaker(bucketKey);
 
         if (!bypassBreaker && purpose !== 'lab' && br.openUntil > now) {
@@ -721,6 +716,8 @@ export function createDecisionsClient(options = {}) {
         const maxTimeoutRetries = timeoutMs >= 6000 ? 1 : 0;
 
         let includeResponseFormat = true;
+        let apiKey = pickKey(keys, origin);
+        if (apiKey === null) return { ok: false, errorType: 'key_cooldown', error: '所有已配置凭据均处于冷却期' };
         const makePayload = () =>
             protocol === 'openai_chat'
                 ? buildOpenAIChatDecisionPayload({ model: selectedModel, input, questions, includeResponseFormat })
@@ -729,11 +726,17 @@ export function createDecisionsClient(options = {}) {
         metrics.totalCalls += 1;
         metrics.lastModel = selectedModel;
         const t0 = Date.now();
+        const reportSafetyBlock = () => {
+            if (purpose !== 'lab') safetyBlockedUntil.set(chatId, Date.now() + 30000);
+            metrics.blockedCalls += 1;
+            metrics.lastError = '内容触发安全过滤，本轮跳过';
+            metrics.lastErrorType = 'safety_blocked';
+            return { ok: false, errorType: 'safety_blocked', error: '内容触发安全过滤，本轮已自动跳过' };
+        };
         let lastErrMsg = '未知错误';
         let lastErrType = 'network_error';
 
         for (let retryRound = 0; retryRound <= maxTimeoutRetries; retryRound++) {
-            const apiKey = pickKey(keys);
             const attempts = buildAttemptPlan(endpoint, settings?.proxyMode || 'auto', apiKey, customHeaders, protocol);
             // preGen 热路径第二次重试封顶 8s（OpenAI Chat 放宽至 15s），避免最坏等待过久
             const roundTimeoutMs =
@@ -769,10 +772,12 @@ export function createDecisionsClient(options = {}) {
                         headers: attempt.headers,
                         body: JSON.stringify(makePayload()),
                         signal: localAbort.signal,
+                        redirect: 'error',
                     });
 
                     // 绝不吞掉读取响应体时的 AbortError / 超时异常！(修复 P1-S / R45)
                     const rawText = await res.text();
+                    if (localAbort.signal.aborted) throw localAbort.signal.reason;
                     const latencyMs = Date.now() - t0;
 
                     if (res.ok) {
@@ -790,6 +795,15 @@ export function createDecisionsClient(options = {}) {
                             continue;
                         }
 
+                        if (data?.choices?.[0]?.finish_reason === 'content_filter' || data?.promptFeedback?.blockReason ||
+                            (data?.error && isLikelySafetyBlock(400, JSON.stringify(data.error)))) {
+                            return reportSafetyBlock();
+                        }
+                        if (data?.error) {
+                            lastErrType = 'upstream_error';
+                            lastErrMsg = '上游返回错误对象';
+                            break;
+                        }
                         const rawAnswers =
                             protocol === 'openai_chat' ? parseOpenAIChatAnswers(data, questions) : data?.answers;
                         const validated = validateAndNormalizeAnswers(rawAnswers, questions);
@@ -843,7 +857,7 @@ export function createDecisionsClient(options = {}) {
                         protocol === 'openai_chat' &&
                         includeResponseFormat &&
                         (res.status === 400 || res.status === 422) &&
-                        /response_format|json_object|unsupported/i.test(rawText)
+                        /response_format|json_object/i.test(rawText)
                     ) {
                         includeResponseFormat = false;
                         shouldRetryNoJsonFormat = true;
@@ -852,32 +866,18 @@ export function createDecisionsClient(options = {}) {
 
                     if (res.status === 429) {
                         const raMs = parseRetryAfterMs(res) || 60000;
-                        markKeyCooldown(apiKey, raMs);
+                        if (purpose !== 'lab') markKeyCooldown(apiKey, raMs, origin);
                         lastErrType = 'rate_limited';
                         lastErrMsg = `429 限流（冷却 ${Math.ceil(raMs / 1000)}s）`;
                         break;
                     }
 
+                    if (isLikelySafetyBlock(res.status, rawText)) return reportSafetyBlock();
                     if (res.status === 401 || res.status === 403) {
-                        if (isLikelySafetyBlock(res.status, rawText)) {
-                            if (purpose !== 'lab') safetyBlockedUntil.set(chatId, Date.now() + 30000);
-                            metrics.blockedCalls += 1;
-                            metrics.lastError = '内容被上游安全策略拦截';
-                            metrics.lastErrorType = 'safety_blocked';
-                            return { ok: false, errorType: 'safety_blocked', error: '内容被上游安全策略拦截，本轮已自动跳过' };
-                        }
-                        markKeyCooldown(apiKey, 60000);
+                        if (purpose !== 'lab') markKeyCooldown(apiKey, 60000, origin);
                         lastErrType = 'auth_error';
                         lastErrMsg = `HTTP ${res.status} 认证失败，请检查 API Key 或网关权限`;
                         break;
-                    }
-
-                    if (isLikelySafetyBlock(res.status, rawText)) {
-                        if (purpose !== 'lab') safetyBlockedUntil.set(chatId, Date.now() + 30000);
-                        metrics.blockedCalls += 1;
-                        metrics.lastError = '内容触发安全过滤，本轮跳过';
-                        metrics.lastErrorType = 'safety_blocked';
-                        return { ok: false, errorType: 'safety_blocked', error: '内容触发安全过滤，本轮已自动跳过' };
                     }
 
                     if (
@@ -893,7 +893,7 @@ export function createDecisionsClient(options = {}) {
                     }
 
                     lastErrType = 'http_error';
-                    lastErrMsg = `HTTP ${res.status}: ${rawText.slice(0, 180)}`;
+                    lastErrMsg = `上游返回 HTTP ${res.status}`;
                     break;
                 } catch (err) {
                     if (callerAborted || signal?.aborted) {
@@ -903,7 +903,7 @@ export function createDecisionsClient(options = {}) {
                     }
                     if (timedOut) {
                         lastErrType = 'timeout';
-                        lastErrMsg = `请求超时 (>${timeoutMs}ms)`;
+                        lastErrMsg = `请求超时 (>${roundTimeoutMs}ms)`;
                         if (retryRound < maxTimeoutRetries) {
                             shouldRetryTimeout = true;
                         } else {
@@ -912,7 +912,7 @@ export function createDecisionsClient(options = {}) {
                         break;
                     }
                     lastErrType = 'network_error';
-                    lastErrMsg = String(err?.message || err);
+                    lastErrMsg = '网络请求或响应体读取失败';
                     if (attempts.length > 1 && attempt !== attempts[attempts.length - 1]) {
                         continue;
                     }
@@ -923,7 +923,12 @@ export function createDecisionsClient(options = {}) {
                 }
             }
 
-            if (!shouldRetryTimeout && !shouldRetryNoJsonFormat) break;
+            if (shouldRetryNoJsonFormat) {
+                retryRound -= 1;
+                continue;
+            }
+            if (!shouldRetryTimeout) break;
+            apiKey = pickKey(keys, origin) ?? apiKey;
         }
 
         if (purpose !== 'lab') {
@@ -941,26 +946,30 @@ export function createDecisionsClient(options = {}) {
     /**
      * 拉取远端可用模型列表（自动探测 Gemini /v1beta/models 与 OpenAI 兼容 /v1/models）
      */
-    async function listModels({ settings, apiKeysOverride = '', signal = null } = {}) {
+    async function listModels({ settings, apiKeysOverride = undefined, signal = null } = {}) {
         const rawEp = String(settings?.endpoint || '').trim();
-        const candidateUrls = deriveModelsListEndpoints(rawEp);
+        const protocol = resolveEffectiveProtocol(rawEp, settings?.model, settings?.apiProtocol);
+        const candidateUrls = deriveModelsListEndpoints(rawEp, protocol);
         if (candidateUrls.length === 0) {
             return { ok: false, models: [], decisionModels: [], error: '请先填写有效的 API 地址（如 https://域名/v1 或 https://域名）' };
         }
-        const keys = parseApiKeys(apiKeysOverride || settings?.apiKeys || '');
-        const apiKey = pickKey(keys);
+        const keys = parseApiKeys(apiKeysOverride ?? settings?.apiKeys);
+        const apiKey = pickKey(keys, getOriginSafe(candidateUrls[0]));
+        if (apiKey === null) return { ok: false, models: [], decisionModels: [], error: '所有已配置凭据均处于冷却期' };
+        const cancelled = () => ({ ok: false, models: [], decisionModels: [], errorType: 'aborted', error: '已取消拉取' });
         const customHeaders = parseCustomHeaders(settings?.customHeadersJson);
         const timeoutMs = Math.max(4000, Math.min(20000, Number(settings?.timeoutMs) || 12000));
         const t0 = Date.now();
         let lastErr = '未获取到模型列表';
 
         for (const modelUrl of candidateUrls) {
-            const attempts = buildAttemptPlan(modelUrl, settings?.proxyMode || 'auto', apiKey, customHeaders);
+            const listProtocol = /\/v1beta\/models$/i.test(new URL(modelUrl).pathname) ? 'decisions' : 'openai_chat';
+            const attempts = buildAttemptPlan(modelUrl, settings?.proxyMode || 'auto', apiKey, customHeaders, listProtocol);
             for (const attempt of attempts) {
                 const localAbort = new AbortController();
                 const onExtAbort = () => localAbort.abort();
                 if (signal) {
-                    if (signal.aborted) return { ok: false, models: [], decisionModels: [], error: '已取消拉取' };
+                    if (signal.aborted) return cancelled();
                     signal.addEventListener('abort', onExtAbort, { once: true });
                 }
                 const timer = setTimeout(() => localAbort.abort(), timeoutMs);
@@ -971,17 +980,19 @@ export function createDecisionsClient(options = {}) {
                         method: 'GET',
                         headers,
                         signal: localAbort.signal,
+                        redirect: 'error',
                     });
                     const rawText = await res.text();
+                    if (localAbort.signal.aborted) throw localAbort.signal.reason;
                     const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
 
                     if (attempt.route === 'tt-proxy' && (res.status === 404 || res.status === 405 || res.status === 501 || res.status === 502 || (res.ok && (ct.includes('text/html') || /^\s*<!doctype\s+html/i.test(rawText))))) {
-                        proxyUnavailableInSession = true;
+                        if (res.status !== 502) proxyUnavailableInSession = true;
                         if (attempts.length > 1) continue;
                     }
 
                     if (!res.ok) {
-                        lastErr = `HTTP ${res.status}: ${rawText.slice(0, 140)}`;
+                        lastErr = `上游返回 HTTP ${res.status}`;
                         break;
                     }
 
@@ -993,14 +1004,41 @@ export function createDecisionsClient(options = {}) {
                         break;
                     }
 
+                    if (parsed?.error) {
+                        lastErr = '上游返回错误对象';
+                        break;
+                    }
+                    if (Array.isArray(parsed?.models) && parsed.nextPageToken) {
+                        const seenTokens = new Set();
+                        const allModels = [...parsed.models];
+                        let pageToken = parsed.nextPageToken;
+                        while (pageToken) {
+                            if (typeof pageToken !== 'string' || seenTokens.has(pageToken) || seenTokens.size >= 100) {
+                                throw new Error('invalid_model_pagination');
+                            }
+                            seenTokens.add(pageToken);
+                            const pageUrl = new URL(modelUrl);
+                            pageUrl.searchParams.set('pageToken', pageToken);
+                            const nextUrl = attempt.route === 'direct' ? pageUrl.toString() : `/proxy/${encodeURIComponent(pageUrl)}`;
+                            const pageResponse = await fetchImpl(nextUrl, { method: 'GET', headers, signal: localAbort.signal, redirect: 'error' });
+                            const page = JSON.parse(await pageResponse.text());
+                            if (localAbort.signal.aborted) throw localAbort.signal.reason;
+                            if (!pageResponse.ok || page?.error || !Array.isArray(page?.models)) {
+                                throw new Error('invalid_model_pagination');
+                            }
+                            allModels.push(...page.models);
+                            pageToken = page.nextPageToken;
+                        }
+                        parsed = { models: allModels, data: parsed.data };
+                    }
                     const { models, decisionModels } = parseModelsListResponse(parsed);
                     if (models.length > 0) {
                         return {
                             ok: true,
                             models,
                             decisionModels,
-                            sourceUrl: modelUrl,
-                            resolvedEndpoint: normalizeDecisionsEndpoint(rawEp),
+                            sourceUrl: new URL(modelUrl).origin + new URL(modelUrl).pathname,
+                            resolvedEndpoint: resolveActualRequestTarget(rawEp, settings?.model, protocol).endpoint,
                             route: attempt.route,
                             latencyMs: Date.now() - t0,
                         };
@@ -1008,7 +1046,9 @@ export function createDecisionsClient(options = {}) {
                     lastErr = '远端返回的模型列表为空';
                     break;
                 } catch (err) {
-                    lastErr = String(err?.message || err);
+                    if (signal?.aborted) return cancelled();
+                    lastErr = localAbort.signal.aborted ? '拉取模型超时' :
+                        err?.message === 'invalid_model_pagination' ? '模型列表分页响应无效' : '网络请求或响应体读取失败';
                     if (attempts.length > 1 && attempt !== attempts[attempts.length - 1]) continue;
                 } finally {
                     clearTimeout(timer);

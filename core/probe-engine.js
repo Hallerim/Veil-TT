@@ -53,11 +53,8 @@ export function evaluateChoiceWithRejection(answer, minConfidence = 0.55, minMar
         return { accepted: false, choice: null, confidence: 0, margin: 0, reason: 'missing' };
     }
     const probs = answer.probabilities || {};
-    const values = Object.values(probs)
-        .map((v) => clampProb(v))
-        .sort((a, b) => b - a);
-    const top1 = values[0] ?? clampProb(answer.confidence);
-    const top2 = values[1] ?? 0;
+    const top1 = Object.hasOwn(probs, answer.choice) ? clampProb(probs[answer.choice]) : clampProb(answer.confidence);
+    const top2 = Math.max(0, ...Object.entries(probs).filter(([choice]) => choice !== answer.choice).map(([, v]) => clampProb(v)));
     const margin = top1 - top2;
     const accepted = top1 >= minConfidence && margin >= minMargin;
     return {
@@ -141,14 +138,16 @@ export function buildCoreSceneProbes(events = [], options = {}) {
     const probeMeta = {};
 
     const mainNarrativeEvents = events.filter((e) => e.channel !== 'ooc' && e.scene !== 'meanwhile');
-    const activeEvents = pickBalancedEvents(mainNarrativeEvents, maxEventProbes);
+    const requiredEventIds = new Set(options.requiredEventIds || []);
+    const requiredEvents = events.filter((e) => e.channel !== 'ooc' && requiredEventIds.has(e.id));
+    const activeEvents = [...new Set([...pickBalancedEvents(mainNarrativeEvents, maxEventProbes), ...requiredEvents])];
 
     for (const ev of activeEvents) {
         const prefix = `ev_${ev.id}`;
 
         questions[`${prefix}_now_real`] = {
             type: 'noul',
-            instructions: `仅针对事件片段 [${ev.id}]：该事件是否正在当前剧情现实中真实发生（而非回忆、倒叙、梦境、幻觉、假设或单纯设想）？`,
+            instructions: `仅针对事件片段 [${ev.id}]：该事件是否正在当前剧情现实中在其所属场景中真实发生（而非回忆、倒叙、梦境、幻觉、假设或单纯设想）？`,
             criteria: {
                 true_description: `[${ev.id}] 描写的是当下此刻正在现实世界中发生的真实动作或对话。`,
                 false_description: `[${ev.id}] 属于过去的回忆、梦境、幻觉、心理假设、未来计划或比喻，并未在此刻现实发生。`,
@@ -158,10 +157,10 @@ export function buildCoreSceneProbes(events = [], options = {}) {
 
         questions[`${prefix}_public`] = {
             type: 'noul',
-            instructions: `仅针对事件片段 [${ev.id}]：该事件是否属于在场其他角色能够听见或看见的公开言行（而非角色内心独白或隐秘心理活动）？`,
+            instructions: `仅针对事件片段 [${ev.id}]：该事件是否属于在场其他角色能够听见或看见的公开言行（排除背身偷藏、避开他人视线的动作、私语与内心独白）？`,
             criteria: {
                 true_description: `[${ev.id}] 是说出口的台词、可被旁人观察到的肢体动作或公开环境变化。`,
-                false_description: `[${ev.id}] 仅发生在角色心里（暗想、默念、内心独白）或无人可见的私密情绪，在场他人无法感知。`,
+                false_description: `[${ev.id}] 有意避开旁人感知的隐秘动作、私下传话，或只发生在心里的独白，在场旁观者无法感知。`,
             },
         };
         probeMeta[`${prefix}_public`] = { kind: 'event_public', eventId: ev.id };
@@ -179,7 +178,7 @@ export function buildCoreSceneProbes(events = [], options = {}) {
         if (enableContrastiveCheck) {
             questions[`${prefix}_nonreal_chk`] = {
                 type: 'noul',
-                instructions: `仅针对事件片段 [${ev.id}]：它是否纯粹属于过去回忆、梦境、幻觉或未发生的心理假设？`,
+                instructions: `仅针对事件片段 [${ev.id}]：它在其所属场景中是否纯粹属于过去回忆、梦境、幻觉或未发生的心理假设？`,
                 criteria: {
                     true_description: `[${ev.id}] 仅是过去回忆、梦境、幻觉、比喻或假设推演。`,
                     false_description: `[${ev.id}] 是在当下现实中正在发生的真实事件。`,
@@ -254,18 +253,18 @@ export function summarizeCoreSceneAnswers(answers = {}, activeEvents = [], optio
         const rawContrast = answers[`${prefix}_nonreal_chk`]?.noul;
 
         let nowReal = typeof rawNowReal === 'number' ? clampProb(rawNowReal) : 0.5;
-        let nowRealStatus = 'ok';
+        let nowRealStatus = typeof rawNowReal === 'number' ? 'ok' : 'missing';
         if (typeof rawNowReal === 'number' && typeof rawContrast === 'number') {
             const pair = fuseContrastivePair(rawNowReal, rawContrast);
             nowReal = pair.probability;
             nowRealStatus = pair.status;
-            if (pair.status === 'conflict') conflictCount += 1;
+            if (pair.status === 'conflict' && ev.scene !== 'meanwhile') conflictCount += 1;
         }
 
         const isPublic = typeof rawPublic === 'number' ? clampProb(rawPublic) : 0.5;
         const isAttack = typeof rawAttack === 'number' ? clampProb(rawAttack) : 0.01;
         const combatScore = Number((nowReal * isAttack).toFixed(4));
-        if (combatScore > bestCombatScore) bestCombatScore = combatScore;
+        if (ev.scene !== 'meanwhile' && nowRealStatus === 'ok' && combatScore > bestCombatScore) bestCombatScore = combatScore;
 
         eventAssessments.push({
             id: ev.id,
@@ -275,6 +274,7 @@ export function summarizeCoreSceneAnswers(answers = {}, activeEvents = [], optio
             text: ev.text,
             nowReal: Number(nowReal.toFixed(4)),
             nowRealStatus,
+            realityCrossChecked: typeof rawNowReal === 'number' && typeof rawContrast === 'number',
             isPublic: Number(isPublic.toFixed(4)),
             isAttack: Number(isAttack.toFixed(4)),
             combatScore,
@@ -286,8 +286,10 @@ export function summarizeCoreSceneAnswers(answers = {}, activeEvents = [], optio
     const hostilityEval = evaluateScoreDistribution(answers.sc_hostility, 3);
     const deceptionProb = clampProb(answers.sc_deception?.noul);
 
-    const hasStrongNonRealEvent = eventAssessments.some((ev) => ev.nowReal <= 0.25 && ev.nowRealStatus === 'ok');
-    const hasStrongRealEvent = eventAssessments.some((ev) => ev.nowReal >= 0.70 && ev.nowRealStatus === 'ok');
+    const mainAssessments = eventAssessments.filter((ev) => ev.scene !== 'meanwhile');
+    const hasStrongNonRealEvent = mainAssessments.some((ev) => ev.nowReal <= 0.25 && ev.nowRealStatus === 'ok');
+    const hasStrongRealEvent = mainAssessments.some((ev) => ev.nowReal >= 0.70 && ev.nowRealStatus === 'ok');
+    const hasConfirmedRealEvent = mainAssessments.some((ev) => ev.realityCrossChecked && ev.nowReal >= 0.70 && ev.nowRealStatus === 'ok');
     // 只有当所有事件都发生冲突或缺少清晰现实事件兜底时，才因单条无关句的轻微冲突否定整回合现实层
     const fatalConflict = conflictCount > 0 && !hasStrongRealEvent;
 
@@ -304,7 +306,7 @@ export function summarizeCoreSceneAnswers(answers = {}, activeEvents = [], optio
         realityConfidence >= 0.42 &&
         realityEval.margin >= 0.20 &&
         !hasStrongNonRealEvent &&
-        hasStrongRealEvent
+        hasConfirmedRealEvent
     ) {
         realityAccepted = true;
     }
@@ -313,7 +315,7 @@ export function summarizeCoreSceneAnswers(answers = {}, activeEvents = [], optio
     // 且场景概率分布已给出明确非现实信号，则自动将现实层级升级为最高非现实层，防止“入睡→梦境泄密→惊醒”穿透！
     if (realityLayer === 'main_reality' && hasStrongNonRealEvent) {
         const probs = answers.sc_reality?.probabilities || {};
-        const nonRealCandidates = ['dream_illusion', 'flashback', 'hypothetical']
+        const nonRealCandidates = ['dream_illusion', 'flashback', 'hypothetical', 'ooc_meta']
             .map((k) => ({ key: k, prob: clampProb(probs[k]) }))
             .sort((a, b) => b.prob - a.prob);
         const nonRealSum = nonRealCandidates.reduce((acc, item) => acc + item.prob, 0);

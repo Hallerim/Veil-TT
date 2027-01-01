@@ -538,7 +538,7 @@ export function evaluateEpistemicDelta({
 }
 
 function sanitizeProjectionText(text) {
-    return String(text || '').replace(/<\/?(?:VEIL_CHARACTER_EPISTEMIC_STATE|VEIL_WORLD_INFO_AUGMENT)\b[^>]*>/gi, '[tag_escaped]');
+    return String(text || '').replace(/<\/?(?:VEIL_CHARACTER_EPISTEMIC_STATE|VEIL_WORLD_INFO_AUGMENT|WORLDINFO_ISOLATION_GUARD|SWIPE_CORRECTION_GUARD)\b[^>]*>/gi, '[tag_escaped]');
 }
 
 /**
