@@ -97,6 +97,8 @@ export function normalizeFact(raw = {}) {
         id,
         title,
         publicLabel: safePublicLabel,
+        ...(raw.summary ? { summary: String(raw.summary).trim() } : {}),
+        ...(Array.isArray(raw.entities) ? { entities: raw.entities.filter((item) => typeof item === 'string') } : {}),
         truth,
         clues,
         falseNarrative: String(raw.falseNarrative || '').trim(),
@@ -135,7 +137,8 @@ export function normalizeBelief(raw = null) {
         maxClueLevel: awareness === 'unaware' ? -1 : maxClueLevel,
         acquiredClueIds: awareness === 'unaware' ? [] : acquiredClueIds,
         knowsTruth,
-        falseText: String(raw.falseText || ''),
+        falseText: String(raw.falseNarrative || raw.falseText || ''),
+        ...(awareness === 'false_belief' && raw.falseNarrative ? { falseNarrative: String(raw.falseNarrative) } : {}),
         evidence: String(raw.evidence || ''),
         locked: parseStrictBool(raw.locked, false),
         migrationNeedsReview: parseStrictBool(raw.migrationNeedsReview, false),
@@ -146,6 +149,18 @@ export function normalizeBelief(raw = null) {
 /**
  * 严格正向证据学习授权门控
  */
+export function preferMergedBelief(primary, duplicate) {
+    if (!primary) return duplicate;
+    if (!duplicate) return primary;
+    const a = normalizeBelief(primary);
+    const b = normalizeBelief(duplicate);
+    if (a.locked !== b.locked) return b.locked ? duplicate : primary;
+    const rank = { unaware: 0, false_belief: 1, fragment: 2, suspect: 3, known: 4 };
+    if (a.knowsTruth !== b.knowsTruth) return b.knowsTruth ? duplicate : primary;
+    if (rank[a.awareness] !== rank[b.awareness]) return rank[b.awareness] > rank[a.awareness] ? duplicate : primary;
+    return b.maxClueLevel > a.maxClueLevel ? duplicate : primary;
+}
+
 export function evaluateLearningAuthorization({
     currentBelief,
     fact,
@@ -161,6 +176,7 @@ export function evaluateLearningAuthorization({
     blockedByCritic = false,
     taintedFact = false,
     evidenceSnippet = '',
+    verifiedFalseNarrative = '',
 }) {
     const prev = normalizeBelief(currentBelief);
     const nf = normalizeFact(fact);
@@ -225,7 +241,8 @@ export function evaluateLearningAuthorization({
     if (learnChoice === 'misled') {
         if (!prev.knowsTruth) {
             targetAwareness = 'false_belief';
-            next.falseText = nf.falseNarrative || '相信了错误的掩盖说法';
+            next.falseText = verifiedFalseNarrative || nf.falseNarrative || '相信了错误的掩盖说法';
+            if (verifiedFalseNarrative) next.falseNarrative = verifiedFalseNarrative;
         }
     } else if (learnChoice === 'fragment') {
         targetAwareness = prev.awareness === 'unaware' || prev.awareness === 'false_belief' ? 'fragment' : prev.awareness;
@@ -277,7 +294,10 @@ export function evaluateLearningAuthorization({
     next.maxClueLevel = targetMaxClue;
     next.knowsTruth = Boolean(prev.knowsTruth || targetKnowsTruth);
     if (next.knowsTruth) next.awareness = 'known';
-    if (next.awareness !== 'false_belief') next.falseText = '';
+    if (next.awareness !== 'false_belief') {
+        next.falseText = '';
+        delete next.falseNarrative;
+    }
 
     if (clueCount > 0 && next.maxClueLevel >= 0) {
         const ids = new Set(next.acquiredClueIds);

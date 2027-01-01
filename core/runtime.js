@@ -47,6 +47,7 @@ import {
     NODE_STATUS,
     commitNodeDelta,
     computeChatChain,
+    getMessageHostUid,
     getNodeStatus,
     makeMessageNodeKey,
     materializeLedgerState,
@@ -64,17 +65,22 @@ import {
     loadNativeWorldInfoEntries,
     loadSingleWorldEntries,
 } from './worldinfo-bridge.js';
-import { needsCriticAudit, normalizeBelief, normalizeFact } from './knowledge-policy.js';
+import { needsCriticAudit, normalizeBelief, normalizeFact, preferMergedBelief } from './knowledge-policy.js';
 
 export const PROMPT_INJECT_KEY = 'veil_epistemic_projection';
 export const WI_AUGMENT_PROMPT_KEY = 'veil_worldinfo_augment';
+
+const PORTABLE_SETTINGS = Object.keys(DEFAULT_SETTINGS).filter((key) => ![
+    'enabled', 'endpoint', 'customHeadersJson', 'consentAccepted', 'consentEndpointOrigin', 'secretBoundOrigin',
+].includes(key));
 
 export function createVeilRuntime({ store, client, bus, host = {} }) {
     const getChatId = host.getChatId || (() => 'default_chat');
     const getChatArray = host.getChatArray || (() => []);
     const getHostCharacterNames = host.getHostCharacterNames || (() => []);
     const getPlayerName = host.getPlayerName || (() => '');
-    const setExtensionPrompt = host.setExtensionPrompt || (() => {});
+    const setExtensionPrompt = host.setExtensionPrompt || (() => false);
+    const retryGeneration = host.retryGeneration || (() => false);
     const emitWorldInfoExtra = host.emitWorldInfoExtra || (async () => false);
     const loadWiEntriesFn = host.loadWorldInfoEntries || ((opts) => loadNativeWorldInfoEntries(globalThis, opts));
     const loadSingleWorldFn = host.loadSingleWorldEntries || ((name, options) => loadSingleWorldEntries(name, globalThis, options));
@@ -129,6 +135,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     let lastError = '';
     // Critic 抓到 L3 越权后的脱敏 Swipe 自动纠偏缓存：{ chatId, parentChainKey, rules: string[], createdAt }
     let pendingSwipeCorrection = null;
+    const retryAttempts = new Set();
 
     // 并发控制与单点版本锁 (P0-F / P0-H / R12 / R13)
     let sessionEpoch = 0;
@@ -241,16 +248,19 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         for (let i = beforeIndex - 1; i >= 0 && userMessages < 3; i -= 1) {
             const msg = chatArr[i];
             if (!msg?.is_user || msg.is_system) continue;
-            userMessages += 1;
             const events = segmentEvents(msg.mes ?? msg.content ?? '', {
                 speaker: msg.name || 'Player', isUser: true, sample: false,
             });
+            if (events.length === 0) continue;
+            userMessages += 1;
             for (const event of events.reverse()) {
                 if (event.channel !== 'inner') continue;
                 const text = event.text.replace(/\s+/g, ' ').trim();
                 if (!text || seen.has(text)) continue;
                 seen.add(text);
-                innerEvents.push({ ...event, messageIndex: i, text: text.slice(0, remainingChars) });
+                const clipped = text.slice(0, remainingChars).replace(/[\uD800-\uDBFF]$/u, '');
+                if (!clipped) return innerEvents;
+                innerEvents.push({ ...event, messageIndex: i, text: clipped });
                 remainingChars -= innerEvents.at(-1).text.length;
                 if (innerEvents.length >= 6 || remainingChars <= 0) return innerEvents;
             }
@@ -319,6 +329,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         ]);
         aliasSet.delete(primary.name);
         primary.aliases = [...aliasSet].filter(Boolean);
+        primary.mergedAliases = [...new Set([
+            ...(primary.mergedAliases || []), dup.name, ...(dup.aliases || []), ...(dup.mergedAliases || []),
+        ])].filter((alias) => alias && alias !== primary.name);
         if (Number(dup.lastActiveTurn) > Number(primary.lastActiveTurn ?? -1)) primary.lastActiveTurn = dup.lastActiveTurn;
         if (primary.autoDiscovered && dup.discoveredByMvu) primary.discoveredByMvu = true;
         const movePresence = (bucket, preferSource = () => false) => {
@@ -345,32 +358,38 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         primary.initialPresent ??= primary.present;
         primary.initialPresent ||= Boolean(dup.initialPresent ?? dup.present);
 
-        // 将分身已有的认知记录无损合并给主角色（仅在主角色尚无更强认知时）
-        const moveBeliefs = (bucket) => {
-            if (!bucket || typeof bucket !== 'object') return;
-            const preferBelief = (source, target) => {
-                const deeperClue = Number(source.maxClueLevel ?? -1) > Number(target.maxClueLevel ?? -1);
-                return !target.locked && (source.locked || (!target.knowsTruth && (source.knowsTruth || deeperClue)));
-            };
-            const preferSource = bucket === workLedger.manualOverrides ? preferOverride : preferBelief;
+        const moveBeliefs = (bucket, pick = preferMergedBelief) => {
+            if (!bucket) return;
             for (const key of Object.keys(bucket)) {
                 if (!key.startsWith(`${dup.id}::`)) continue;
-                const factId = key.slice(dup.id.length + 2);
-                const targetKey = `${primary.id}::${factId}`;
-                const source = bucket[key];
-                const target = bucket[targetKey];
-                if (!target || preferSource(source, target)) {
-                    bucket[targetKey] = source;
-                }
+                const targetKey = primary.id + key.slice(dup.id.length);
+                bucket[targetKey] = pick(bucket[targetKey], bucket[key]);
                 delete bucket[key];
             }
         };
-        for (const bucket of [workLedger.initialBeliefs, workLedger.beliefs, workLedger.manualOverrides, workLedger.checkpoint?.beliefs]) {
+        for (const bucket of [workLedger.initialBeliefs, workLedger.beliefs, workLedger.checkpoint?.beliefs]) {
             moveBeliefs(bucket);
         }
+        moveBeliefs(workLedger.manualOverrides, (target, source) => {
+            if (!target) return source;
+            const targetLocked = Boolean(target.locked ?? target.belief?.locked);
+            const sourceLocked = Boolean(source.locked ?? source.belief?.locked);
+            if (targetLocked && sourceLocked) {
+                return preferMergedBelief(target.belief, source.belief) === source.belief ? source : target;
+            }
+            return preferOverride({ ...source, locked: sourceLocked }, { ...target, locked: targetLocked }) ? source : target;
+        });
         for (const delta of Object.values(workLedger.nodeDeltas || {})) {
-            movePresence(delta?.presenceUpdates);
-            moveBeliefs(delta?.beliefUpdates);
+            if (!delta) continue;
+            movePresence(delta.presenceUpdates);
+            moveBeliefs(delta.beliefUpdates);
+            // 只对合并前已有的增量用归并优先级，后续正常获知与人工纠偏仍按时间回放。
+            const mergedKeys = new Set((delta.mergedBeliefKeys || []).map((key) =>
+                key.startsWith(`${dup.id}::`) ? primary.id + key.slice(dup.id.length) : key));
+            for (const key of Object.keys(delta.beliefUpdates || {})) {
+                if (key.startsWith(`${primary.id}::`)) mergedKeys.add(key);
+            }
+            if (mergedKeys.size) delta.mergedBeliefKeys = [...mergedKeys];
             for (const change of delta?.changes || []) {
                 if (change.charId === dup.id) Object.assign(change, { charId: primary.id, charName: primary.name });
             }
@@ -525,14 +544,20 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         return changed;
     }
 
-    function getLastUserChainKey(chatArr, chain) {
+    function getLastUserNode(chatArr, chain) {
         for (let i = chatArr.length - 1; i >= 0; i--) {
             const m = chatArr[i];
-            if (m && m.is_user && !m.is_system && chain[i]?.chainKey) {
-                return chain[i].chainKey;
-            }
+            if (!m?.is_user || m.is_system || !chain[i]?.chainKey) continue;
+            const { mainText, meanwhileText } = extractNarrativeChannels(m.mes ?? m.content ?? '');
+            if (mainText || meanwhileText) return chain[i];
         }
-        return '';
+        return null;
+    }
+
+    function getSwipeRules(chatArr, chain = computeChatChain(chatArr)) {
+        return pendingSwipeCorrection?.chatId === currentChatId &&
+            pendingSwipeCorrection.parentChainKey === getLastUserNode(chatArr, chain)?.chainKey
+            ? pendingSwipeCorrection.rules : [];
     }
 
     function buildSanitizedSwipeCorrectionRules(criticResult, ledgerObj) {
@@ -564,7 +589,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     function applyEpistemicPromptInjection(text) {
         const rawDepth = settings.projectionDepth;
         const depth = rawDepth === 0 || rawDepth === '0' ? 0 : Math.max(0, Number(rawDepth) || 1);
-        setExtensionPrompt(PROMPT_INJECT_KEY, text || '', depth);
+        return setExtensionPrompt(PROMPT_INJECT_KEY, text || '', depth);
     }
 
     function applyWorldInfoAugmentInjection(text) {
@@ -637,7 +662,13 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         const { apiKeys: legacyValue, ...config } = saved && typeof saved === 'object' ? saved : {};
         const legacySecret = typeof legacyValue === 'string' ? legacyValue.trim() : '';
-        settings = { ...DEFAULT_SETTINGS, ...config, projectionTone: normalizeProjectionTone(config.projectionTone) };
+        settings = {
+            ...DEFAULT_SETTINGS,
+            ...config,
+            projectionTone: normalizeProjectionTone(config.projectionTone),
+            autoEpistemic: config.autoEpistemic === undefined ? DEFAULT_SETTINGS.autoEpistemic : config.autoEpistemic === true,
+            autoRetryOnL3: config.autoRetryOnL3 === true,
+        };
         try {
             const record = await store.getSecretRecord('api_keys');
             secretApiKeys = record?.secret ?? legacySecret;
@@ -1039,15 +1070,6 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             // 严格修复 P0-A (R25)：preGen 仅对尚未消费的“用户消息”构建认知更新探针，绝不绕过 Critic 抢跑消费 AI 正文！
             const shouldIngestUser = isUserLatest && !alreadyProcessed;
             const latestPlainText = cleanMessageText(latestMsg.mes ?? latestMsg.content ?? '');
-            const epProbes = shouldIngestUser
-                ? buildEpistemicUpdateProbes(workLedger, {
-                      maxQuestions: 36,
-                      hasMeanwhile: framed.hasMeanwhile,
-                      latestText: latestPlainText,
-                      mvuDirectory: mvuDir,
-                  })
-                : { questions: {}, probeMap: {} };
-
             // MVU 联动 + 两阶段语义实体门禁：对新冒出的 NPC 候选顺路做核验与物理在场判定（0 额外请求！）
             const autoCandidates =
                 shouldIngestUser && settings.enableAutoDiscovery !== false
@@ -1061,6 +1083,18 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                       })
                     : { questions: {}, probeMap: {} };
 
+            const epProbes = shouldIngestUser
+                ? buildEpistemicUpdateProbes(workLedger, {
+                      maxQuestions: 36,
+                      hasMeanwhile: framed.hasMeanwhile,
+                      latestText: latestPlainText,
+                      mvuDirectory: mvuDir,
+                      candidateCharacters: autoCandidates,
+                      autoEpistemic: settings.autoEpistemic,
+                      events: framed.events,
+                  })
+                : { questions: {}, probeMap: {} };
+
             // 自动私密事件捕获探针（零配置全自动反全知：顺路合并在同一次请求中，不增加额外请求）
             const autoSecProbes =
                 shouldIngestUser && settings.enableAutoDiscovery !== false
@@ -1069,7 +1103,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
             const coreProbes = buildCoreSceneProbes(framed.events, {
                 enableContrastiveCheck: settings.enableContrastiveCheck,
-                requiredEventIds: Object.values(autoSecProbes.probeMap).map((probe) => probe.eventId),
+                requiredEventIds: [...(epProbes.coverEventIds || []), ...Object.values(autoSecProbes.probeMap).map((probe) => probe.eventId)],
             });
 
             const activeWiEntries = loadedWiChatId === taskToken.chatId ? loadedWiEntries : [];
@@ -1127,6 +1161,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 applyWorldInfoAugmentInjection('');
                 lastError = result.error || '判别失败';
                 lastProjection = buildProjection(workLedger, {
+                    swipeCorrectionRules: getSwipeRules(chatArr, chain),
                     worldInfoIsolationRules: lastWiAudit?.nodeKey === latestNodeKey ? buildSanitizedWorldInfoIsolationRules(lastWiAudit, workLedger) : [],
                 });
                 applyEpistemicPromptInjection(!settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '');
@@ -1141,20 +1176,6 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
             // 仅提交用户消息的认知增量（含两阶段语义验真新角色与自动私密事件，随分支账本无损回滚！）
             if (shouldIngestUser) {
-                const delta =
-                    Object.keys(epProbes.probeMap).length > 0
-                        ? evaluateEpistemicDelta({
-                              ledger: workLedger,
-                              answers: result.answers,
-                              probeMap: epProbes.probeMap,
-                              sceneSummary,
-                              hasMeanwhile: framed.hasMeanwhile,
-                              evidenceSnippet: cleanMessageText(latestMsg.mes || ''),
-                              messageIndex: latestIdx,
-                              swipeId: Number(latestMsg.swipe_id || 0),
-                          })
-                        : { changes: [], presenceUpdates: {}, beliefUpdates: {}, presenceMap: new Map(), mwPresenceMap: new Map() };
-
                 const entityEval =
                     Object.keys(autoEntityProbes.probeMap).length > 0
                         ? evaluateAutoEntityVerifications({
@@ -1165,6 +1186,16 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                               maxAutoCharacters: 48,
                           })
                         : null;
+                const delta = evaluateEpistemicDelta({
+                    ledger: { ...workLedger, characters: [...workLedger.characters, ...(entityEval?.approvedCharacters || [])] },
+                    answers: result.answers,
+                    probeMap: { ...epProbes.probeMap, ...autoEntityProbes.probeMap },
+                    sceneSummary,
+                    hasMeanwhile: framed.hasMeanwhile,
+                    evidenceSnippet: cleanMessageText(latestMsg.mes || ''),
+                    messageIndex: latestIdx,
+                    swipeId: Number(latestMsg.swipe_id || 0),
+                });
                 const entityChanged = applyAutoEntityVerificationOutcome(workLedger, entityEval, delta, latestIdx);
 
                 const autoDet =
@@ -1208,20 +1239,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             }
 
             // 物理认知投影注入（含零配置内心独白、平行场景、现实层与上一刷 L3 越权自动纠偏闭环）
-            const lastUserChainKey = getLastUserChainKey(chatArr, chain);
-            let activeSwipeRules = [];
-            if (pendingSwipeCorrection) {
-                if (
-                    pendingSwipeCorrection.chatId === taskToken.chatId &&
-                    pendingSwipeCorrection.parentChainKey &&
-                    pendingSwipeCorrection.parentChainKey === lastUserChainKey
-                ) {
-                    activeSwipeRules = pendingSwipeCorrection.rules || [];
-                } else {
-                    // 已切到新回合或新聊天，立刻清理旧的临时纠偏
-                    pendingSwipeCorrection = null;
-                }
-            }
+            const activeSwipeRules = getSwipeRules(chatArr, chain);
+            if (!activeSwipeRules.length) pendingSwipeCorrection = null;
 
             const ambient = extractRecentAmbientConstraints(chatArr, framed.events, sceneSummary);
             lastProjectionAmbient = ambient;
@@ -1427,6 +1446,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 const blockedByCriticPairs = new Set();
                 const taintedFactIds = new Set();
                 let criticClearedForIngest = !settings.enablePostCritic;
+                let retryTarget = null;
 
                 // 1) 执行生成后 Critic 审计
                 if (needCritic) {
@@ -1465,7 +1485,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         criticClearedForIngest = !criticResult.inconclusive;
 
                         // Critic L3 抓包 -> 记录脱敏 Swipe 自动纠偏护栏 + 非侵入式轻量提示；若通过则清除旧纠偏！
-                        const parentUserChainKey = getLastUserChainKey(chatArr.slice(0, latestIdx), chain);
+                        const userNode = getLastUserNode(chatArr.slice(0, latestIdx), chain);
+                        const parentUserChainKey = userNode?.chainKey;
                         if (mayPublish && criticResult.overallLevel === 'L3' && parentUserChainKey) {
                             const corrRules = buildSanitizedSwipeCorrectionRules(criticResult, ledgerBefore);
                             if (corrRules.length > 0) {
@@ -1475,15 +1496,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                                     rules: corrRules,
                                     createdAt: Date.now(),
                                 };
-                                const summaryLabels = (criticResult.violations || [])
-                                    .slice(0, 2)
-                                    .map((v) => v.label)
-                                    .join('；');
-                                try {
-                                    notifyUser('warning', `Veil 抓到越权：${summaryLabels}。点击刷卡（Swipe）将自动注入纠偏。`);
-                                } catch {
-                                    // ignore
-                                }
+                                retryTarget = userNode;
                             }
                         } else if (
                             mayPublish && criticResult.passed &&
@@ -1492,6 +1505,11 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             pendingSwipeCorrection.parentChainKey === parentUserChainKey
                         ) {
                             pendingSwipeCorrection = null;
+                            lastProjectionSwipeRules = [];
+                            if (getChatArray().length === latestIdx + 1 && !settings.shadowMode && settings.enableEpistemicProjection) {
+                                lastProjection = buildProjection(workLedger, { ambientConstraints: lastProjectionAmbient });
+                                applyEpistemicPromptInjection(lastProjection.text);
+                            }
                         }
                     } else {
                         criticResult = {
@@ -1517,6 +1535,48 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     }
                 } else if (settings.enablePostCritic) {
                     criticClearedForIngest = true;
+                }
+
+                if (retryTarget) {
+                    const parent = chatArr[retryTarget.index];
+                    const floorKey = getMessageHostUid(parent) || retryTarget.chainKey;
+                    const attemptKey = JSON.stringify([taskToken.chatId, floorKey]);
+                    const canRetry = () => isPostCurrent() && getChatArray().length === latestIdx + 1;
+                    let retried = false;
+                    if (settings.autoRetryOnL3 === true && !settings.shadowMode && settings.enableEpistemicProjection &&
+                        canRetry() && !retryAttempts.has(attemptKey) && !workLedger.autoRetryKeys?.includes(floorKey)) {
+                        try {
+                            lastProjectionSwipeRules = pendingSwipeCorrection.rules;
+                            lastProjection = buildProjection(ledgerBefore, {
+                                ambientConstraints: prevAmbient,
+                                swipeCorrectionRules: lastProjectionSwipeRules,
+                                worldInfoIsolationRules: buildSanitizedWorldInfoIsolationRules(lastWiAudit, ledgerBefore),
+                            });
+                            if (applyEpistemicPromptInjection(lastProjection.text) === true) {
+                                retryAttempts.add(attemptKey);
+                                (workLedger.autoRetryKeys ??= []).push(floorKey);
+                                const saved = await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
+                                if (saved.ok && canRetry()) {
+                                    notifyUser('info', 'Veil 已挂载 L3 纠偏，正在请求自动重生成。');
+                                    if (canRetry()) retried = await retryGeneration({ chatId: taskToken.chatId, nodeKey: aiNodeKey }) === true;
+                                }
+                            }
+                        } catch {
+                            // 宿主入口不可用时保留同轮纠偏，供用户手动刷卡。
+                        }
+                    }
+                    if (retried) {
+                        if (workLedger.nodeStatus[aiNodeKey] === reviewingStatus) {
+                            setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.BLOCKED_CRITIC, 'l3_auto_retry');
+                        }
+                        return { ok: true, critic: criticResult, ingested: false, autoRetried: true };
+                    }
+                    if (!isPostCurrent()) return { skipped: true, reason: 'stale_before_l3_retry' };
+                    try {
+                        notifyUser('warning', 'Veil 检测到严重越权。手动刷卡时将注入本轮纠偏。');
+                    } catch {
+                        // 提示不可用时仍保留纠偏。
+                    }
                 }
 
                 if (needIngest && !criticClearedForIngest) {
@@ -1545,14 +1605,6 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         canonState: { characters: ledgerBefore.characters, facts: ledgerBefore.facts },
                         mvuSnapshot: aiMvuSnap,
                     });
-                    const epProbes = buildEpistemicUpdateProbes(ledgerBefore, {
-                        maxQuestions: 36,
-                        hasMeanwhile: framedAi.hasMeanwhile,
-                        taintedFactIds,
-                        blockedPairs: blockedByCriticPairs,
-                        latestText: cleanedLatest,
-                        mvuDirectory: aiMvuDir,
-                    });
                     // 若本次 AI 回复没有触发越权违例，也允许顺手做 MVU 联动/语义角色发现与合法私密事件捕获
                     const allowAutoCapture =
                         settings.enableAutoDiscovery !== false && blockedByCriticPairs.size === 0 && taintedFactIds.size === 0;
@@ -1564,13 +1616,24 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                                   maxChecks: 6,
                               })
                             : { questions: {}, probeMap: {} };
+                    const epProbes = buildEpistemicUpdateProbes(ledgerBefore, {
+                        maxQuestions: 36,
+                        hasMeanwhile: framedAi.hasMeanwhile,
+                        taintedFactIds,
+                        blockedPairs: blockedByCriticPairs,
+                        latestText: cleanedLatest,
+                        mvuDirectory: aiMvuDir,
+                        candidateCharacters: autoAiCandidates,
+                        autoEpistemic: settings.autoEpistemic && !taintedFactIds.size && criticResult?.overallLevel !== 'L3',
+                        events: framedAi.events,
+                    });
                     const autoSecAiProbes = allowAutoCapture
                         ? buildAutoSecretProbes(framedAi.events, { maxEventChecks: 4 })
                         : { questions: {}, probeMap: {} };
 
                     const coreAiProbes = buildCoreSceneProbes(framedAi.events, {
                         enableContrastiveCheck: settings.enableContrastiveCheck,
-                        requiredEventIds: Object.values(autoSecAiProbes.probeMap).map((probe) => probe.eventId),
+                        requiredEventIds: [...(epProbes.coverEventIds || []), ...Object.values(autoSecAiProbes.probeMap).map((probe) => probe.eventId)],
                     });
 
                     if (
@@ -1610,23 +1673,6 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             enterThreshold: settings.enterThreshold,
                         });
 
-                        const delta =
-                            Object.keys(epProbes.probeMap).length > 0
-                                ? evaluateEpistemicDelta({
-                                      ledger: ledgerBefore,
-                                      baseBeliefs: beforeState.beliefs,
-                                      answers: rIngest.answers,
-                                      probeMap: epProbes.probeMap,
-                                      sceneSummary: aiSceneSummary,
-                                      hasMeanwhile: framedAi.hasMeanwhile,
-                                      blockedFactIds: blockedByCriticPairs,
-                                      taintedFactIds,
-                                      evidenceSnippet: cleanedLatest,
-                                      messageIndex: latestIdx,
-                                      swipeId: Number(latest.swipe_id || 0),
-                                  })
-                                : { changes: [], presenceUpdates: {}, beliefUpdates: {}, presenceMap: new Map(), mwPresenceMap: new Map() };
-
                         const aiEntityEval =
                             Object.keys(autoAiEntityProbes.probeMap).length > 0
                                 ? evaluateAutoEntityVerifications({
@@ -1637,6 +1683,19 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                                       maxAutoCharacters: 48,
                                   })
                                 : null;
+                        const delta = evaluateEpistemicDelta({
+                            ledger: { ...ledgerBefore, characters: [...ledgerBefore.characters, ...(aiEntityEval?.approvedCharacters || [])] },
+                            baseBeliefs: beforeState.beliefs,
+                            answers: rIngest.answers,
+                            probeMap: { ...epProbes.probeMap, ...autoAiEntityProbes.probeMap },
+                            sceneSummary: aiSceneSummary,
+                            hasMeanwhile: framedAi.hasMeanwhile,
+                            blockedFactIds: blockedByCriticPairs,
+                            taintedFactIds,
+                            evidenceSnippet: cleanedLatest,
+                            messageIndex: latestIdx,
+                            swipeId: Number(latest.swipe_id || 0),
+                        });
                         const aiEntityChanged =
                             applyAutoEntityVerificationOutcome(workLedger, aiEntityEval, delta, latestIdx);
 
@@ -1678,7 +1737,13 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             const replayChat = Array.isArray(liveNowChat) && liveNowChat.length >= chatArr.length ? liveNowChat : chatArr;
                             syncLedgerWithChat(workLedger, replayChat);
                             const postAmbient = extractRecentAmbientConstraints(replayChat, framedAi.events, aiSceneSummary);
-                            lastProjection = buildProjection(workLedger, { ambientConstraints: postAmbient });
+                            lastProjectionAmbient = postAmbient;
+                            lastProjectionSwipeRules = getSwipeRules(replayChat);
+                            lastProjection = buildProjection(workLedger, {
+                                ambientConstraints: postAmbient,
+                                swipeCorrectionRules: lastProjectionSwipeRules,
+                                worldInfoIsolationRules: buildSanitizedWorldInfoIsolationRules(lastWiAudit, workLedger),
+                            });
                             await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
                             if (!isTaskValid(taskToken) || myTaskId !== postGenTaskId) {
                                 return { skipped: true, reason: 'stale_after_ai_persist' };
@@ -1782,7 +1847,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         for (const key of Object.keys(wiHysteresis)) delete wiHysteresis[key];
         applyWorldInfoAugmentInjection('');
         syncLedgerWithChat(currentLedger, getChatArray());
-        lastProjection = buildProjection(currentLedger);
+        lastProjectionSwipeRules = getSwipeRules(getChatArray());
+        if (!lastProjectionSwipeRules.length) pendingSwipeCorrection = null;
+        lastProjection = buildProjection(currentLedger, { swipeCorrectionRules: lastProjectionSwipeRules });
         applyEpistemicPromptInjection(
             settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
         );
@@ -1855,6 +1922,26 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             };
         },
 
+        exportSettingsJson() {
+            return JSON.stringify(Object.fromEntries(PORTABLE_SETTINGS.map((key) => [key, settings[key]])), null, 2);
+        },
+
+        async importSettingsJson(json) {
+            const data = JSON.parse(String(json || ''));
+            if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('配置必须是 JSON 对象');
+            const patch = {};
+            for (const key of PORTABLE_SETTINGS) {
+                if (!Object.hasOwn(data, key)) continue;
+                const value = data[key];
+                if (typeof value !== typeof DEFAULT_SETTINGS[key] ||
+                    (typeof value === 'number' && !Number.isFinite(value))) {
+                    throw new Error(`配置项 ${key} 格式无效`);
+                }
+                patch[key] = value;
+            }
+            if (Object.keys(patch).length) await controller.updateSettings(patch);
+        },
+
         updateSettings(patch, newSecretApiKeys = undefined) {
             return queueSettingsWrite(async () => {
                 const cleanPatch = { ...patch };
@@ -1866,6 +1953,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 if (nextOrigin !== previousOrigin && !Object.hasOwn(cleanPatch, 'customHeadersJson')) cleanPatch.customHeadersJson = '';
                 const nextSettings = { ...settings, ...cleanPatch };
                 nextSettings.projectionTone = normalizeProjectionTone(nextSettings.projectionTone);
+                nextSettings.autoRetryOnL3 = nextSettings.autoRetryOnL3 === true;
+                nextSettings.autoEpistemic = nextSettings.autoEpistemic === true;
                 if (nextSettings.enabled && nextOrigin) {
                     nextSettings.consentAccepted = true;
                     nextSettings.consentEndpointOrigin = nextOrigin;
@@ -1888,10 +1977,16 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 lastError = warning;
                 cancelAllInFlightTasks();
 
-                if (!settings.enabled || settings.shadowMode || !settings.enableEpistemicProjection) {
+                lastProjection = buildProjection(currentLedger, {
+                    ambientConstraints: lastProjectionAmbient,
+                    swipeCorrectionRules: getSwipeRules(getChatArray()),
+                    worldInfoIsolationRules: buildSanitizedWorldInfoIsolationRules(lastWiAudit, currentLedger),
+                });
+                if (isDemoSandbox || !settings.enabled || settings.shadowMode || !settings.enableEpistemicProjection) {
                     clearAllPromptInjections();
-                } else if (!settings.enableWorldInfoAugment) {
-                    applyWorldInfoAugmentInjection('');
+                } else {
+                    applyEpistemicPromptInjection(lastProjection.text);
+                    if (!settings.enableWorldInfoAugment) applyWorldInfoAugmentInjection('');
                 }
                 notifyUI();
             });
@@ -2094,6 +2189,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             for (const delta of Object.values(currentLedger.nodeDeltas)) {
                 delete delta?.presenceUpdates?.[charId];
                 if (Array.isArray(delta?.changes)) delta.changes = delta.changes.filter((change) => change.charId !== charId);
+                if (Array.isArray(delta?.mergedBeliefKeys)) {
+                    delta.mergedBeliefKeys = delta.mergedBeliefKeys.filter((key) => !key.startsWith(`${charId}::`));
+                }
                 beliefMaps.push(delta?.beliefUpdates);
             }
             for (const map of beliefMaps) {
@@ -2520,9 +2618,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             if (severeViolations.length > 0) manualCriticVetoNode = targetKey;
             else if (evalRes.passed && manualCriticVetoNode === targetKey) manualCriticVetoNode = '';
             if (severeViolations.length > 0) {
-                const parentChainKey = getLastUserChainKey(chatArr.slice(0, targetIdx), chain);
+                const parentChainKey = getLastUserNode(chatArr.slice(0, targetIdx), chain)?.chainKey;
                 const rules = buildSanitizedSwipeCorrectionRules({ ...evalRes, violations: severeViolations }, ledgerBefore);
-                if (parentChainKey && parentChainKey === getLastUserChainKey(chatArr, chain) && rules.length > 0) {
+                if (parentChainKey && parentChainKey === getLastUserNode(chatArr, chain)?.chainKey && rules.length > 0) {
                     pendingSwipeCorrection = {
                         chatId: currentChatId,
                         parentChainKey,
@@ -2539,7 +2637,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             }
 
             if (evalRes.passed && pendingSwipeCorrection?.chatId === chatId &&
-                pendingSwipeCorrection.parentChainKey === getLastUserChainKey(chatArr.slice(0, targetIdx), chain)) {
+                pendingSwipeCorrection.parentChainKey === getLastUserNode(chatArr.slice(0, targetIdx), chain)?.chainKey) {
                 pendingSwipeCorrection = null;
             }
             bus.update({ lastCritic });

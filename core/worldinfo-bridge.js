@@ -494,6 +494,43 @@ function doesContentRevealFact(content, fact) {
     return hitCount >= 2 && hitCount / tokens.length >= 0.4;
 }
 
+export function scanWorldInfoSpoilerRisks(entries = [], facts = [], sidecarMap = {}, chatId = 'default') {
+    const secretFacts = facts.filter((fact) => fact.sensitivity !== 'public' && fact.truth);
+    const describe = (value) => String(value || '').normalize('NFKC').toLowerCase().trim();
+    const profiles = secretFacts.map((fact) => ({
+        fact,
+        title: describe(fact.title),
+        core: extractFactCoreTokens(describe(fact.summary || fact.truth)),
+        entities: Array.isArray(fact.entities) ? fact.entities.map(describe).filter((x) => x.length >= 2) : [],
+    }));
+    const risks = [];
+    for (const entry of entries) {
+        const key = `${entry.world}::${entry.uid}`;
+        const meta = resolveSidecarMetaForChat(sidecarMap[key], chatId);
+        if (meta?.bindingState === 'sensitive_unbound' ||
+            (meta?.linkedFactId && secretFacts.some((fact) => fact.id === meta.linkedFactId))) continue;
+
+        const labels = [entry.comment, ...(entry.key || []), ...(entry.keysecondary || [])].map(describe);
+        const combined = [describe(entry.content), ...labels].join(' ');
+        const words = new Set(combined.match(/[a-z][a-z0-9_-]*/g) || []);
+        const contains = (text) => /^[a-z][a-z0-9_-]*$/.test(text) ? words.has(text) : combined.includes(text);
+        let best = null;
+        for (const { fact, title, core, entities } of profiles) {
+            const titleHit = title.length >= 4 && !WI_STOP_TOKENS.has(title) && contains(title);
+            const truthHit = doesContentRevealFact(combined, fact);
+            const coreHits = core.filter(contains).length;
+            const overlap = coreHits / Math.max(1, core.length);
+            const entityHits = entities.filter(contains).length;
+            if (!truthHit && !(coreHits >= 2 && overlap >= 0.40) &&
+                !(titleHit && (coreHits >= 1 || entityHits >= 1)) && entityHits < 2) continue;
+            const score = (truthHit ? 4 : 0) + (titleHit ? 2 : 0) + overlap + Math.min(entityHits, 3) * 0.5;
+            if (!best || score > best.score) best = { key, world: entry.world, label: entry.comment || entry.uid, factId: fact.id, factTitle: fact.title, score };
+        }
+        if (best) risks.push(best);
+    }
+    return risks.sort((a, b) => b.score - a.score || a.key.localeCompare(b.key)).slice(0, 10);
+}
+
 /**
  * 审计原生世界书实际激活批次是否存在泄密风险（兼容 TT / 原版 ST / 咕咕酒馆）
  * 支持显式绑定命中 + 关键词重叠防换词漏检，并自动从 loadedEntries 补齐正文！

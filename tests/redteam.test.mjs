@@ -4503,3 +4503,680 @@ test('v1.2.0 三档投影仅调引导语，完整保留脱敏、隔离盾和运�
     await restarted.runtime.controller.updateSettings({ projectionTone: 'invalid' });
     assert.equal(restarted.runtime.controller.getState().settings.projectionTone, 'standard');
 });
+
+test('合并后外部名录旧名不复活，同一秘密的冲突随分支回放和撤销', async () => {
+    const user = { is_user: true, mes: '打开封存的卷宗。' };
+    const first = { mes: '看过卷宗以后，她合上书柜。', swipe_id: 0 };
+    const alternate = { mes: '书柜打不开。', swipe_id: 1 };
+    const later = { is_user: true, mes: '青鈴在前厅，大家只听见一点风声。' };
+    const chat = [user, first, later];
+    const requests = [];
+    const roster = {
+        available: true,
+        sourceLabels: ['MVU', '柏宝书', 'ACU', '记忆增强', 'WTracker'],
+        characters: [{ name: '凌霜', presentHint: true }, { name: '青铃', aliases: ['銀羽'], presentHint: true }],
+    };
+    const { runtime, setChat } = makeRuntimeHarness({
+        ttStore: createMockTTStore(), initialChat: chat,
+        hostOverrides: { extractExternalCharacterDirectory: () => roster },
+        decideImpl: async (req) => {
+            requests.push(req);
+            return { ok: true, answers: {} };
+        },
+    });
+    await runtime.controller.updateSettings({ enabled: true, enablePostCritic: false, enableAssistantIngestion: false });
+    await runtime.loadLedgerForChat('chat_A');
+    const ledger = createEmptyBranchLedger('chat_A');
+    ledger.characters = [
+        { id: 'main', name: '凌霜', aliases: [], present: true },
+        { id: 'old', name: '青鈴', aliases: ['青铃', '銀羽'], present: true },
+    ];
+    ledger.manualFacts = ['letter', 'lock', 'rumor', 'cover', 'bothlocked'].map((id) =>
+        normalizeFact({ id, title: id, truth: '卷宗记录了铃塔地图的失窃日期' }));
+    const truth = { awareness: 'known', knowsTruth: true };
+    const fragment = { awareness: 'fragment' };
+    const rumor = { awareness: 'suspect' };
+    const lie = { awareness: 'false_belief', falseNarrative: '这是一份例行巡查公告' };
+    ledger.initialBeliefs = {
+        'main::lock': { ...truth, locked: true }, 'old::lock': fragment,
+        'main::rumor': { awareness: 'unaware' }, 'old::rumor': rumor,
+        'main::cover': { awareness: 'unaware' }, 'old::cover': lie,
+        'main::bothlocked': truth, 'old::bothlocked': rumor,
+    };
+    ledger.manualOverrides['main::bothlocked'] = { belief: rumor, locked: true };
+    ledger.manualOverrides['old::bothlocked'] = { belief: truth, locked: true };
+    const commit = (path, index, beliefUpdates) => {
+        const key = makeMessageNodeKey(path[index], index, path);
+        commitNodeDelta(ledger, key, { messageIndex: index, beliefUpdates }, { chatArr: path });
+    };
+    commit(chat, 1, { 'main::letter': truth });
+    commit(chat, 2, { 'old::letter': fragment, 'old::lock': rumor });
+    commit([user, alternate], 1, { 'old::letter': lie });
+    await runtime.controller.importLedgerJson(JSON.stringify(ledger));
+    await runtime.controller.mergeCharacters('main', 'old');
+    const state = () => runtime.controller.getState().ledger;
+    const belief = (id) => getBelief(state(), 'main', id);
+    assert.deepEqual(state().characters[0].aliases, ['青鈴', '青铃', '銀羽']);
+    assert.equal(belief('letter').knowsTruth, true);
+    assert.equal(belief('lock').knowsTruth, true);
+    assert.equal(belief('bothlocked').knowsTruth, true);
+    assert.equal(belief('rumor').awareness, 'suspect');
+    assert.equal(belief('cover').falseNarrative, lie.falseNarrative);
+    assert.doesNotMatch(JSON.stringify(state()), /"old(?:"|::)/);
+    await runtime.handlePreGeneration([user, first, later, { is_user: true, mes: '銀羽继续交谈。' }]);
+    assert.ok(requests.length);
+    assert.equal(Object.keys(requests.at(-1).questions).some((key) => key.startsWith('ad_')), false);
+    assert.deepEqual(state().characters.map((c) => c.id), ['main']);
+
+    setChat('chat_A', [user, alternate]);
+    runtime.handleHistoryStructureChanged();
+    assert.equal(belief('letter').falseNarrative, lie.falseNarrative);
+    setChat('chat_A', [user]);
+    runtime.handleHistoryStructureChanged();
+    assert.equal(belief('letter').awareness, 'unaware');
+    setChat('chat_A', chat);
+    runtime.handleHistoryStructureChanged();
+    assert.equal(belief('letter').knowsTruth, true);
+    assert.equal(await runtime.controller.undoLastLedgerReplace(), true);
+    assert.deepEqual(state().characters.map((c) => c.id), ['main', 'old']);
+    assert.equal(getBelief(state(), 'old', 'letter').awareness, 'fragment');
+});
+
+test('空白和系统楼层不占三轮，刷卡只审当前分支且长心声保留中尾', async () => {
+    const old = { is_user: true, mes: '我心里想：第四条不应出现。' };
+    const third = { is_user: true, mes: '我心里想：第三条仍需审计。' };
+    const second = { is_user: true, mes: '我心里想：重复的心声只留最近一次。' };
+    const recent = { is_user: true, swipe_id: 0, mes: '我心里想：重复的心声只留最近一次。' };
+    const noise = [{ is_user: true, is_system: true, mes: '我心里想：系统楼层。' },
+        { is_user: true, mes: '  ' }, { is_user: true, mes: '<thinking>我心里想：后台摘要。</thinking>' }];
+    const reply = { mes: '她检查了档案。' };
+    const chat = [old, third, ...noise, second, recent, reply];
+    const requests = [];
+    const { runtime, setChat } = makeRuntimeHarness({
+        ttStore: createMockTTStore(), initialChat: chat,
+        decideImpl: async (req) => {
+            requests.push(req);
+            return { ok: true, answers: { cr_mind_reading: { noul: 0.98 } } };
+        },
+    });
+    await runtime.controller.updateSettings({ enabled: true, enableAssistantIngestion: false });
+    await runtime.loadLedgerForChat('chat_A');
+    await runtime.handlePostGeneration();
+    const block = (req) => req.input.match(/<PREVIOUS_USER_INNER_THOUGHTS>\n([\s\S]+?)\n<\/PREVIOUS_USER_INNER_THOUGHTS>/)[1];
+    assert.deepEqual([...block(requests.at(-1)).matchAll(/\[#(\d+)\]/g)].map((m) => m[1]), ['6', '1']);
+    assert.doesNotMatch(block(requests.at(-1)), /第四条|系统楼层|后台摘要/);
+
+    const activeSwipe = { ...recent, swipe_id: 1, mes: '我心里想：' + '甲'.repeat(240) + '中段暗号' + '乙'.repeat(240) + '长句尾部。' };
+    setChat('chat_A', [old, third, ...noise, second, activeSwipe, { ...reply, swipe_id: 1 }]);
+    runtime.handleHistoryStructureChanged();
+    await runtime.handlePostGeneration();
+    const automatic = block(requests.at(-1));
+    assert.match(automatic, /\[#6\].*中段暗号.*长句尾部。/);
+    assert.deepEqual([...automatic.matchAll(/\[#(\d+)\]/g)].map((m) => m[1]), ['6', '5', '1']);
+    await runtime.controller.runManualCriticNow();
+    assert.equal(block(requests.at(-1)), automatic);
+});
+
+test('超小上下文预算保留长动作、尾部锚点及多段当前切镜', () => {
+    const tail = '最终她交出了钥匙。';
+    const longLine = '她把旧信展开' + '甲'.repeat(750) + '中段凭证' + '乙'.repeat(750) + tail;
+    const cuts = Array.from({ length: 8 }, (_, i) => `<meanwhile>第${i}个岗楼回复。${'暗'.repeat(365)}第${i}处暗灯熄灭。</meanwhile>`);
+    const chat = [{ mes: '昨日的背景资料'.repeat(500) }, { is_user: true, mes: longLine + '\n' + cuts.join('\n') }];
+    const { input, mainEvents, meanwhileEvents } = buildDecisionContext({ chat, targetIndex: 1, maxContextChars: 360 });
+    assert.ok(mainEvents.some((event) => event.text.includes('中段凭证') && event.text.endsWith(tail)));
+    const parallel = input.match(/<PARALLEL_MEANWHILE_SCENE>\n([\s\S]+?)\n<\/PARALLEL_MEANWHILE_SCENE>/)[1];
+    for (let i = 0; i < cuts.length; i++) assert.match(parallel, new RegExp(`第${i}处暗灯熄灭`));
+    assert.ok(meanwhileEvents.length >= cuts.length);
+    assert.doesNotMatch(parallel, /中段凭证/);
+    assert.doesNotMatch(input, /昨日的背景资料/);
+    const sampled = segmentEvents('第一句。\n中间。\n最末一句。\n<meanwhile>另一段。\n另一段的尾声。</meanwhile>', { maxEvents: 2 });
+    assert.ok(sampled.some((event) => event.scene === 'main' && event.text === '最末一句。'));
+});
+
+function sceneFixtureAnswers(questions, options = {}) {
+    return {
+        ok: true,
+        answers: Object.fromEntries(Object.entries(questions).map(([id, question]) => {
+            if (question.type === 'score') return [id, { score: 0 }];
+            if (question.type === 'noul') {
+                let noul = 0.96;
+                if (id === 'sc_deception') noul = options.deception ?? 0.02;
+                else if (id.endsWith('_public')) noul = options.public ?? 0.98;
+                else if (id.startsWith('ep_pres_')) noul = options.presence?.[id] ?? 0.96;
+                else if (id.endsWith('_nonreal_chk') || id.endsWith('_attack') || id.startsWith('ep_mw_pres_')) noul = 0.02;
+                return [id, { noul }];
+            }
+            let choice = 'none';
+            if (id === 'sc_reality') choice = options.reality || 'main_reality';
+            if (id.startsWith('ep_fact_')) choice = options.mention || 'none';
+            if (id.startsWith('ep_lrn_')) {
+                choice = options.learn?.(id, question) || options.learnChoice || 'none';
+            }
+            return [id, { choice, confidence: options.confidence ?? 0.98 }];
+        })),
+    };
+}
+
+test('全员已知的自动秘密随新角色准入和未锁定手动降级恢复，刷卡按分支重算', async () => {
+    const origin = { is_user: true, mes: '第一班巡查曾留下记录。' };
+    const quiet = { is_user: true, mes: '大家候在值班室。' };
+    const newcomer = { is_user: true, mes: '于清禾进了值班室。我向她展示账册。' };
+    const list = [];
+    const received = [];
+    const { runtime, setChat } = makeRuntimeHarness({
+        ttStore: createMockTTStore(), initialChat: [origin],
+        hostOverrides: { extractExternalCharacterDirectory: () => ({ available: true, characters: list }) },
+        decideImpl: async (req) => {
+            received.push(req.questions);
+            const disclose = Object.keys(req.questions).some((id) => id.startsWith('ad_pres_'));
+            return sceneFixtureAnswers(req.questions, disclose ? { mention: 'explicit_disclosed', learnChoice: 'full_truth' } : {});
+        },
+    });
+    await runtime.controller.updateSettings({ enabled: true, enablePostCritic: false, enableAssistantIngestion: false });
+    await runtime.loadLedgerForChat('chat_A');
+    const ledger = createEmptyBranchLedger('chat_A');
+    ledger.characters = [{ id: 'warden', name: '值班员', present: true }];
+    const fact = normalizeFact({ id: 'record', title: '丢失的账册', truth: '海图一直锁在值班室的铁柜里' });
+    commitNodeDelta(ledger, makeMessageNodeKey(origin, 0, [origin]), {
+        messageIndex: 0, addedFacts: [fact], beliefUpdates: { 'warden::record': { awareness: 'known', knowsTruth: true } },
+    }, { chatArr: [origin] });
+    await runtime.controller.importLedgerJson(JSON.stringify(ledger));
+    const turn = async (chat) => {
+        setChat('chat_A', chat);
+        assert.equal((await runtime.handlePreGeneration()).ok, true);
+        return received.at(-1);
+    };
+    assert.equal((await turn([origin, quiet])).ep_fact_record, undefined);
+    list.push({ name: '于清禾', presentHint: true });
+    const sameTurn = await turn([origin, quiet, newcomer]);
+    assert.ok(sameTurn.ep_fact_record);
+    const current = () => runtime.controller.getState().ledger;
+    const admitted = current().characters.find((ch) => ch.name === '于清禾');
+    assert.ok(admitted);
+    assert.equal(getBelief(current(), admitted.id, 'record').knowsTruth, true);
+    const next = { is_user: true, mes: '先把门关上。' };
+    assert.equal((await turn([origin, quiet, newcomer, next])).ep_fact_record, undefined);
+    await runtime.controller.setManualBelief('warden', 'record', 'suspect', { locked: false });
+    const afterRumor = [origin, quiet, newcomer, next, { is_user: true, mes: '再看一眼记录。' }];
+    assert.ok((await turn(afterRumor)).ep_lrn_warden_record);
+    await runtime.controller.setManualBelief('warden', 'record', 'unaware', { locked: false });
+    assert.ok((await turn([...afterRumor, { is_user: true, mes: '重新检查柜门。' }])).ep_fact_record);
+    setChat('chat_A', [origin, quiet, { ...newcomer, mes: '门外响了一声。', swipe_id: 1 }]);
+    runtime.handleHistoryStructureChanged();
+    assert.equal(getBelief(current(), admitted.id, 'record').knowsTruth, false);
+    assert.ok(buildEpistemicUpdateProbes(current()).questions.ep_fact_record);
+});
+
+test('自动误信只记录真实公开台词且需明确听信，高置信但不合条件一律跳过', () => {
+    const ledger = createEmptyBranchLedger('fixture');
+    ledger.characters = [
+        { id: 'guard', name: '看守', present: true },
+        { id: 'locked', name: '巡夜人', present: true },
+        { id: 'absent', name: '抄写员', present: false },
+        { id: 'informed', name: '客商', present: true },
+    ];
+    ledger.facts = [normalizeFact({ id: 'seal', title: '铜印去向', truth: '铜印被埋在白松井底，抄写员独自封住了井口' })];
+    ledger.beliefs['locked::seal'] = { awareness: 'unaware', locked: true };
+    ledger.beliefs['informed::seal'] = { awareness: 'known', knowsTruth: true };
+    const raw = '我压低声音说：“仓房今晚只是例行检修。”\n' +
+        '我心里想：“谁也不能知道是我动的手。”\n' +
+        '我又说：“铜印被埋在白松井底。”\n' +
+        '<meanwhile>他低声说：“巡查记录已经作废。”</meanwhile>';
+    const events = segmentEvents(raw, { sample: false, isUser: true });
+    const spec = buildEpistemicUpdateProbes(ledger, { autoEpistemic: true, events, hasMeanwhile: true });
+    const covers = spec.probeMap.ep_lrn_guard_seal.covers;
+    assert.deepEqual(Object.values(covers).map((c) => c.text), ['仓房今晚只是例行检修。']);
+    assert.equal(spec.questions.ep_lrn_locked_seal, undefined);
+    assert.equal(spec.questions.ep_lrn_informed_seal, undefined);
+    assert.deepEqual(spec.coverEventIds, Object.values(covers).map((c) => c.eventId));
+    assert.deepEqual(buildEpistemicUpdateProbes(ledger, { autoEpistemic: false, events }).coverEventIds, []);
+    const [choice] = Object.keys(covers);
+    const id = covers[choice].eventId;
+    const base = {
+        ep_lrn_guard_seal: { choice, confidence: 0.97 },
+        ep_lrn_absent_seal: { choice, confidence: 0.97 },
+        ep_fact_seal: { choice: 'none' },
+        ep_pres_guard: { noul: 0.97 },
+        ep_pres_absent: { noul: 0.12 },
+    };
+    const event = { id, scene: 'main', channel: 'dialogue', nowReal: 0.97, nowRealStatus: 'ok', isPublic: 0.96 };
+    const scene = { realityAccepted: true, realityLayer: 'main_reality', deceptionProb: 0.97, events: [event] };
+    const apply = (answers = base, sceneSummary = scene, options = {}) =>
+        evaluateEpistemicDelta({ ledger, answers, sceneSummary, probeMap: spec.probeMap, hasMeanwhile: true, ...options });
+    const delta = apply();
+    assert.deepEqual(Object.keys(delta.beliefUpdates), ['guard::seal']);
+    assert.equal(delta.beliefUpdates['guard::seal'].awareness, 'false_belief');
+    assert.equal(delta.beliefUpdates['guard::seal'].falseNarrative, covers[choice].text);
+    assert.equal(delta.changes[0].learnChoice, 'misled');
+    assert.equal(delta.changes[0].evidence, covers[choice].text);
+    for (const rejected of [
+        apply({ ...base, ep_lrn_guard_seal: { choice, confidence: 0.88 } }),
+        apply({ ...base, ep_lrn_guard_seal: { choice: 'misled_MISSING', confidence: 0.98 } }),
+        apply({ ...base, ep_pres_guard: undefined }),
+        apply({ ...base, ep_mw_pres_guard: { noul: 0.97 } }),
+        apply({ ...base, ep_fact_seal: { choice: 'explicit_disclosed' } }),
+        apply(base, { ...scene, deceptionProb: 0.65 }),
+        apply(base, { ...scene, realityLayer: 'flashback' }),
+        apply(base, { ...scene, events: [{ ...event, isPublic: 0.28 }] }),
+        apply(base, { ...scene, events: [] }),
+        apply(base, scene, { taintedFactIds: new Set(['seal']) }),
+        apply(base, scene, { blockedFactIds: new Set(['guard::seal']) }),
+    ]) assert.deepEqual(rejected.beliefUpdates, {});
+});
+
+test('AI 误信入账、真相覆盖、备份撤销和分支回滚都保留原口径', async () => {
+    const user = { is_user: true, mes: '我请看守留下。' };
+    const cover = '仓房今晚只是例行检修。';
+    const deceived = { mes: `管事对看守说：“${cover}”\n看守点头采信，收起了核查簿。`, swipe_id: 0 };
+    const polite = { mes: '管事对看守说：“多谢你刚才帮我掌灯。”', swipe_id: 1 };
+    const disclose = { is_user: true, mes: '我向看守公开证物：铜印被埋在白松井底。' };
+    const chat = [user, deceived];
+    const ttStore = createMockTTStore();
+    const { runtime, setChat } = makeRuntimeHarness({
+        ttStore, initialChat: chat,
+        decideImpl: async (req) => {
+            const know = req.input.includes('公开证物');
+            const heardCover = req.input.includes(cover);
+            return sceneFixtureAnswers(req.questions, {
+                deception: heardCover && !know ? 0.98 : 0.12,
+                mention: know ? 'explicit_disclosed' : 'none',
+                learn: (_id, question) => know ? 'full_truth' : Object.keys(question.criteria).find((key) => key.startsWith('misled_')),
+            });
+        },
+    });
+    await runtime.controller.updateSettings({ enabled: true, enablePostCritic: false, enableAutoDiscovery: false });
+    await runtime.loadLedgerForChat('chat_A');
+    const ledger = createEmptyBranchLedger('chat_A');
+    ledger.characters = [{ id: 'guard', name: '看守', present: true }];
+    ledger.manualFacts = [normalizeFact({ id: 'seal', title: '铜印去向', truth: '铜印被埋在白松井底' })];
+    await runtime.controller.importLedgerJson(JSON.stringify(ledger));
+    const current = () => runtime.controller.getState().ledger;
+    const belief = () => getBelief(current(), 'guard', 'seal');
+    assert.equal((await runtime.handlePostGeneration()).ingested, true);
+    assert.equal(belief().falseNarrative, cover);
+    assert.equal(belief().evidence, cover);
+    assert.match(buildEpistemicProjection(current()).text, /仓房今晚只是例行检修/);
+    assert.doesNotMatch(buildEpistemicProjection(current()).text, /白松井底/);
+
+    setChat('chat_A', [...chat, disclose]);
+    assert.equal((await runtime.handlePreGeneration()).ok, true);
+    assert.equal(belief().knowsTruth, true);
+    assert.equal(belief().falseText, '');
+    assert.equal(belief().falseNarrative, undefined);
+    setChat('chat_A', chat);
+    runtime.handleHistoryStructureChanged();
+    assert.equal(belief().falseNarrative, cover);
+
+    await runtime.controller.clearLedger();
+    assert.equal(belief().falseNarrative, undefined);
+    assert.equal(await runtime.controller.undoLastLedgerReplace(), true);
+    await runtime.loadLedgerForChat('chat_A');
+    assert.equal(belief().falseNarrative, cover);
+    setChat('chat_A', [user, polite]);
+    runtime.handleHistoryStructureChanged();
+    await runtime.handlePostGeneration();
+    assert.equal(belief().awareness, 'unaware');
+    setChat('chat_A', [user]);
+    runtime.handleHistoryStructureChanged();
+    assert.equal(belief().falseNarrative, undefined);
+    setChat('chat_A', chat);
+    runtime.handleHistoryStructureChanged();
+    assert.equal(belief().falseNarrative, cover);
+});
+
+test('L3 自动重试默认关闭，先挂载纠偏，同一楼层跨刷卡和重新加载只请求一次', async () => {
+    const user = { id: 'floor-one', is_user: true, mes: '我心里想：暗号是深海石。' };
+    const reply = { mes: '看守说出了玩家的暗号。', swipe_id: 0 };
+    const ttStore = createMockTTStore();
+    const updates = [];
+    let calls = 0;
+    let criticLevel = 0.98;
+    const hostOverrides = {
+        setExtensionPrompt(key, text) {
+            if (key === 'veil_epistemic_projection') updates.push(text);
+            return true;
+        },
+        async retryGeneration() {
+            calls++;
+            assert.match(updates.at(-1), /CRITICAL CORRECTION/);
+            assert.doesNotMatch(updates.at(-1), /深海石/);
+            return true;
+        },
+    };
+    const decideImpl = async (req) => req.purpose === 'critic'
+        ? { ok: true, answers: { cr_mind_reading: { noul: criticLevel }, cr_agency: { noul: 0.02 } } }
+        : sceneFixtureAnswers(req.questions);
+    const harness = makeRuntimeHarness({ ttStore, initialChat: [user, reply], decideImpl, hostOverrides });
+    const { runtime, setChat } = harness;
+    assert.equal(runtime.controller.getState().settings.autoRetryOnL3, false);
+    await runtime.controller.updateSettings({ enabled: true, enableAssistantIngestion: false, enableAutoDiscovery: false });
+    await runtime.loadLedgerForChat('chat_A');
+    assert.equal((await runtime.handlePostGeneration()).critic.overallLevel, 'L3');
+    assert.equal(calls, 0);
+
+    await runtime.controller.updateSettings({ autoRetryOnL3: true });
+    const first = await runtime.handlePostGeneration();
+    assert.equal(first.autoRetried, true);
+    assert.equal(calls, 1);
+    const alternate = { mes: '看守再次说出了玩家的暗号。', swipe_id: 1 };
+    setChat('chat_A', [user, alternate]);
+    runtime.handleHistoryStructureChanged();
+    assert.match(updates.at(-1), /CRITICAL CORRECTION/);
+    assert.equal((await runtime.handlePostGeneration()).critic.overallLevel, 'L3');
+    const restarted = makeRuntimeHarness({ ttStore, initialChat: [user, alternate], decideImpl, hostOverrides });
+    await restarted.runtime.loadSettingsAndSecrets();
+    await restarted.runtime.loadLedgerForChat('chat_A');
+    await restarted.runtime.handlePostGeneration();
+    assert.equal(calls, 1);
+
+    criticLevel = 0.02;
+    const next = { ...user, id: 'floor-two', mes: '我心里想：另一个藏信计划。' };
+    setChat('chat_A', [user, alternate, next, { mes: '看守去拿水。' }]);
+    runtime.handleHistoryStructureChanged();
+    assert.equal((await runtime.handlePostGeneration()).critic.overallLevel, 'L0');
+    assert.equal(calls, 1);
+    criticLevel = 0.98;
+    setChat('chat_A', [user, alternate, next, { mes: '看守复述了计划。', swipe_id: 1 }]);
+    runtime.handleHistoryStructureChanged();
+    assert.equal((await runtime.handlePostGeneration()).autoRetried, true);
+    assert.equal(calls, 2);
+});
+
+test('L3 重试在停止或无法挂载时跳过，宿主拒绝后仍能手动纠偏', async () => {
+    const user = { is_user: true, mes: '我心里想：密钥样式的口诀。' };
+    const reply = { mes: '她说出了那句口诀。' };
+    const stopped = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    let pending = true;
+    let mounting = false;
+    let calls = 0;
+    const notices = [];
+    const prompts = [];
+    const { runtime, setChat } = makeRuntimeHarness({
+        ttStore: createMockTTStore(), initialChat: [user, reply],
+        decideImpl: async (req) => {
+            if (req.purpose !== 'critic') return sceneFixtureAnswers(req.questions);
+            if (pending) {
+                entered.resolve();
+                await stopped.promise;
+            }
+            return { ok: true, answers: { cr_mind_reading: { noul: 0.98 } } };
+        },
+        hostOverrides: {
+            setExtensionPrompt(_key, text) { prompts.push(text); return mounting; },
+            retryGeneration() { calls++; throw new Error('该宿主没有重生成入口'); },
+            notifyUser(_level, text) { notices.push(text); },
+        },
+    });
+    await runtime.controller.updateSettings({ enabled: true, autoRetryOnL3: true, enableAssistantIngestion: false, enableAutoDiscovery: false });
+    await runtime.loadLedgerForChat('chat_A');
+    const inflight = runtime.handlePostGeneration();
+    await entered.promise;
+    runtime.markStoppedAssistantMessage(1);
+    runtime.cancelAllInFlightTasks();
+    stopped.resolve();
+    assert.equal((await inflight).skipped, true);
+    assert.equal((await runtime.handlePostGeneration()).reason, 'skipped_assistant_message');
+    assert.equal(calls, 0);
+    pending = false;
+
+    const second = { ...reply, swipe_id: 1 };
+    setChat('chat_A', [user, second]);
+    runtime.handleHistoryStructureChanged();
+    assert.equal((await runtime.handlePostGeneration()).critic.overallLevel, 'L3');
+    assert.equal(calls, 0);
+    mounting = true;
+    await runtime.controller.updateSettings({ shadowMode: true });
+    await runtime.handlePostGeneration();
+    assert.equal(calls, 0);
+    await runtime.controller.updateSettings({ shadowMode: false });
+    const result = await runtime.handlePostGeneration();
+    assert.equal(result.ok, true);
+    assert.equal(result.autoRetried, undefined);
+    assert.equal(calls, 1);
+    assert.match(notices.at(-1), /手动刷卡/);
+    await runtime.handlePostGeneration();
+    assert.equal(calls, 1);
+    setChat('chat_A', [user]);
+    assert.equal((await runtime.handlePreGeneration()).ok, true);
+    assert.ok(prompts.some((text) => /CRITICAL CORRECTION/.test(text)));
+});
+
+test('宿主重生成使用公开能力或外层选单，错误和生成中状态安全降级', async () => {
+    const { requestHostRegeneration } = await import('../index.js');
+    const chat = [{ is_user: true, mes: '继续。' }, { mes: '稍等。' }];
+    const calls = [];
+    const ctx = { chat, generate(type) { calls.push([this, type]); } };
+    assert.equal(await requestHostRegeneration(ctx), true);
+    assert.deepEqual(calls, [[ctx, 'regenerate']]);
+    let clicked = 0;
+    const menu = { getElementById(id) {
+        assert.equal(id, 'option_regenerate');
+        return { click() { clicked++; } };
+    } };
+    assert.equal(await requestHostRegeneration({ chat }, menu), true);
+    assert.equal(await requestHostRegeneration({ chat, isGenerating: () => true }, menu), false);
+    assert.equal(await requestHostRegeneration({ chat: [chat[0]] }, menu), false);
+    assert.equal(await requestHostRegeneration({ chat, generate: async () => { throw new Error('不可用'); } }, menu), false);
+    assert.equal(await requestHostRegeneration({ chat }, { getElementById: () => ({ disabled: true, click: assert.fail }) }), false);
+    assert.equal(await requestHostRegeneration({ chat }), false);
+    assert.equal(clicked, 1);
+});
+
+test('配置导入导出、即时预览和注入同步三档语气，连接凭据不随档迁移', async () => {
+    const ttStore = createMockTTStore();
+    const { runtime, prompts } = makeRuntimeHarness({ ttStore });
+    await runtime.loadLedgerForChat('chat_A');
+    const ledger = createDemoMysteryPreset('chat_A');
+    await runtime.controller.importLedgerJson(JSON.stringify(ledger));
+    await runtime.controller.updateSettings({
+        enabled: true, projectionTone: 'strict', autoRetryOnL3: true,
+        endpoint: 'https://fixture.test/v1', customHeadersJson: '{"X-Local-Setting":"fixture"}',
+    });
+    const projection = () => runtime.controller.getState().lastProjection.text;
+    const prompt = () => prompts.filter((p) => p.k === 'veil_epistemic_projection').at(-1).text;
+    assert.match(projection(), /严禁共享其他角色的视角/);
+    assert.equal(prompt(), projection());
+    const exported = JSON.parse(runtime.controller.exportSettingsJson());
+    assert.equal(exported.projectionTone, 'strict');
+    assert.equal(exported.autoRetryOnL3, true);
+    for (const key of ['endpoint', 'enabled', 'apiKeys', 'customHeadersJson', 'secretBoundOrigin', 'consentEndpointOrigin']) {
+        assert.equal(Object.hasOwn(exported, key), false);
+    }
+    await runtime.controller.importSettingsJson(JSON.stringify({
+        ...exported, projectionTone: 'gentle', shadowMode: true, endpoint: 'https://different.test', enabled: false,
+    }));
+    assert.match(projection(), /自然流动/);
+    assert.equal(prompt(), '');
+    assert.equal(runtime.controller.getState().settings.enabled, true);
+    assert.equal(runtime.controller.getState().settings.endpoint, 'https://fixture.test/v1');
+    await runtime.controller.enterDemoSandbox();
+    await runtime.controller.importSettingsJson(JSON.stringify({ ...exported, projectionTone: 'standard' }));
+    assert.match(projection(), /客观视角/);
+    assert.equal(prompt(), '');
+    await runtime.controller.exitDemoSandbox();
+    assert.match(prompt(), /客观视角/);
+    assert.equal(prompt(), projection());
+    await assert.rejects(runtime.controller.importSettingsJson('{"autoRetryOnL3":"true"}'), /格式无效/);
+    const restarted = makeRuntimeHarness({ ttStore });
+    await restarted.runtime.loadSettingsAndSecrets();
+    await restarted.runtime.loadLedgerForChat('chat_A');
+    assert.equal(restarted.runtime.controller.getState().settings.autoRetryOnL3, true);
+    assert.equal(restarted.runtime.controller.getState().settings.projectionTone, 'standard');
+});
+
+test('多世界书风险体检按相关性返回最多十条，排除已有门控和公开内容', async () => {
+    const { scanWorldInfoSpoilerRisks } = await import('../core/worldinfo-bridge.js');
+    const facts = [
+        normalizeFact({ id: 'seal', title: '失落铜印', truth: '工匠把铜印藏在白松井底。', summary: '铜印与白松井', entities: ['铜印', '白松井'] }),
+        normalizeFact({ id: 'schedule', title: '开放时间', truth: '书店每天上午八点开放', sensitivity: 'public' }),
+    ];
+    const entries = [
+        { world: '甲', uid: 'top', comment: '失落铜印', content: '工匠把铜印藏在白松井底。', key: ['失落铜印'] },
+        { world: '甲', uid: 'bound', comment: '失落铜印', content: '工匠把铜印藏在白松井底。' },
+        { world: '甲', uid: 'other', comment: '失落铜印', content: '工匠把铜印藏在白松井底。' },
+        { world: '乙', uid: 'public', comment: '开放时间', content: '书店每天上午八点开放' },
+        { world: '乙', uid: 'unrelated', comment: '店铺', content: '出售纸张和文具' },
+        ...Array.from({ length: 12 }, (_, i) => ({
+            world: i % 2 ? '甲' : '乙', uid: 'entry' + i, comment: '巡查备注',
+            content: '废井旁找到了铜印，记住那口白松井的记号。',
+        })),
+    ];
+    const sidecar = {
+        '甲::bound': { chatBindings: { current: { linkedFactId: 'seal' } } },
+        '甲::other': { chatBindings: { elsewhere: { linkedFactId: 'seal' } } },
+    };
+    const snapshot = structuredClone({ entries, facts, sidecar });
+    const risks = scanWorldInfoSpoilerRisks(entries, facts, sidecar, 'current');
+    assert.equal(risks.length, 10);
+    assert.equal(risks[0].key, '甲::top');
+    assert.deepEqual(new Set(risks.map((item) => item.world)), new Set(['甲', '乙']));
+    assert.ok(risks.every((item) => item.factId === 'seal'));
+    assert.ok(risks.every((item) => !['bound', 'other', 'public', 'unrelated'].includes(item.key.split('::')[1])));
+    assert.deepEqual(scanWorldInfoSpoilerRisks([...entries].reverse(), facts, sidecar, 'current'), risks);
+    assert.deepEqual({ entries, facts, sidecar }, snapshot);
+});
+
+test('世界书体检零请求，选择结果清除筛选并预选绑定，点击保存才写规则', async () => {
+    const { createVeilUI } = await import('../ui/panel.js');
+    const fact = normalizeFact({ id: 'seal', title: '失落铜印', truth: '工匠把铜印藏在白松井底。' });
+    const entries = [
+        { world: '甲', uid: 'noise', comment: '通用词条', content: '出售纸张和文具' },
+        { world: '乙', uid: 'risk', comment: '<档案>', content: fact.truth },
+    ];
+    const nodes = new Map();
+    const node = () => {
+        const handlers = new Map();
+        return {
+            value: '', addEventListener(type, handler) { handlers.set(type, handler); },
+            dispatchEvent(event) { return handlers.get(event.type)?.({ target: this }); },
+            focus() { this.focused = true; },
+        };
+    };
+    const row = { ...node(), dataset: { riskIndex: '0' } };
+    const body = {
+        set innerHTML(value) { this.markup = value; nodes.clear(); },
+        querySelectorAll: () => [],
+        querySelector(id) {
+            if (!nodes.has(id)) nodes.set(id, id === '#veil_spoiler_results'
+                ? { querySelectorAll: () => [row] } : node());
+            return nodes.get(id);
+        },
+    };
+    const modal = {
+        classList: { add() {}, contains: () => true },
+        querySelector: (id) => id === '#veil_tab_content' ? body : node(),
+        querySelectorAll: () => [],
+    };
+    const prevDoc = globalThis.document;
+    globalThis.document = { getElementById: (id) => id === 'veil_tt_workbench_modal' ? modal : null };
+    const saved = [];
+    const ledger = { facts: [fact] };
+    try {
+        const ui = createVeilUI({
+            getState: () => ({ settings: DEFAULT_SETTINGS, ledger, chatId: 'fixture',
+                loadedWiEntries: entries, availableWiWorlds: ['甲', '乙'], wiSidecarMap: {} }),
+            reloadWorldInfoEntries: () => assert.fail('体检不应重新加载或访问接口'),
+            saveWiSidecar: async (key, meta) => saved.push([key, meta.linkedFactId]),
+        });
+        ui.openModal('worldinfo');
+        assert.match(body.markup, /扫描剧透风险词条/);
+        const filter = body.querySelector('#veil_wi_filter_world');
+        filter.value = '甲';
+        filter.dispatchEvent(new Event('change'));
+        const search = body.querySelector('#veil_wi_search');
+        search.value = '通用';
+        search.dispatchEvent(new Event('input'));
+        assert.doesNotMatch(body.querySelector('#veil_wi_select').innerHTML, /乙::risk/);
+        body.querySelector('#veil_scan_spoilers').dispatchEvent(new Event('click'));
+        assert.match(body.querySelector('#veil_spoiler_results').innerHTML, /&lt;档案&gt;/);
+        row.dispatchEvent(new Event('click'));
+        assert.equal(body.querySelector('#veil_wi_filter_world').value, '');
+        assert.equal(search.value, '');
+        assert.equal(body.querySelector('#veil_wi_select').value, '乙::risk');
+        assert.equal(body.querySelector('#veil_wi_fact').value, 'seal');
+        assert.equal(body.querySelector('#veil_wi_select').focused, true);
+        assert.deepEqual(saved, []);
+        await body.querySelector('#veil_save_wi_meta').dispatchEvent(new Event('click'));
+        assert.deepEqual(saved, [['乙::risk', 'seal']]);
+    } finally {
+        if (prevDoc === undefined) delete globalThis.document;
+        else globalThis.document = prevDoc;
+    }
+});
+
+test('魔术棒菜单入口正常挂载到 #extensionsMenu、随运行/L3 状态刷新并在卸载时清理', async () => {
+    const { createVeilUI } = await import('../ui/panel.js');
+    const dom = new Map();
+    const makeEl = (id = '') => {
+        const listeners = new Map();
+        const children = [];
+        const label = { textContent: '' };
+        return {
+            id,
+            children,
+            style: {},
+            classList: {
+                set: new Set(),
+                add(c) { this.set.add(c); },
+                remove(c) { this.set.delete(c); },
+                contains(c) { return this.set.has(c); },
+                toggle(c, on) { if (on) this.set.add(c); else this.set.delete(c); },
+            },
+            appendChild(node) {
+                children.push(node);
+                node.parentElement = this;
+                if (node.id) dom.set(node.id, node);
+                return node;
+            },
+            prepend(node) { return this.appendChild(node); },
+            remove() { if (this.id) dom.delete(this.id); },
+            setAttribute() {},
+            addEventListener(type, fn) { listeners.set(type, fn); },
+            click() { listeners.get('click')?.({ preventDefault() {}, stopPropagation() {} }); },
+            querySelector(sel) {
+                if (sel === '#veil_wand_label') return label;
+                if (sel === '#veil_wand_menu_item') return dom.get('veil_wand_menu_item') || null;
+                return makeEl();
+            },
+            querySelectorAll: () => [],
+            _label: label,
+        };
+    };
+    const extMenu = makeEl('extensionsMenu');
+    const extSettings = makeEl('extensions_settings2');
+    dom.set('extensionsMenu', extMenu);
+    dom.set('extensions_settings2', extSettings);
+    const prevDoc = globalThis.document;
+    globalThis.document = {
+        head: makeEl('head'),
+        body: makeEl('body'),
+        createElement: () => makeEl(),
+        getElementById: (id) => dom.get(id) || null,
+    };
+    let state = {
+        settings: { ...DEFAULT_SETTINGS, enabled: true },
+        metrics: { lastLatencyMs: 0, breakerOpen: false },
+        ledger: createEmptyBranchLedger('wand-test'),
+        chatId: 'wand-test',
+        ledgerLoadState: 'READY',
+        hasApiKey: true,
+        lastCritic: null,
+    };
+    try {
+        const ui = createVeilUI({ getState: () => state });
+        ui.mount();
+        const wand = dom.get('veil_wand_menu_item');
+        assert.ok(wand, '魔术棒入口应挂载到 #extensionsMenu');
+        assert.equal(wand.parentElement, extMenu);
+        assert.equal(wand._label.textContent, 'Veil 帷幕（运行中）');
+        state = { ...state, lastCritic: { inconclusive: false, overallLevel: 'L3' } };
+        ui.refresh();
+        assert.equal(wand._label.textContent, 'Veil 帷幕（抓到越权）');
+        ui.unmount();
+        assert.equal(dom.has('veil_wand_menu_item'), false);
+    } finally {
+        if (prevDoc === undefined) delete globalThis.document;
+        else globalThis.document = prevDoc;
+    }
+});

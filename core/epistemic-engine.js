@@ -15,6 +15,7 @@ import {
     PRESENCE_MARK_PRESENT,
     evaluateLearningAuthorization,
     getAllowedProjectionForCharacter,
+    isTextLeakingTruth,
     normalizeBelief,
     normalizeFact,
 } from './knowledge-policy.js';
@@ -197,7 +198,9 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
     const taintedFactIds = options.taintedFactIds instanceof Set ? options.taintedFactIds : new Set(options.taintedFactIds || []);
     const blockedPairs = options.blockedPairs instanceof Set ? options.blockedPairs : new Set(options.blockedPairs || []);
 
-    const allCharacters = (ledger?.characters || []).filter((c) => !c.isPlayer);
+    const candidates = options.candidateCharacters || [];
+    const candidateIds = new Set(candidates.map((c) => c.id));
+    const allCharacters = [...(ledger?.characters || []), ...candidates].filter((c) => !c.isPlayer);
     const characters = selectActiveProbeCharacters(allCharacters, {
         latestText: options.latestText || '',
         mvuDirectory: options.mvuDirectory || null,
@@ -207,6 +210,21 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
         ...normalizeFact(f),
         autoDiscovered: f.autoDiscovered === true,
     }));
+    // 只从已有主场景事件中取完整的短台词，判别模型只能选择锚点。
+    const coverQuotes = new Map();
+    const privateTruths = facts.filter((f) => f.sensitivity !== 'public').map((f) => f.truth);
+    for (const ev of options.autoEpistemic ? options.events || [] : []) {
+        if (coverQuotes.size >= 4) break;
+        if (ev.scene !== 'main' || ev.channel !== 'dialogue') continue;
+        const quotes = [...ev.text.matchAll(/「([^」]+)」|『([^』]+)』|“([^”]+)”|"([^"]+)"/gu)];
+        if (quotes.length !== 1) continue;
+        const text = quotes[0].slice(1).find(Boolean).replace(/\s+/gu, ' ').trim();
+        if (text.length < 8 || text.length > 120 || /[<>{}\p{Cc}]|https?:\/\/|(?:实情|真相|内幕)是/u.test(text)) continue;
+        const revealsTruth = privateTruths.some((truth) => isTextLeakingTruth(text, truth) ||
+            truth.split(/[，。！？：；,.;!?]+/u).some((part) => part.trim().length >= 6 && isTextLeakingTruth(text, part)));
+        if (!revealsTruth) coverQuotes.set(`misled_${ev.id}`, { eventId: ev.id, text });
+    }
+    const coverEventIds = new Set();
     // 即使尚无登记秘密，只要有追踪角色就构建物理在场探针（支撑全自动反全知！）
     if (characters.length === 0) {
         return { questions, probeMap };
@@ -229,6 +247,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
 
     for (const ch of characters) {
         if (count >= maxQuestions) break;
+        if (candidateIds.has(ch.id)) continue;
         const qId = `ep_pres_${safeProbeId(ch.id)}`;
         const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
         const mvuCharLoc =
@@ -287,6 +306,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
         explicit_disclosed: '明确说出、承认或以确凿物证直接公开了完整真相',
     };
 
+    const mentionedFacts = new Set();
     for (const fact of facts) {
         if (count >= maxQuestions) break;
         if (fact.autoDiscovered && allCharacters.every((ch) => {
@@ -302,6 +322,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
             criteria: mentionChoices,
         };
         probeMap[qId] = { kind: 'fact_mention_main', factId: fact.id };
+        mentionedFacts.add(fact.id);
         count += 1;
 
         if (hasMeanwhile && count < maxQuestions) {
@@ -321,8 +342,12 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
         for (const fact of facts) {
             if (count >= maxQuestions) break;
             const current = getBelief(ledger, ch.id, fact.id);
+            if (!mentionedFacts.has(fact.id)) continue;
             if ((current.awareness === 'known' && current.knowsTruth) || current.locked) continue;
 
+            const covers = fact.sensitivity !== 'public' && !taintedFactIds.has(fact.id) &&
+                ['unaware', 'fragment'].includes(current.awareness) ? Object.fromEntries(coverQuotes) : {};
+            for (const cover of Object.values(covers)) coverEventIds.add(cover.eventId);
             const qId = `ep_lrn_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
             const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
             questions[qId] = {
@@ -333,10 +358,13 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
                     fragment: '只模糊听到零星只言片语或察觉表面异样，尚未拼出真相',
                     suspect: '听见关键矛盾或线索，开始明确怀疑但缺乏确凿实锤',
                     full_truth: '清晰听见完整坦白或亲眼见到确凿实证，已确信完整真相',
-                    misled: '被刻意欺骗或听信了掩盖说辞，形成了错误的认知',
+                    ...Object.fromEntries(Object.entries(covers).map(([key, cover]) => [
+                        key,
+                        `仅当 [${cover.eventId}] 在主场景说出了针对该秘密的明确虚假托词，且有证据表明该角色亲耳听见并相信这句表面说辞；仅在场、客套、沉默、猜测或态度伪装都不算`,
+                    ])),
                 },
             };
-            probeMap[qId] = { kind: 'learn', charId: ch.id, factId: fact.id };
+            probeMap[qId] = { kind: 'learn', charId: ch.id, factId: fact.id, covers, provisional: candidateIds.has(ch.id) };
             count += 1;
 
             // R27 混合合法与非法传播来源归因探针：
@@ -370,7 +398,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
         }
     }
 
-    return { questions, probeMap };
+    return { questions, probeMap, coverEventIds: [...coverEventIds] };
 }
 
 /**
@@ -405,18 +433,19 @@ export function evaluateEpistemicDelta({
 
     // 1. 提取主场景在场概率（仅在现实主时间线才更新长期 presenceUpdates，修复 P1-E / R38！）
     for (const [qId, info] of Object.entries(probeMap)) {
-        if (info.kind === 'presence') {
+        if (info.kind === 'presence' || info.kind === 'auto_entity_presence' || info.kind === 'auto_entity_mvu_presence') {
+            const charId = info.charId || info.candId;
             const p = answers[qId]?.noul;
             if (typeof p === 'number' && Number.isFinite(p)) {
-                charPresence.set(info.charId, p);
+                charPresence.set(charId, p);
                 if (isRealMainTimeline) {
-                    const ch = (ledger?.characters || []).find((c) => c.id === info.charId);
+                    const ch = (ledger?.characters || []).find((c) => c.id === charId);
                     if (ch) {
                         const isUnverifiedAuto = Boolean(ch.autoDiscovered && ch.presenceVerified === false);
                         if (p >= PRESENCE_MARK_PRESENT && (!ch.present || isUnverifiedAuto)) {
-                            presenceUpdates[info.charId] = true;
+                            presenceUpdates[charId] = true;
                         } else if (p <= PRESENCE_MARK_ABSENT && (ch.present || isUnverifiedAuto)) {
-                            presenceUpdates[info.charId] = false;
+                            presenceUpdates[charId] = false;
                         }
                     }
                 }
@@ -449,7 +478,7 @@ export function evaluateEpistemicDelta({
     for (const [qId, info] of Object.entries(probeMap)) {
         if (info.kind !== 'learn') continue;
         const ans = answers[qId];
-        if (!ans?.choice || ans.choice === 'none') continue;
+        if (typeof ans?.choice !== 'string' || ans.choice === 'none' || ans.choice === 'misled') continue;
 
         const fact = (ledger?.facts || []).find((f) => f.id === info.factId);
         const ch = (ledger?.characters || []).find((c) => c.id === info.charId);
@@ -466,7 +495,7 @@ export function evaluateEpistemicDelta({
             }
         }
 
-        const pMain = charPresence.has(info.charId) ? charPresence.get(info.charId) : ch.present ? 0.85 : 0.1;
+        const pMain = charPresence.get(info.charId) ?? (ch.present && !info.provisional ? 0.85 : 0.1);
         const pMw = charMwPresence.has(info.charId) ? charMwPresence.get(info.charId) : 0;
 
         const mainMention = factMainMention.get(info.factId);
@@ -503,11 +532,24 @@ export function evaluateEpistemicDelta({
         }
 
         const prev = normalizeBelief(activeBeliefs[pairKey]);
+        const cover = info.covers?.[ans.choice];
+        if (ans.choice.startsWith('misled_')) {
+            const event = sceneSummary?.events?.find((ev) => ev.id === cover?.eventId);
+            if (!cover || !event || !isRealMainTimeline || !(sceneSummary.deceptionProb >= 0.90) ||
+                event.scene !== 'main' || event.channel !== 'dialogue' || event.nowRealStatus !== 'ok' ||
+                event.nowReal < 0.85 || event.isPublic < 0.85 || (charPresence.get(ch.id) ?? 0) < 0.85 ||
+                pMw >= PRESENCE_MARK_PRESENT || !(ans.confidence >= 0.90) || !mainMention ||
+                mainMention === 'explicit_disclosed' || prev.locked || !['unaware', 'fragment'].includes(prev.awareness)) continue;
+        } else if (!['fragment', 'suspect', 'full_truth'].includes(ans.choice)) {
+            continue;
+        }
+        const learnChoice = cover ? 'misled' : ans.choice;
         const decision = evaluateLearningAuthorization({
             currentBelief: prev,
             fact,
-            mentionChoice: effectiveMention,
-            learnChoice: ans.choice,
+            mentionChoice: cover && mainMention === 'none' ? 'vague_hint' : effectiveMention,
+            learnChoice,
+            verifiedFalseNarrative: cover?.text,
             learnConfidence: typeof ans.confidence === 'number' ? ans.confidence : 0,
             presenceProb: pMain,
             realityAccepted,
@@ -517,7 +559,7 @@ export function evaluateEpistemicDelta({
             sceneEvidenceMissing,
             blockedByCritic,
             taintedFact,
-            evidenceSnippet,
+            evidenceSnippet: cover?.text || evidenceSnippet,
         });
 
         if (!decision.allowed) continue;
@@ -535,7 +577,7 @@ export function evaluateEpistemicDelta({
             to: decision.nextBelief.awareness,
             knowsTruth: decision.nextBelief.knowsTruth,
             maxClueLevel: decision.nextBelief.maxClueLevel,
-            learnChoice: ans.choice,
+            learnChoice,
             confidence: Number((ans.confidence || 0).toFixed(3)),
             evidence: decision.nextBelief.evidence,
         });
@@ -632,7 +674,7 @@ export function buildEpistemicProjection(ledger, options = {}) {
 
     if (swipeCorrectionRules.length > 0) {
         sections.push(
-            `<SWIPE_CORRECTION_GUARD>\n本次为重新生成，请务必避免上一版回复中的越权错误：\n${swipeCorrectionRules.map((r) => `  - ${r}`).join('\n')}\n</SWIPE_CORRECTION_GUARD>`,
+            `<SWIPE_CORRECTION_GUARD>\nCRITICAL CORRECTION · 本次为重新生成，请务必避免上一版回复中的越权错误：\n${swipeCorrectionRules.map((r) => `  - ${r}`).join('\n')}\n</SWIPE_CORRECTION_GUARD>`,
         );
     }
 

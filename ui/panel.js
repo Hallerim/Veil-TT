@@ -4,13 +4,22 @@
  */
 
 import { getBelief } from '../core/epistemic-engine.js';
-import { openWorldInfoEntryInTT, resolveSidecarMetaForChat } from '../core/worldinfo-bridge.js';
+import { openWorldInfoEntryInTT, resolveSidecarMetaForChat, scanWorldInfoSpoilerRisks } from '../core/worldinfo-bridge.js';
 import { isLocalEndpoint, RECOMMENDED_DECISION_MODELS, resolveActualRequestTarget } from '../core/decisions-client.js';
 
 const STYLE_ID = 'veil_tt_styles_v21';
 const DRAWER_ID = 'veil_tt_drawer_card';
 const MODAL_ID = 'veil_tt_workbench_modal';
 const WAND_ITEM_ID = 'veil_wand_menu_item';
+
+function downloadJson(text, filename) {
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 const BELIEF_CYCLE = ['unaware', 'fragment', 'suspect', 'known_clue', 'known_truth', 'false_belief'];
 
@@ -169,12 +178,34 @@ function injectStyles() {
             justify-content: space-between;
             gap: 10px;
         }
+        #${MODAL_ID} .veil-title-row {
+            display: flex;
+            align-items: center;
+            flex: 1 1 auto;
+            min-width: 0;
+            gap: 8px;
+        }
+        #${MODAL_ID} .veil-title-row strong {
+            font-size: 15px;
+            flex: none;
+            white-space: nowrap;
+            word-break: keep-all;
+        }
+        #veil_modal_status_line {
+            min-width: 0;
+            font-size: 12px;
+            color: #9eb3e0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
         #${MODAL_ID} .veil-tabs {
             display: flex;
             gap: 6px;
             padding: 8px 14px;
             background: #161b2a;
             border-bottom: 1px solid rgba(130, 156, 220, 0.16);
+            flex: none;
             flex-wrap: wrap;
         }
         #${MODAL_ID} .veil-tab {
@@ -193,6 +224,7 @@ function injectStyles() {
         }
         #${MODAL_ID} .veil-body {
             flex: 1;
+            min-height: 0;
             overflow-y: auto;
             padding: 14px 16px;
         }
@@ -315,11 +347,14 @@ function injectStyles() {
                 border-radius: 0;
                 border: none;
             }
+            #${MODAL_ID} .veil-header { padding: 10px 12px; }
             #${MODAL_ID} .veil-tabs {
                 overflow-x: auto;
+                max-width: 100%;
+                overscroll-behavior-x: contain;
                 -webkit-overflow-scrolling: touch;
                 flex-wrap: nowrap;
-                padding: 8px 10px 0;
+                padding: 6px 10px;
             }
             #${MODAL_ID} .veil-tab {
                 white-space: nowrap;
@@ -393,14 +428,15 @@ export function createVeilUI(controller) {
         if (drawerMountObserver || typeof MutationObserver !== 'function' || !document.body) return;
         drawerMountObserver = new MutationObserver(() => {
             const target = findPreferredDrawerContainer();
-            if (target && drawerEl && drawerEl.parentElement !== target) {
-                target.prepend(drawerEl);
+            if (target && (!drawerEl || drawerEl.parentElement !== target)) {
+                mountDrawer();
+                renderDrawer();
             }
             const extMenu = document.getElementById('extensionsMenu');
             if (extMenu && !extMenu.querySelector(`#${WAND_ITEM_ID}`)) {
                 mountWandMenuItem();
             }
-            const drawerDone = !drawerEl || (target && drawerEl.parentElement === target);
+            const drawerDone = Boolean(target && drawerEl && drawerEl.parentElement === target);
             const wandDone = Boolean(extMenu && extMenu.querySelector(`#${WAND_ITEM_ID}`));
             if (drawerDone && wandDone && drawerMountObserver) {
                 drawerMountObserver.disconnect();
@@ -418,22 +454,21 @@ export function createVeilUI(controller) {
     }
 
     function mountDrawer() {
-        const preferred = findPreferredDrawerContainer();
-        const container = preferred || document.body;
+        const container = findPreferredDrawerContainer();
+        if (!container) {
+            ensureDeferredMountObserver();
+            return;
+        }
 
         let el = document.getElementById(DRAWER_ID);
         if (!el) {
             el = document.createElement('div');
             el.id = DRAWER_ID;
             container.prepend(el);
-        } else if (preferred && el.parentElement !== preferred) {
-            preferred.prepend(el);
+        } else if (el.parentElement !== container) {
+            container.prepend(el);
         }
         drawerEl = el;
-
-        if (!preferred) {
-            ensureDeferredMountObserver();
-        }
     }
 
     /**
@@ -463,7 +498,6 @@ export function createVeilUI(controller) {
                 ev.preventDefault();
                 ev.stopPropagation();
                 openModal('overview');
-                // 在非咕咕酒馆上，点击后顺手收起已展开的魔术棒浮层
                 try {
                     const isGugu = Boolean(window.__dlHostDomCompatInstalled || window.__dlExtDynamicImport);
                     if (!isGugu && extMenu && getComputedStyle(extMenu).display !== 'none') {
@@ -520,9 +554,9 @@ export function createVeilUI(controller) {
             el.innerHTML = `
                 <div class="veil-dialog" role="dialog" aria-label="Veil 工作台">
                     <div class="veil-header">
-                        <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
-                            <strong style="font-size:15px;white-space:nowrap;flex-shrink:0;">Veil 帷幕</strong>
-                            <span id="veil_modal_status_line" style="font-size:12px;color:#9eb3e0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+                        <div class="veil-title-row">
+                            <strong>Veil 帷幕</strong>
+                            <span id="veil_modal_status_line"></span>
                         </div>
                         <button type="button" class="veil-btn" id="veil_wb_close" style="white-space:nowrap;flex-shrink:0;">关闭</button>
                     </div>
@@ -963,16 +997,7 @@ export function createVeilUI(controller) {
             refresh(true);
         });
         container.querySelector('#veil_export_json')?.addEventListener('click', () => {
-            const json = controller.exportLedgerJson();
-            const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `veil-ledger-${Date.now()}.json`;
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            downloadJson(controller.exportLedgerJson(), `veil-ledger-${Date.now()}.json`);
         });
         container.querySelector('#veil_import_btn')?.addEventListener('click', () => {
             container.querySelector('#veil_import_file')?.click();
@@ -1336,6 +1361,10 @@ export function createVeilUI(controller) {
                             ${
                                 entries.length
                                     ? `
+                                    <div class="veil-mini-row" style="margin-bottom:8px;">
+                                        <button type="button" class="veil-btn" id="veil_scan_spoilers">扫描剧透风险词条</button>
+                                    </div>
+                                    <div id="veil_spoiler_results" aria-live="polite"></div>
                                     <div class="veil-grid-2" style="margin-bottom:8px;">
                                         <div class="veil-field" style="margin-bottom:0;">
                                             <label>按书筛选</label>
@@ -1499,6 +1528,38 @@ export function createVeilUI(controller) {
 
         container.querySelector('#veil_wi_select')?.addEventListener('change', fillSidecarForm);
         fillSidecarForm();
+
+        container.querySelector('#veil_scan_spoilers')?.addEventListener('click', () => {
+            const results = container.querySelector('#veil_spoiler_results');
+            if (!results) return;
+            const risks = scanWorldInfoSpoilerRisks(entries, facts, sidecarMap, state.chatId);
+            results.innerHTML = risks.length
+                ? `<ul>${risks.map((risk, i) =>
+                    `<li><button type="button" class="veil-btn" data-risk-index="${i}">[${escHtml(risk.world)}] ${escHtml(risk.label)}</button> · ${escHtml(risk.factTitle)}</li>`
+                ).join('')}</ul>`
+                : '<p>已加载词条中未发现明显的未绑定剧透风险。</p>';
+            results.querySelectorAll('[data-risk-index]').forEach((button) => {
+                button.addEventListener('click', () => {
+                    const risk = risks[Number(button.dataset.riskIndex)];
+                    if (!risk) return;
+                    const selection = container.querySelector('#veil_wi_select');
+                    const worldFilter = container.querySelector('#veil_wi_filter_world');
+                    const search = container.querySelector('#veil_wi_search');
+                    if (!selection || !worldFilter || !search) return;
+                    wiFilterWorld = worldFilter.value = '';
+                    search.value = '';
+                    search.dispatchEvent(new Event('input'));
+                    selection.value = risk.key;
+                    fillSidecarForm();
+                    const factSelect = container.querySelector('#veil_wi_fact');
+                    if (factSelect) {
+                        factSelect.value = risk.factId;
+                        modalDraftDirty = true;
+                    }
+                    selection.focus();
+                });
+            });
+        });
 
         container.querySelector('#veil_scan_wi_btn')?.addEventListener('click', async () => {
             await controller.reloadWorldInfoEntries();
@@ -1693,9 +1754,11 @@ export function createVeilUI(controller) {
                 <div style="display:flex;flex-wrap:wrap;gap:14px;margin:10px 0;">
                     <label><input type="checkbox" id="veil_chk_enabled" ${s.enabled ? 'checked' : ''} /> 启用 Veil</label>
                     <label><input type="checkbox" id="veil_chk_auto" ${s.enableAutoDiscovery !== false ? 'checked' : ''} /> 全自动反全知（自动发现人物与私密事件）</label>
+                    <label><input type="checkbox" id="veil_chk_auto_epistemic" ${s.autoEpistemic !== false ? 'checked' : ''} /> 自动记录听信的掩盖说辞</label>
                     <label><input type="checkbox" id="veil_chk_shadow" ${s.shadowMode ? 'checked' : ''} /> 仅预览模式（不注入提示词）</label>
                     <label><input type="checkbox" id="veil_chk_proj" ${s.enableEpistemicProjection ? 'checked' : ''} /> 注入角色认知边界</label>
                     <label><input type="checkbox" id="veil_chk_critic" ${s.enablePostCritic ? 'checked' : ''} /> 生成后越权审计</label>
+                    <label><input type="checkbox" id="veil_chk_auto_retry" ${s.autoRetryOnL3 === true ? 'checked' : ''} /> L3 自动重生成（每个用户楼层最多一次）</label>
                     <label><input type="checkbox" id="veil_chk_ai_ingest" ${s.enableAssistantIngestion !== false ? 'checked' : ''} /> AI 回复传播入账</label>
                     <label><input type="checkbox" id="veil_chk_wi" ${s.enableWorldInfoAugment ? 'checked' : ''} /> 世界书语义补充</label>
                     <label><input type="checkbox" id="veil_chk_contrast" ${s.enableContrastiveCheck ? 'checked' : ''} /> 正反双问校验</label>
@@ -1705,7 +1768,12 @@ export function createVeilUI(controller) {
                     启用后会将最近 ${escHtml(s.contextTurns)} 轮清洗后的剧情正文发往你配置的端点做判别。
                 </div>
 
-                <button type="button" class="veil-btn primary" id="veil_save_settings_btn">保存配置</button>
+                <div class="veil-mini-row">
+                    <button type="button" class="veil-btn primary" id="veil_save_settings_btn">保存配置</button>
+                    <button type="button" class="veil-btn" id="veil_export_settings_btn">导出配置</button>
+                    <button type="button" class="veil-btn" id="veil_import_settings_btn">导入配置</button>
+                    <input type="file" id="veil_import_settings_file" accept=".json,application/json" hidden />
+                </div>
             </div>
 
             <div class="veil-box">
@@ -1737,6 +1805,8 @@ export function createVeilUI(controller) {
                     enableEpistemicProjection: Boolean(container.querySelector('#veil_chk_proj')?.checked),
                     projectionTone: container.querySelector('#veil_set_projection_tone')?.value || 'standard',
                     enablePostCritic: Boolean(container.querySelector('#veil_chk_critic')?.checked),
+                    autoEpistemic: Boolean(container.querySelector('#veil_chk_auto_epistemic')?.checked),
+                    autoRetryOnL3: Boolean(container.querySelector('#veil_chk_auto_retry')?.checked),
                     enableAssistantIngestion: Boolean(container.querySelector('#veil_chk_ai_ingest')?.checked),
                     enableWorldInfoAugment: Boolean(container.querySelector('#veil_chk_wi')?.checked),
                     enableContrastiveCheck: Boolean(container.querySelector('#veil_chk_contrast')?.checked),
@@ -1884,6 +1954,25 @@ export function createVeilUI(controller) {
                 lastLabOutput = '配置已保存。';
             } catch (err) {
                 lastLabOutput = `保存失败：${err?.message || err}`;
+            }
+            refresh(true);
+        });
+
+        container.querySelector('#veil_export_settings_btn')?.addEventListener('click', () => {
+            downloadJson(controller.exportSettingsJson(), 'veil-settings.json');
+        });
+        const settingsFile = container.querySelector('#veil_import_settings_file');
+        container.querySelector('#veil_import_settings_btn')?.addEventListener('click', () => settingsFile?.click());
+        settingsFile?.addEventListener('change', async () => {
+            const file = settingsFile.files?.[0];
+            if (!file) return;
+            settingsFile.value = '';
+            try {
+                await controller.importSettingsJson(await file.text());
+                settingsFormDirty = false;
+                lastLabOutput = '配置已导入。';
+            } catch (err) {
+                lastLabOutput = `导入失败：${err?.message || err}`;
             }
             refresh(true);
         });

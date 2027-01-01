@@ -59,6 +59,8 @@ export const DEFAULT_SETTINGS = {
     projectionTone: 'standard', // 'gentle' | 'standard' | 'strict'
     enableEpistemicProjection: true,
     enableAutoDiscovery: true,
+    autoEpistemic: true,
+    autoRetryOnL3: false,
     enablePostCritic: true,
     enableAssistantIngestion: true,
     enableWorldInfoAugment: true,

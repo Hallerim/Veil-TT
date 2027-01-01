@@ -434,7 +434,7 @@ function sampleBalanced(arr, limit) {
     return [...pickedIdx].sort((a, b) => a - b).map((idx) => arr[idx]);
 }
 
-function buildRawEventsFromText(cleanText, sceneName, speaker, isUser) {
+function buildRawEventsFromText(cleanText, sceneName, speaker, isUser, preserveText) {
     const out = [];
     const paragraphs = cleanText
         .split(/\n+/)
@@ -446,7 +446,7 @@ function buildRawEventsFromText(cleanText, sceneName, speaker, isUser) {
             out.push({ scene: sceneName, speaker, isUser, channel: 'ooc', text: para.slice(0, 320) });
             continue;
         }
-        const chunks = chunkLongParagraph(para, 360);
+        const chunks = preserveText ? [para] : chunkLongParagraph(para, 360);
         for (const chunk of chunks) {
             const sentences = splitSentencesPreservingQuotes(chunk);
             if (sentences.length <= 2) {
@@ -492,15 +492,16 @@ export function segmentEvents(rawText, options = {}) {
     const maxEvents = options.sample === false ? Infinity : Math.max(2, Number(options.maxEvents) || 8);
 
     const { mainText, meanwhileText } = extractNarrativeChannels(rawText);
-    const mainRaw = mainText ? buildRawEventsFromText(mainText, 'main', speaker, isUser) : [];
-    const mwRaw = meanwhileText ? buildRawEventsFromText(meanwhileText, 'meanwhile', speaker, isUser) : [];
+    const preserveText = options.sample === false || options.preserveText === true;
+    const mainRaw = mainText ? buildRawEventsFromText(mainText, 'main', speaker, isUser, preserveText) : [];
+    const mwRaw = meanwhileText ? buildRawEventsFromText(meanwhileText, 'meanwhile', speaker, isUser, preserveText) : [];
 
     // 有平行场景时至少给平行场景保留 2 个槽位（绝不出现 budget=1 丢句）
     const mwBudget = mwRaw.length > 0 ? Math.min(mwRaw.length, Math.max(2, Math.floor(maxEvents / 3))) : 0;
-    const mainBudget = Math.max(1, maxEvents - mwBudget);
+    const mainBudget = Math.max(2, maxEvents - mwBudget);
 
     const selectedMain = sampleBalanced(mainRaw, mainBudget);
-    const selectedMw = sampleBalanced(mwRaw, mwBudget);
+    const selectedMw = options.preserveText ? mwRaw : sampleBalanced(mwRaw, mwBudget);
     const combined = [...selectedMain, ...selectedMw];
 
     return combined.map((ev, idx) => ({
@@ -844,6 +845,7 @@ export function buildDecisionContext({
                   speaker: targetItem.speaker,
                   isUser: targetItem.isUser,
                   maxEvents: 14,
+                  preserveText: true,
               })
             : []);
 

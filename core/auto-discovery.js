@@ -220,7 +220,8 @@ export function proposeEntityCandidates({
         return key && !rosterNameCounts.has(key) && rosterAliasCounts.get(key) === 1;
     });
     const tracked = existingCharacters || [];
-    const isTracked = (name) => tracked.some((c) => sameName(c.name, name)) ||
+    const isTracked = (name) => tracked.some((c) => sameName(c.name, name) ||
+        (c.mergedAliases || []).some((alias) => exactName(alias, name) || equivalentCharacterNames(alias, name))) ||
         (!rosterNameCounts.has(normalizeCharacterName(name)) &&
             tracked.some((c) => (c.aliases || []).some((alias) => sameName(alias, name))));
 

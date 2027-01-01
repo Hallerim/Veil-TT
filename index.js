@@ -82,17 +82,35 @@ function getSafeChatArray() {
 
 function setHostExtensionPrompt(key, text, depth = 1) {
     const ctx = getSTContext();
-    if (!ctx || typeof ctx.setExtensionPrompt !== 'function') return;
+    if (!ctx || typeof ctx.setExtensionPrompt !== 'function') return false;
     const pos = ctx.extension_prompt_types?.IN_CHAT ?? 1;
     const role = ctx.extension_prompt_roles?.SYSTEM ?? 0;
     try {
-        ctx.setExtensionPrompt(key, text || '', pos, depth, false, role);
+        return ctx.setExtensionPrompt(key, text || '', pos, depth, false, role) !== false;
     } catch {
         try {
-            ctx.setExtensionPrompt(key, text || '', pos, depth);
+            return ctx.setExtensionPrompt(key, text || '', pos, depth) !== false;
         } catch {
-            // ignore
+            return false;
         }
+    }
+}
+
+export async function requestHostRegeneration(ctx, doc) {
+    try {
+        if (!ctx || ctx.isGenerating?.()) return false;
+        const reply = ctx.chat?.at(-1);
+        if (!reply || reply.is_user || reply.is_system) return false;
+        const button = doc?.getElementById?.('option_regenerate');
+        if (ctx.groupId == null || ctx.groupId === '') {
+            if (typeof ctx.generate === 'function') return await ctx.generate('regenerate') !== false;
+        }
+        if (typeof button?.click !== 'function' || button.disabled ||
+            button.getAttribute?.('aria-disabled') === 'true') return false;
+        button.click();
+        return true;
+    } catch {
+        return false;
     }
 }
 
@@ -129,6 +147,12 @@ const runtime = createVeilRuntime({
         getPlayerName: getHostPlayerName,
         setExtensionPrompt: setHostExtensionPrompt,
         emitWorldInfoExtra: emitHostWorldInfoExtra,
+        retryGeneration: ({ chatId, nodeKey }) => {
+            const chat = getSafeChatArray();
+            if (disposed || stoppedChatId === chatId || chatId !== getActiveChatId() ||
+                computeChatChain(chat).at(-1)?.nodeKey !== nodeKey) return false;
+            return requestHostRegeneration(getSTContext(), globalThis.document);
+        },
         onStateChange: () => ui?.refresh?.(),
         notifyUser: (level, message) => {
             try {
@@ -374,7 +398,7 @@ async function initOnce() {
     if (disposed) return;
     if (!et?.WORLD_INFO_ACTIVATED) void bindTTWorldInfoAudit();
     ui.refresh();
-    console.info(`[Veil-TT] Initialized successfully (v1.2.0, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
+    console.info(`[Veil-TT] Initialized successfully (v1.3.0, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
 }
 
 function disposeVeil() {

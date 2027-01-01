@@ -11,7 +11,7 @@
 
 import { shortHash } from './store.js';
 import { cleanMessageText } from './context-framer.js';
-import { normalizeBelief, normalizeFact } from './knowledge-policy.js';
+import { normalizeBelief, normalizeFact, preferMergedBelief } from './knowledge-policy.js';
 
 export const NODE_STATUS = {
     PENDING: 'pending',
@@ -122,10 +122,12 @@ export function migrateLedgerToV2(raw, chatId = 'default') {
     if (!raw || typeof raw !== 'object') return createEmptyBranchLedger(chatId);
     const base = createEmptyBranchLedger(raw.chatId || chatId);
     base.revision = Number(raw.revision || 1);
+    if (Array.isArray(raw.autoRetryKeys)) base.autoRetryKeys = raw.autoRetryKeys.filter((key) => typeof key === 'string');
     base.characters = (Array.isArray(raw.characters) ? raw.characters : []).map((c) => ({
         id: String(c.id),
         name: String(c.name || c.id),
         aliases: Array.isArray(c.aliases) ? c.aliases.map(String) : [],
+        ...(Array.isArray(c.mergedAliases) ? { mergedAliases: c.mergedAliases.map(String) } : {}),
         isPlayer: Boolean(c.isPlayer),
         present: Boolean(c.present),
         initialPresent: c.initialPresent !== undefined ? Boolean(c.initialPresent) : Boolean(c.present),
@@ -472,11 +474,17 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
                 }
             }
 
+            const replayedBeliefChanges = new Map();
+            const mergedBeliefKeys = new Set(Array.isArray(delta.mergedBeliefKeys) ? delta.mergedBeliefKeys : []);
             if (delta.beliefUpdates && typeof delta.beliefUpdates === 'object') {
                 for (const [bKey, nextBelief] of Object.entries(delta.beliefUpdates)) {
                     const [cid, fid] = bKey.split('::');
                     if (!validCharIds.has(cid) || !activeFactsMap.has(fid)) continue;
+                    const previous = beliefs[bKey];
+                    const merged = mergedBeliefKeys.has(bKey);
+                    if (merged && preferMergedBelief(previous, nextBelief) !== nextBelief) continue;
                     beliefs[bKey] = normalizeBelief(nextBelief);
+                    if (merged) replayedBeliefChanges.set(bKey, previous?.awareness || 'unaware');
                 }
             }
 
@@ -487,7 +495,14 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
             if (Array.isArray(delta.changes)) {
                 for (const chg of delta.changes) {
                     if (validCharIds.has(chg.charId) && activeFactsMap.has(chg.factId)) {
-                        activeLogs.unshift(chg);
+                        const key = `${chg.charId}::${chg.factId}`;
+                        if (mergedBeliefKeys.has(key)) {
+                            if (!replayedBeliefChanges.has(key) || chg.to !== beliefs[key]?.awareness) continue;
+                            activeLogs.unshift({ ...chg, from: replayedBeliefChanges.get(key) });
+                            replayedBeliefChanges.delete(key);
+                        } else {
+                            activeLogs.unshift(chg);
+                        }
                     }
                 }
             }
