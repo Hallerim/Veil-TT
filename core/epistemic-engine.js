@@ -344,11 +344,12 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
                 const illegalLeakers = allCharacters.filter((other) => blockedPairs.has(beliefKey(other.id, fact.id)));
                 if (authorizedHolders.length > 0 && illegalLeakers.length > 0) {
                     const srcId = `ep_src_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
-                    const authNames = authorizedHolders.map((x) => x.name).join('、');
-                    const leakNames = illegalLeakers.map((x) => x.name).join('、');
+                    const fmtWithAlias = (x) => (x.aliases?.length ? `${x.name}(${x.aliases.slice(0, 2).join('/')})` : x.name);
+                    const authNames = authorizedHolders.map(fmtWithAlias).join('、');
+                    const leakNames = illegalLeakers.map(fmtWithAlias).join('、');
                     questions[srcId] = {
                         type: 'choice',
-                        instructions: `针对本轮回复中「${ch.name}」获知秘密「${fact.title}」的直接信息来源：它主要是从合法知情者（${authNames}）的公开披露或物证中获得的，还是从越权泄密者（${leakNames}）口中听来的？`,
+                        instructions: `针对本轮回复中「${ch.name}」${aliasHint}获知秘密「${fact.title}」的直接信息来源：它主要是从合法知情者（${authNames}）的公开披露或物证中获得的，还是从越权泄密者（${leakNames}）口中听来的？`,
                         criteria: {
                             from_authorized_holder: `直接来自合法知情者（${authNames}）的亲口承认、展示的实证或独立物证`,
                             from_unauthorized_leaker: `仅来自越权泄密者（${leakNames}）的违规发言`,

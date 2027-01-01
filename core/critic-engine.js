@@ -217,7 +217,7 @@ export function buildPostGenerationCriticProbes({
             const seqId = `cr_seq_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
             questions[seqId] = {
                 type: 'choice',
-                instructions: `结合 <ASSISTANT_REPLY> 的行文先后顺序，针对秘密「${fact.truth}」与角色「${ch.name}」：在「${ch.name}」谈及或基于该秘密行动之前，是否已有其他角色先一步在现场公开披露了该真相？`,
+                instructions: `结合 <ASSISTANT_REPLY> 的行文先后顺序，针对秘密「${fact.truth}」与角色「${ch.name}」${aliasNote}：在「${ch.name}」谈及或基于该秘密行动之前，是否已有其他角色先一步在现场公开披露了该真相？`,
                 criteria: {
                     authorized_revealed_first: '前文确有其他角色先明确公开披露了完整真相，之后该角色才作出反应',
                     unauthorized_spoke_first: '该角色在别人公开披露之前就自己先说出了真相',

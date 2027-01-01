@@ -213,7 +213,16 @@ export function proposeEntityCandidates({
 
             if (mentionedInRecent || atCurrentLocation) {
                 const importanceBonus = mc.important ? 4 : 0;
-                const boost = (atCurrentLocation && mentionedInRecent ? 28 : atCurrentLocation ? 24 : 20) + importanceBonus;
+                // 正文刚提及的角色优先级必须高于“仅同地点但本轮未开口的库内路人”，防同城龙套挤掉当前发言者
+                const baseBoost =
+                    atCurrentLocation && mentionedInRecent
+                        ? 32
+                        : mentionedInRecent
+                          ? 26
+                          : atCurrentLocation
+                            ? 18
+                            : 16;
+                const boost = baseBoost + importanceBonus;
                 candidateScores.set(clean, (candidateScores.get(clean) || 0) + boost);
                 mvuMetaByName.set(clean, {
                     aliases: Array.isArray(mc.aliases) ? mc.aliases : [],

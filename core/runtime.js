@@ -115,6 +115,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     let lastWiEvaluations = [];
     let lastUserEvents = [];
     let lastLinkedSources = [];
+    let fetchedModels = [];
     let lastError = '';
     // Critic 抓到 L3 越权后的脱敏 Swipe 自动纠偏缓存：{ chatId, parentChainKey, rules: string[], createdAt }
     let pendingSwipeCorrection = null;
@@ -157,6 +158,35 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             }
             postGenAbort = null;
         }
+    }
+
+    function collectRecentEpistemicChanges(ledgerObj, chatArr = [], limit = 10) {
+        if (!ledgerObj) return [];
+        const activeKeys = new Set(
+            computeChatChain(chatArr || [])
+                .filter(Boolean)
+                .map((n) => n.nodeKey),
+        );
+        const deltas = Object.values(ledgerObj.nodeDeltas || {});
+        const out = [];
+        for (const d of deltas) {
+            if (!d || !Array.isArray(d.changes) || d.changes.length === 0) continue;
+            if (activeKeys.size > 0 && d.nodeKey && !activeKeys.has(d.nodeKey)) continue;
+            for (const ch of d.changes) {
+                out.push({
+                    messageIndex: Number.isFinite(Number(ch.messageIndex)) ? Number(ch.messageIndex) : Number(d.messageIndex || 0),
+                    timestamp: Number(ch.timestamp || d.updatedAt || 0),
+                    charName: ch.charName || ch.charId || '角色',
+                    factTitle: ch.factTitle || ch.factId || '秘密',
+                    from: ch.from || 'unaware',
+                    to: ch.to || 'known',
+                    knowsTruth: Boolean(ch.knowsTruth),
+                    evidence: String(ch.evidence || d.evidence || '').slice(0, 60),
+                });
+            }
+        }
+        out.sort((a, b) => b.messageIndex - a.messageIndex || b.timestamp - a.timestamp);
+        return out.slice(0, limit);
     }
 
     function buildSanitizedWorldInfoIsolationRules(wiAudit, ledger) {
@@ -1566,6 +1596,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 lastWiAudit,
                 lastWiEvaluations,
                 linkedSources: liveSources,
+                fetchedModels,
+                recentChanges: collectRecentEpistemicChanges(currentLedger, getChatArray(), 10),
                 loadedWiEntries: loadedWiChatId === currentChatId ? loadedWiEntries : [],
                 loadedWiWorlds: loadedWiChatId === currentChatId ? [...loadedWiByWorld.keys()] : [],
                 availableWiWorlds,
@@ -2022,6 +2054,169 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             delete wiSidecarMap[entryKey];
             await store.setJson('wi_meta', 'sidecar_map', wiSidecarMap);
             notifyUI();
+        },
+
+        /**
+         * 拉取远端可用模型列表（支持直接用表单临时地址/Key，绝不向陌生新域偷带旧 Key！）
+         */
+        async fetchAvailableModels(tempOverrides = {}) {
+            const tempSettings = {
+                ...settings,
+                ...(tempOverrides.patch || {}),
+            };
+            const targetOrigin = getOriginSafe(tempSettings.endpoint);
+            let useKey = '';
+            if (tempOverrides.newKey !== undefined && String(tempOverrides.newKey).trim()) {
+                useKey = String(tempOverrides.newKey).trim();
+            } else if (!settings.secretBoundOrigin || !targetOrigin || targetOrigin === settings.secretBoundOrigin) {
+                useKey = secretApiKeys;
+            } else {
+                return {
+                    ok: false,
+                    models: [],
+                    decisionModels: [],
+                    error: `当前端点域名 (${targetOrigin}) 与已保存 Key 绑定的域名 (${settings.secretBoundOrigin}) 不同，请先在下方输入新 Key 或确认绑定后再拉取模型。`,
+                };
+            }
+
+            const res = await client.listModels({
+                settings: tempSettings,
+                apiKeysOverride: useKey,
+            });
+            if (res.ok && Array.isArray(res.models)) {
+                fetchedModels = res.models;
+                notifyUI();
+            }
+            return res;
+        },
+
+        /**
+         * 手动立即复审当前聊天最新一条 AI 回复（不篡改已入账节点；若抓出 L3 自动挂上 Swipe 纠偏盾）
+         */
+        async runManualCriticNow() {
+            if (isDemoSandbox) {
+                return { ok: false, error: '试玩沙盒模式不支持手动复审真实聊天，请先退出沙盒。' };
+            }
+            const originWarn = getActiveOriginKeyWarning();
+            if (originWarn) return { ok: false, error: originWarn };
+
+            const chatArr = getChatArray();
+            if (!Array.isArray(chatArr) || chatArr.length === 0) {
+                return { ok: false, error: '当前聊天还没有消息可审计。' };
+            }
+            let targetIdx = -1;
+            for (let i = chatArr.length - 1; i >= 0; i--) {
+                const m = chatArr[i];
+                if (m && !m.is_user && !m.is_system && !m.extra?.api_error && cleanMessageText(m.mes || m.content || '')) {
+                    targetIdx = i;
+                    break;
+                }
+            }
+            if (targetIdx < 0) {
+                return { ok: false, error: '未找到有效的 AI 回复可复审。' };
+            }
+
+            const targetMsg = chatArr[targetIdx];
+            const chain = computeChatChain(chatArr);
+            const beforeState = materializeLedgerState(currentLedger, chatArr, { upToExclusiveIndex: targetIdx });
+            const ledgerBefore = {
+                ...currentLedger,
+                facts: beforeState.activeFacts || currentLedger.facts,
+                beliefs: beforeState.beliefs,
+                characters: (currentLedger.characters || []).map((c) => ({
+                    ...c,
+                    present: c.id in beforeState.presentMap ? beforeState.presentMap[c.id] : c.present,
+                })),
+            };
+            const prevUserEvents =
+                targetIdx > 0 && chatArr[targetIdx - 1]?.is_user
+                    ? segmentEvents(chatArr[targetIdx - 1].mes || '', {
+                          speaker: chatArr[targetIdx - 1].name || 'Player',
+                          isUser: true,
+                      })
+                    : [];
+            const prevAmbient = extractRecentAmbientConstraints(chatArr.slice(0, targetIdx), prevUserEvents);
+            const criticModel = String(settings.criticModel || settings.model || 'gemini-decision-1').trim();
+            const criticTimeout = Math.max(Number(settings.criticTimeoutMs) || 22000, /decision-2/i.test(criticModel) ? 25000 : 15000);
+
+            const criticSpec = buildPostGenerationCriticProbes({
+                assistantMessage: targetMsg.mes || targetMsg.content || '',
+                previousUserEvents: prevUserEvents,
+                recentMeanwhileText: prevAmbient.recentMeanwhileText,
+                ledger: ledgerBefore,
+            });
+            if (Object.keys(criticSpec.questions).length === 0) {
+                return { ok: false, error: '当前没有需要审计的角色秘密、内心独白或平行场景。' };
+            }
+
+            const rCritic = await client.decide({
+                input: criticSpec.input,
+                questions: criticSpec.questions,
+                settings: { ...settings, timeoutMs: criticTimeout },
+                modelOverride: criticModel,
+                apiKeysOverride: secretApiKeys,
+                purpose: 'critic',
+                chatId: currentChatId,
+                bypassBreaker: true,
+            });
+            if (!rCritic.ok) {
+                lastCritic = {
+                    passed: false,
+                    inconclusive: true,
+                    overallLevel: 'INCONCLUSIVE',
+                    violations: [],
+                    blockedFactIds: [],
+                    taintedFactIds: [],
+                    checkedCount: 0,
+                    expectedCount: Object.keys(criticSpec.questions).length,
+                    coverageRate: 0,
+                    model: criticModel,
+                    error: rCritic.error || '复审请求失败',
+                    timestamp: Date.now(),
+                };
+                bus.update({ lastCritic });
+                notifyUI();
+                return { ok: false, error: lastCritic.error, critic: lastCritic };
+            }
+
+            const evalRes = evaluatePostGenerationCriticAnswers(rCritic.answers, criticSpec.probeMap, {
+                threshold: settings.criticThreshold,
+            });
+            lastCritic = {
+                ...evalRes,
+                auditedCharIds: criticSpec.auditedCharIds,
+                skippedByBudgetCount: criticSpec.skippedByBudgetCount,
+                truncatedMiddle: criticSpec.truncatedMiddle,
+                model: criticModel,
+                timestamp: Date.now(),
+            };
+
+            const severeViolations = (evalRes.violations || []).filter((v) => v.level === 'L3');
+            if (severeViolations.length > 0) {
+                const parentChainKey = getLastUserChainKey(chatArr.slice(0, targetIdx), chain.slice(0, targetIdx));
+                const rules = buildSanitizedSwipeCorrectionRules(severeViolations, ledgerBefore);
+                if (parentChainKey && rules.length > 0) {
+                    pendingSwipeCorrection = {
+                        chatId: currentChatId,
+                        parentChainKey,
+                        rules,
+                        createdAt: Date.now(),
+                    };
+                }
+                const brief = severeViolations
+                    .slice(0, 2)
+                    .map((v) => v.label)
+                    .join('；');
+                try {
+                    notifyUser('warning', `Veil 复审抓到越权：${brief}。点击刷卡（Swipe）将自动注入纠偏。`);
+                } catch {
+                    // ignore
+                }
+            }
+
+            bus.update({ lastCritic });
+            notifyUI();
+            return { ok: true, critic: lastCritic };
         },
 
         /**

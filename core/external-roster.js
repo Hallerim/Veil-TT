@@ -378,7 +378,106 @@ export function extractMemoryTableDirectory(win = globalThis, chat = [], options
 }
 
 /**
- * 四源合一统一权威人物名录聚合（MVU + 柏宝书 + ACU/龙血玄黄数据库 + 记忆增强表格）
+ * 4. 从 WTracker (chat[i].extra.wtracker / chatMetadata.wtracker) 白名单提取当前地点与在场人物
+ */
+export function extractWTrackerDirectory(win = globalThis, chat = [], options = {}) {
+    const empty = { available: false, source: 'wtracker', currentLocation: '', playerAliases: [], characters: [] };
+    try {
+        let wtObj = null;
+        if (Array.isArray(chat) && chat.length > 0) {
+            const minIdx = Math.max(0, chat.length - 10);
+            for (let i = chat.length - 1; i >= minIdx; i--) {
+                const candidate = chat[i]?.extra?.wtracker || chat[i]?.wtracker;
+                if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+                    wtObj = candidate;
+                    break;
+                }
+            }
+        }
+        if (!wtObj) {
+            const ctx = win?.SillyTavern?.getContext?.();
+            const metaWt = ctx?.chatMetadata?.wtracker;
+            if (metaWt && typeof metaWt === 'object' && !Array.isArray(metaWt)) {
+                wtObj = metaWt;
+            }
+        }
+        if (!wtObj) return empty;
+
+        const playerNameLower = cleanCell(options.playerName).toLowerCase();
+        const locRaw =
+            wtObj.location ||
+            wtObj.Location ||
+            wtObj.current_location ||
+            wtObj['当前地点'] ||
+            wtObj['地点'] ||
+            wtObj.scene?.location ||
+            '';
+        const currentLocation = !isPlaceholder(locRaw) ? cleanCell(locRaw).slice(0, 40) : '';
+
+        const characters = [];
+        const pushChar = (rawName, charLoc = '', presHint = null, aliases = []) => {
+            const name = cleanCell(rawName);
+            if (!name || name.length > 20 || isPlaceholder(name)) return;
+            if (PROTAGONIST_MARKER_RE.test(name)) return;
+            if (playerNameLower && name.toLowerCase() === playerNameLower) return;
+            if (characters.some((c) => c.name.toLowerCase() === name.toLowerCase())) return;
+            const loc = !isPlaceholder(charLoc) ? cleanCell(charLoc).slice(0, 40) : '';
+            const hint = presHint !== null ? presHint : loc && currentLocation ? inferSpatialPresence(currentLocation, loc) : null;
+            characters.push({
+                name,
+                aliases: [...deriveBuiltInAliases(name), ...aliases].filter((a, i, arr) => a !== name && arr.indexOf(a) === i).slice(0, 8),
+                location: loc,
+                presentHint: hint,
+                archived: false,
+                source: 'wtracker',
+            });
+        };
+
+        const presentList = wtObj.present || wtObj.Present || wtObj.charactersPresent || wtObj['在场人物'] || wtObj['在场角色'];
+        if (Array.isArray(presentList)) {
+            for (const item of presentList) {
+                if (typeof item === 'string') pushChar(item, currentLocation, true);
+                else if (item && typeof item === 'object') pushChar(item.name || item['姓名'], item.location || currentLocation, true, splitAliases(item.aliases || item.alias || ''));
+            }
+        } else if (typeof presentList === 'string') {
+            for (const name of splitAliases(presentList)) pushChar(name, currentLocation, true);
+        }
+
+        const charContainer = wtObj.characters || wtObj.Characters || wtObj.npcs || wtObj['人物'];
+        if (Array.isArray(charContainer)) {
+            for (const item of charContainer) {
+                if (typeof item === 'string') pushChar(item);
+                else if (item && typeof item === 'object') {
+                    pushChar(
+                        item.name || item['姓名'],
+                        item.location || item['地点'] || '',
+                        parsePresenceText(item.present ?? item['在场'] ?? item.status),
+                        Array.isArray(item.aliases) ? item.aliases.flatMap((a) => splitAliases(a)) : splitAliases(item.alias || ''),
+                    );
+                }
+            }
+        } else if (charContainer && typeof charContainer === 'object') {
+            for (const [k, v] of Object.entries(charContainer)) {
+                if (v && typeof v === 'object') {
+                    pushChar(
+                        v.name || k,
+                        v.location || v['地点'] || '',
+                        parsePresenceText(v.present ?? v['在场'] ?? v.status),
+                        Array.isArray(v.aliases) ? v.aliases.flatMap((a) => splitAliases(a)) : splitAliases(v.alias || ''),
+                    );
+                }
+            }
+        }
+
+        if (!currentLocation && characters.length === 0) return empty;
+        return { available: true, source: 'wtracker', currentLocation, playerAliases: [], characters };
+    } catch {
+        return empty;
+    }
+}
+
+/**
+ * 五源合一统一权威人物名录聚合（MVU + 柏宝书 + ACU/龙血玄黄数据库 + 记忆增强表格 + WTracker）
  * 返回结构完全向下兼容原 extractMvuCharacterDirectory，并附带 `sources` 列表供面板展示。
  */
 export function extractExternalCharacterDirectory(win = globalThis, chat = [], options = {}) {
@@ -386,12 +485,14 @@ export function extractExternalCharacterDirectory(win = globalThis, chat = [], o
     const baibai = extractBaiBaiBookDirectory(win, options);
     const acu = extractAcuDatabaseDirectory(win, options);
     const memTable = extractMemoryTableDirectory(win, chat, options);
+    const wt = extractWTrackerDirectory(win, chat, options);
 
     const packs = [
         { tag: 'mvu', label: 'MVU', dir: mvu },
         { tag: 'baibai', label: '柏宝书', dir: baibai },
         { tag: 'acu', label: 'ACU数据库', dir: acu },
         { tag: 'memory_table', label: '记忆表格', dir: memTable },
+        { tag: 'wtracker', label: 'WTracker', dir: wt },
     ].filter((p) => p.dir && p.dir.available);
 
     if (packs.length === 0) {

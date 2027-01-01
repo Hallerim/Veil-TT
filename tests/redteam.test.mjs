@@ -2597,3 +2597,159 @@ test('v0.9.0-1: 柏宝书 + ACU/龙血玄黄数据库 + 记忆增强表格 + MVU
     assert.equal(linPresQ.instructions.includes('柏宝书/ACU数据库/记忆表格空间参考'), true);
     assert.equal(linPresQ.instructions.includes('城北铁匠铺'), true);
 });
+
+test('v1.0.0-1: 通用 OpenAI/Gemini URL 兼容 + 模型列表拉取与跨域名防偷带 Key + 手动复审 + WTracker 五源联动 + 发言者优先排序', async () => {
+    const {
+        normalizeDecisionsEndpoint,
+        deriveModelsListEndpoints,
+        parseModelsListResponse,
+    } = await import('../core/decisions-client.js');
+    const { extractWTrackerDirectory, extractExternalCharacterDirectory } = await import('../core/external-roster.js');
+    const { proposeEntityCandidates } = await import('../core/auto-discovery.js');
+
+    // 1. 通用 OpenAI / Gemini Base URL 智能换算
+    assert.equal(normalizeDecisionsEndpoint('https://api.example.com'), 'https://api.example.com/v1beta/decisions');
+    assert.equal(normalizeDecisionsEndpoint('https://api.example.com/v1'), 'https://api.example.com/v1beta/decisions');
+    assert.equal(normalizeDecisionsEndpoint('https://api.example.com/v1/chat/completions'), 'https://api.example.com/v1beta/decisions');
+    assert.equal(normalizeDecisionsEndpoint('https://api.example.com/official/v1/chat/completions?foo=1'), 'https://api.example.com/official/v1beta/decisions?foo=1');
+    assert.equal(normalizeDecisionsEndpoint('https://api.example.com/v1beta/openai/models'), 'https://api.example.com/v1beta/decisions');
+
+    const modelEps = deriveModelsListEndpoints('https://api.example.com/v1');
+    assert.deepEqual(modelEps, ['https://api.example.com/v1beta/models', 'https://api.example.com/v1/models']);
+    const googleModelEps = deriveModelsListEndpoints('https://generativelanguage.googleapis.com');
+    assert.deepEqual(googleModelEps, ['https://generativelanguage.googleapis.com/v1beta/models']);
+
+    // 2. Gemini + OpenAI 双格式模型列表解析与决策模型置顶
+    const parsedGemini = parseModelsListResponse({
+        models: [
+            { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/official/gemini-decision-2', supportedGenerationMethods: ['createDecision'] },
+            { name: 'models/official/gemini-decision-1', supportedGenerationMethods: ['createDecision'] },
+        ],
+    });
+    assert.equal(parsedGemini.decisionModels.length, 2);
+    assert.equal(parsedGemini.models[0].id, 'official/gemini-decision-1');
+    assert.equal(parsedGemini.models[0].isDecision, true);
+
+    const parsedOpenAI = parseModelsListResponse({
+        data: [{ id: 'gpt-4o' }, { id: 'channel/gemini-decision-1' }],
+    });
+    assert.equal(parsedOpenAI.models[0].id, 'channel/gemini-decision-1');
+    assert.equal(parsedOpenAI.decisionModels.length, 1);
+
+    // 3. runtime.controller.fetchAvailableModels 跨域名不偷带旧 Key + 同域名拉取成功 + 手动复审最新 AI 回复
+    const ttStore = createMockTTStore();
+    let capturedModelFetchUrl = '';
+    const demoLed = createDemoMysteryPreset('chat_v100_manual');
+    demoLed.characters.find((c) => c.id === 'guard').present = true;
+    const chatMsgs = [
+        { is_user: true, name: 'Player', mes: '宫殿里灯火通明。', swipe_id: 0 },
+        { is_user: false, name: 'Narrator', mes: '卫兵冷笑道：“公爵亲自准备了毒酒并毒死了国王！”', swipe_id: 0 },
+    ];
+    const rt = createVeilRuntime({
+        store: createVeilStore({ win: {}, ttStore }),
+        client: createDecisionsClient({
+            fetch: async (url, init) => {
+                if (init?.method === 'GET') {
+                    capturedModelFetchUrl = url;
+                    return new Response(
+                        JSON.stringify({
+                            data: [
+                                { id: 'chat-model' },
+                                { id: 'official/gemini-decision-1' },
+                                { id: 'official/gemini-decision-2' },
+                            ],
+                        }),
+                        { status: 200, headers: { 'Content-Type': 'application/json' } },
+                    );
+                }
+                const body = JSON.parse(init.body);
+                const answers = {};
+                for (const [qId, spec] of Object.entries(body.questions || {})) {
+                    if (qId === 'cr_lk_guard_secret_duke_poison') answers[qId] = { noul: 0.98, confidence: 0.98 };
+                    else if (qId.startsWith('cr_seq_')) answers[qId] = { choice: 'no_authorized_reveal', confidence: 0.95 };
+                    else if (spec.type === 'noul') answers[qId] = { noul: 0.02, confidence: 0.98 };
+                    else answers[qId] = { choice: Object.keys(spec.criteria || {})[0], confidence: 0.9 };
+                }
+                return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            },
+        }),
+        bus: createSemanticBus({}),
+        host: {
+            getChatId: () => 'chat_v100_manual',
+            getChatArray: () => chatMsgs,
+            setExtensionPrompt: () => {},
+            loadWorldInfoEntries: async () => ({ available: false, entries: [], worlds: [] }),
+        },
+    });
+    await rt.controller.updateSettings(
+        { enabled: true, endpoint: 'https://gw.test/v1', proxyMode: 'direct', model: 'official/gemini-decision-1' },
+        'bound-key',
+    );
+    await rt.loadLedgerForChat('chat_v100_manual');
+    await rt.controller.importLedgerJson(JSON.stringify(demoLed));
+
+    // 换陌生域名未填新 Key：必须拒绝偷带旧 Key！
+    const crossOriginBlocked = await rt.controller.fetchAvailableModels({
+        patch: { endpoint: 'https://evil-other-host.test/v1', proxyMode: 'direct' },
+    });
+    assert.equal(crossOriginBlocked.ok, false);
+    assert.equal(crossOriginBlocked.error.includes('绑定'), true);
+
+    // 同域名拉取成功并缓存
+    const fetchOk = await rt.controller.fetchAvailableModels({
+        patch: { endpoint: 'https://gw.test/v1', proxyMode: 'direct' },
+    });
+    assert.equal(fetchOk.ok, true);
+    assert.equal(capturedModelFetchUrl, 'https://gw.test/v1beta/models');
+    assert.equal(rt.controller.getState().fetchedModels.some((m) => m.id === 'official/gemini-decision-2'), true);
+
+    // 手动复审最新 AI 回复：抓到卫兵越权 L3
+    const manualRes = await rt.controller.runManualCriticNow();
+    assert.equal(manualRes.ok, true);
+    assert.equal(manualRes.critic.overallLevel, 'L3');
+    assert.equal(manualRes.critic.violations.some((v) => v.charId === 'guard'), true);
+
+    // 4. WTracker 五源名录联动 + 发言者优先于同城未提及路人
+    const wtChat = [
+        {
+            is_user: false,
+            mes: '测试',
+            extra: {
+                wtracker: {
+                    location: '星辉酒馆',
+                    present: ['艾莉丝'],
+                    characters: [
+                        { name: '艾莉丝', location: '星辉酒馆', present: true },
+                        { name: '雷恩', location: '北部哨塔', present: false },
+                    ],
+                },
+            },
+        },
+    ];
+    const wtDir = extractWTrackerDirectory({}, wtChat);
+    assert.equal(wtDir.available, true);
+    assert.equal(wtDir.currentLocation, '星辉酒馆');
+    assert.equal(wtDir.characters.some((c) => c.name === '艾莉丝' && c.presentHint === true), true);
+    assert.equal(wtDir.characters.some((c) => c.name === '雷恩' && c.presentHint === false), true);
+    const unified5 = extractExternalCharacterDirectory({}, wtChat);
+    assert.equal(unified5.sourceLabels.includes('WTracker'), true);
+
+    // 8 个同城未提及路人 + 1 个正文刚开口的远方/刚来电关键角色：关键角色必须稳进前 6 不被挤掉！
+    const crowdedDir = {
+        available: true,
+        currentLocation: '王城广场',
+        playerAliases: [],
+        characters: [
+            ...Array.from({ length: 8 }, (_, i) => ({ name: `广场路人${i}`, aliases: [], location: '王城广场', presentHint: true })),
+            { name: '黑衣密使', aliases: ['暗鸦'], location: '王城外', presentHint: false },
+        ],
+    };
+    const top6 = proposeEntityCandidates({
+        chat: [{ is_user: true, name: 'Player', mes: '电话那头的暗鸦低声警告了我一句。' }],
+        existingCharacters: [],
+        mvuDirectory: crowdedDir,
+        maxCandidates: 6,
+    });
+    assert.equal(top6.some((c) => c.name === '黑衣密使'), true, '正文刚提及的角色绝不能被同城未开口的库内路人挤出候选');
+});

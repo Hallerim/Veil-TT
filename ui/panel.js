@@ -5,7 +5,7 @@
 
 import { getBelief } from '../core/epistemic-engine.js';
 import { openWorldInfoEntryInTT, resolveSidecarMetaForChat } from '../core/worldinfo-bridge.js';
-import { RECOMMENDED_DECISION_MODELS } from '../core/decisions-client.js';
+import { normalizeDecisionsEndpoint, RECOMMENDED_DECISION_MODELS } from '../core/decisions-client.js';
 
 const STYLE_ID = 'veil_tt_styles_v21';
 const DRAWER_ID = 'veil_tt_drawer_card';
@@ -35,7 +35,7 @@ const CHANNEL_PRESETS = {
     },
     proxy_gw: {
         label: '自定义 API 接口',
-        endpointPlaceholder: 'https://your-api-host/v1beta/decisions',
+        endpointPlaceholder: 'https://your-api-host/v1 或 https://your-api-host',
         proxyMode: 'auto',
         model: 'gemini-decision-1',
         criticModel: 'gemini-decision-2',
@@ -674,11 +674,26 @@ export function createVeilUI(controller) {
             }
 
             <div class="veil-box">
-                <h4>${isPreviewOnly ? '认知边界预览（当前未发送给主模型）' : '本轮发送给主模型的认知边界'}</h4>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+                    <h4 style="margin:0;">${isPreviewOnly ? '认知边界预览（当前未发送给主模型）' : '本轮发送给主模型的认知边界'}</h4>
+                    ${proj.text ? '<button type="button" class="veil-btn" id="veil_copy_proj_btn" style="white-space:nowrap;">复制边界</button>' : ''}
+                </div>
                 <pre class="veil-pre">${escHtml(proj.text || '（无内容：当前没有在场追踪角色或尚未添加秘密）')}</pre>
             </div>
         `;
 
+        container.querySelector('#veil_copy_proj_btn')?.addEventListener('click', async (ev) => {
+            const btn = ev.currentTarget;
+            try {
+                await navigator.clipboard.writeText(proj.text || '');
+                btn.textContent = '已复制 ✓';
+                setTimeout(() => {
+                    btn.textContent = '复制边界';
+                }, 1500);
+            } catch {
+                btn.textContent = '复制失败';
+            }
+        });
         container.querySelector('#veil_btn_reset_breaker')?.addEventListener('click', () => {
             controller.resetBreaker();
             refresh(true);
@@ -1034,16 +1049,60 @@ export function createVeilUI(controller) {
                       .join('')
                 : `<div class="veil-alert-item ok">最近一次原生世界书激活（检查 ${wiAudit?.checkedEntries || 0} 条）未发现泄密风险。</div>`;
 
+        const recentChanges = Array.isArray(state.recentChanges) ? state.recentChanges : [];
+        const changeRows = recentChanges
+            .map(
+                (ch) => `
+                <tr>
+                    <td>#${ch.messageIndex}</td>
+                    <td>${escHtml(ch.charName)}</td>
+                    <td>${escHtml(ch.factTitle)}</td>
+                    <td>${escHtml(ch.from)} → <b>${escHtml(ch.to)}${ch.knowsTruth ? '(真相)' : ''}</b></td>
+                    <td style="font-size:11.5px;color:#9eb3e0;">${escHtml(ch.evidence || '-')}</td>
+                </tr>`,
+            )
+            .join('');
+
         container.innerHTML = `
             <div class="veil-box">
-                <h4>生成后越权与读心审计</h4>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+                    <h4 style="margin:0;">生成后越权与读心审计</h4>
+                    <button type="button" class="veil-btn primary" id="veil_manual_critic_btn" style="white-space:nowrap;">立即复审最新 AI 回复</button>
+                </div>
                 ${criticBlock}
             </div>
             <div class="veil-box">
                 <h4>原生世界书防泄密审计</h4>
                 ${wiWarningsHtml}
             </div>
+            <div class="veil-box">
+                <h4>最近认知变更时间线</h4>
+                ${
+                    changeRows
+                        ? `<table class="veil-table">
+                            <thead><tr><th>楼层</th><th>角色</th><th>秘密</th><th>认知变化</th><th>触发摘录</th></tr></thead>
+                            <tbody>${changeRows}</tbody>
+                           </table>`
+                        : '<div style="color:#8d9ec4;font-size:12px;">暂无角色认知变更记录。</div>'
+                }
+            </div>
         `;
+
+        container.querySelector('#veil_manual_critic_btn')?.addEventListener('click', async (ev) => {
+            const btn = ev.currentTarget;
+            btn.disabled = true;
+            btn.textContent = '复审中...';
+            try {
+                const res = await controller.runManualCriticNow();
+                if (!res?.ok && res?.error) {
+                    alert(res.error);
+                }
+            } catch (err) {
+                alert(err?.message || err);
+            } finally {
+                refresh(true);
+            }
+        });
 
         container.querySelectorAll('[data-open-wi-world]').forEach((btn) => {
             btn.addEventListener('click', () => {
@@ -1365,10 +1424,32 @@ export function createVeilUI(controller) {
     function renderSettingsTab(container) {
         const state = controller.getState();
         const s = state.settings;
+        const fetched = Array.isArray(state.fetchedModels) ? state.fetchedModels : [];
 
-        const modelDatalist = RECOMMENDED_DECISION_MODELS.map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`).join('');
+        const mergedOptionItems = [];
+        const seenModelIds = new Set();
+        for (const fm of fetched) {
+            if (!fm?.id || seenModelIds.has(fm.id)) continue;
+            seenModelIds.add(fm.id);
+            mergedOptionItems.push({
+                id: fm.id,
+                label: fm.isDecision ? `★ [决策模型] ${fm.id}` : fm.id,
+                isDecision: Boolean(fm.isDecision),
+            });
+        }
+        for (const rm of RECOMMENDED_DECISION_MODELS) {
+            if (seenModelIds.has(rm.id)) continue;
+            seenModelIds.add(rm.id);
+            mergedOptionItems.push({ id: rm.id, label: rm.label, isDecision: true });
+        }
+
+        const modelDatalist = mergedOptionItems.map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`).join('');
+        const pickerOptions =
+            '<option value="">从已拉取列表快速填入...</option>' +
+            mergedOptionItems.map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`).join('');
 
         const hasOriginMismatch = Boolean(state.lastError && state.lastError.includes('绑定'));
+        const resolvedEpPreview = normalizeDecisionsEndpoint(s.endpoint || '');
 
         container.innerHTML = `
             ${
@@ -1391,18 +1472,34 @@ export function createVeilUI(controller) {
                 </div>
 
                 <div class="veil-field">
-                    <label>Decisions 端点地址</label>
-                    <input class="veil-input" id="veil_set_endpoint" value="${escHtml(s.endpoint)}" placeholder="https://generativelanguage.googleapis.com/v1beta/decisions 或自定义 API 地址" />
+                    <label>API 地址（通用 Base URL：支持直接填 <code>https://域名</code>、<code>https://域名/v1</code> 或完整 <code>/v1beta/decisions</code>）</label>
+                    <div style="display:flex;gap:6px;">
+                        <input class="veil-input" id="veil_set_endpoint" value="${escHtml(s.endpoint)}" placeholder="https://generativelanguage.googleapis.com 或 https://your-api-host/v1" />
+                        <button type="button" class="veil-btn primary" id="veil_fetch_models_btn" style="white-space:nowrap;">拉取模型</button>
+                    </div>
+                    <div id="veil_ep_resolved_hint" style="font-size:11px;color:#8fa4cc;margin-top:4px;word-break:break-all;">
+                        ${resolvedEpPreview ? `实际请求地址：${escHtml(resolvedEpPreview)}` : '请输入有效的 http(s) API 地址'}
+                    </div>
                 </div>
 
                 <div class="veil-grid-2">
                     <div class="veil-field">
-                        <label>主模型（生成前热路径，推荐 gemini-decision-1 保速度）</label>
-                        <input class="veil-input" id="veil_set_model" list="veil_model_options" value="${escHtml(s.model)}" placeholder="gemini-decision-1" />
+                        <label>主模型（生成前热路径，推荐 gemini-decision-1）</label>
+                        <input class="veil-input" id="veil_set_model" list="veil_model_options" value="${escHtml(s.model)}" placeholder="gemini-decision-1 或 渠道/gemini-decision-1" />
+                        ${
+                            fetched.length > 0
+                                ? `<select class="veil-select" id="veil_pick_main_model" style="margin-top:5px;">${pickerOptions}</select>`
+                                : ''
+                        }
                     </div>
                     <div class="veil-field">
-                        <label>生成后精审模型（可选，留空跟随主模型；可选 gemini-decision-2 提精度）</label>
+                        <label>生成后精审模型（可选，留空跟随主模型；推荐 gemini-decision-2）</label>
                         <input class="veil-input" id="veil_set_critic_model" list="veil_model_options" value="${escHtml(s.criticModel || '')}" placeholder="留空跟随主模型，或填 gemini-decision-2" />
+                        ${
+                            fetched.length > 0
+                                ? `<select class="veil-select" id="veil_pick_critic_model" style="margin-top:5px;">${pickerOptions}</select>`
+                                : ''
+                        }
                     </div>
                 </div>
                 <datalist id="veil_model_options">${modelDatalist}</datalist>
@@ -1503,6 +1600,77 @@ export function createVeilUI(controller) {
             });
         });
 
+        const updateEpHint = () => {
+            const raw = container.querySelector('#veil_set_endpoint')?.value?.trim() || '';
+            const hint = container.querySelector('#veil_ep_resolved_hint');
+            if (!hint) return;
+            const norm = normalizeDecisionsEndpoint(raw);
+            hint.textContent = norm ? `实际请求地址：${norm}` : '请输入有效的 http(s) API 地址';
+        };
+        container.querySelector('#veil_set_endpoint')?.addEventListener('input', updateEpHint);
+
+        container.querySelector('#veil_pick_main_model')?.addEventListener('change', (ev) => {
+            const v = ev.target?.value;
+            if (v) {
+                container.querySelector('#veil_set_model').value = v;
+                settingsFormDirty = true;
+            }
+        });
+
+        container.querySelector('#veil_pick_critic_model')?.addEventListener('change', (ev) => {
+            const v = ev.target?.value;
+            if (v) {
+                container.querySelector('#veil_set_critic_model').value = v;
+                settingsFormDirty = true;
+            }
+        });
+
+        container.querySelector('#veil_fetch_models_btn')?.addEventListener('click', async (ev) => {
+            const btn = ev.currentTarget;
+            const { patch, newKey } = collectForm();
+            btn.disabled = true;
+            btn.textContent = '拉取中...';
+            const pre = container.querySelector('#veil_lab_output');
+            if (pre) pre.textContent = '正在拉取远端模型列表...';
+            try {
+                const res = await controller.fetchAvailableModels({ patch, newKey });
+                if (res.ok) {
+                    const decNames = (res.decisionModels || []).map((m) => m.id);
+                    lastLabOutput =
+                        `拉取成功 (${res.latencyMs}ms · ${res.route})\n来源：${res.sourceUrl}\n共获取 ${res.models.length} 个模型，其中决策模型 ${decNames.length} 个：` +
+                        (decNames.length ? `\n  ★ ${decNames.join('\n  ★ ')}` : '\n  （未发现名称含 decision 的模型，请确认当前端点是否支持 Decisions API）');
+                    // 保留用户正在编辑的表单字段，只刷新下拉模型选项避免把未保存输入冲掉！
+                    const savedPatch = { ...patch, _rawKey: newKey || '' };
+                    refresh(true);
+                    const epEl = document.querySelector('#veil_set_endpoint');
+                    if (epEl) {
+                        epEl.value = savedPatch.endpoint;
+                        const hintEl = document.querySelector('#veil_ep_resolved_hint');
+                        const normEp = normalizeDecisionsEndpoint(savedPatch.endpoint);
+                        if (hintEl) hintEl.textContent = normEp ? `实际请求地址：${normEp}` : '请输入有效的 http(s) API 地址';
+                    }
+                    const mEl = document.querySelector('#veil_set_model');
+                    if (mEl) mEl.value = savedPatch.model;
+                    const cmEl = document.querySelector('#veil_set_critic_model');
+                    if (cmEl) cmEl.value = savedPatch.criticModel;
+                    const kEl = document.querySelector('#veil_set_keys');
+                    if (kEl && savedPatch._rawKey) kEl.value = savedPatch._rawKey;
+                    const pEl = document.querySelector('#veil_set_proxy');
+                    if (pEl) pEl.value = savedPatch.proxyMode;
+                    settingsFormDirty = true;
+                } else {
+                    lastLabOutput = `拉取模型失败：${res.error || '未知错误'}`;
+                    if (pre) pre.textContent = lastLabOutput;
+                }
+            } catch (err) {
+                lastLabOutput = `拉取模型异常：${err?.message || err}`;
+                if (pre) pre.textContent = lastLabOutput;
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '拉取模型';
+            }
+        });
+
         container.querySelectorAll('[data-preset]').forEach((btn) => {
             btn.addEventListener('click', () => {
                 const p = CHANNEL_PRESETS[btn.dataset.preset];
@@ -1511,6 +1679,7 @@ export function createVeilUI(controller) {
                 const epInput = container.querySelector('#veil_set_endpoint');
                 if (p.endpoint) epInput.value = p.endpoint;
                 else if (p.endpointPlaceholder) epInput.placeholder = p.endpointPlaceholder;
+                updateEpHint();
                 container.querySelector('#veil_set_proxy').value = p.proxyMode;
                 container.querySelector('#veil_set_model').value = p.model;
                 container.querySelector('#veil_set_critic_model').value = p.criticModel;

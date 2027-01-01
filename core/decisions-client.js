@@ -27,8 +27,8 @@ export function isLocalEndpoint(urlStr) {
 }
 
 /**
- * 规范化 Decisions 端点 URL：仅修正 pathname，完整保留原有 query 参数，
- * 并智能兼容新手直接从主聊天配置复制的 /v1/chat/completions、/v1/models 等后缀。
+ * 规范化 Decisions 端点 URL：仅修正 pathname，完整保留原有子路径前缀与 query 参数，
+ * 智能兼容 OpenAI 兼容 Base URL（https://host、https://host/v1、/v1/chat/completions、/v1/models、/v1beta/openai 等）。
  */
 export function normalizeDecisionsEndpoint(raw) {
     const trimmed = String(raw || '').trim();
@@ -38,18 +38,99 @@ export function normalizeDecisionsEndpoint(raw) {
         if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
         let p = u.pathname.replace(/\/+$/, '');
         if (!/\/v1beta\/decisions$/i.test(p)) {
-            if (/\/v1\/chat\/completions$/i.test(p)) p = p.replace(/\/v1\/chat\/completions$/i, '/v1beta/decisions');
-            else if (/\/v1\/models$/i.test(p)) p = p.replace(/\/v1\/models$/i, '/v1beta/decisions');
-            else if (/\/v1beta\/models$/i.test(p)) p = p.replace(/\/v1beta\/models$/i, '/v1beta/decisions');
-            else if (/\/v1beta$/i.test(p)) p = `${p}/decisions`;
-            else if (/\/v1$/i.test(p)) p = p.replace(/\/v1$/i, '/v1beta/decisions');
-            else p = `${p}/v1beta/decisions`;
+            if (/\/v1beta\/openai(?:\/(?:chat\/completions|completions|responses|models))?$/i.test(p)) {
+                p = p.replace(/\/v1beta\/openai(?:\/(?:chat\/completions|completions|responses|models))?$/i, '/v1beta/decisions');
+            } else if (/\/v1\/(?:chat\/completions|completions|responses|models)$/i.test(p)) {
+                p = p.replace(/\/v1\/(?:chat\/completions|completions|responses|models)$/i, '/v1beta/decisions');
+            } else if (/\/v1beta\/models$/i.test(p)) {
+                p = p.replace(/\/v1beta\/models$/i, '/v1beta/decisions');
+            } else if (/\/v1beta$/i.test(p)) {
+                p = `${p}/decisions`;
+            } else if (/\/v1$/i.test(p)) {
+                p = p.replace(/\/v1$/i, '/v1beta/decisions');
+            } else {
+                p = `${p}/v1beta/decisions`;
+            }
         }
         u.pathname = p;
         return u.toString();
     } catch {
         return '';
     }
+}
+
+/**
+ * 从任意 Base URL / OpenAI URL / Decisions URL 推导同源模型列表接口（优先 Gemini /v1beta/models，其次 OpenAI /v1/models）
+ */
+export function deriveModelsListEndpoints(raw) {
+    const normDec = normalizeDecisionsEndpoint(raw);
+    if (!normDec) return [];
+    try {
+        const u1 = new URL(normDec);
+        u1.pathname = u1.pathname.replace(/\/v1beta\/decisions$/i, '/v1beta/models');
+        const urls = [u1.toString()];
+
+        if (!isOfficialGoogleEndpoint(normDec)) {
+            const u2 = new URL(normDec);
+            u2.pathname = u2.pathname.replace(/\/v1beta\/decisions$/i, '/v1/models');
+            const s2 = u2.toString();
+            if (!urls.includes(s2)) urls.push(s2);
+        }
+        return urls;
+    } catch {
+        return [];
+    }
+}
+
+/**
+ * 解析 Gemini ({ models: [...] }) 或 OpenAI 兼容 ({ data: [...] }) 模型列表，
+ * 去重并把支持 Decisions 的模型置顶标星。
+ */
+export function parseModelsListResponse(payload) {
+    const map = new Map();
+    const pushItem = (rawId, isDecisionFlag = false, displayName = '') => {
+        const cleaned = String(rawId || '')
+            .trim()
+            .replace(/^models\//i, '');
+        if (!cleaned) return;
+        const isDecision = Boolean(isDecisionFlag || /decision/i.test(cleaned));
+        const existing = map.get(cleaned);
+        if (!existing) {
+            map.set(cleaned, {
+                id: cleaned,
+                isDecision,
+                displayName: String(displayName || cleaned).trim(),
+            });
+        } else if (isDecision && !existing.isDecision) {
+            existing.isDecision = true;
+        }
+    };
+
+    if (Array.isArray(payload?.models)) {
+        for (const m of payload.models) {
+            if (!m || typeof m !== 'object') continue;
+            const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+            const isDec = methods.some((x) => /decision/i.test(String(x || '')));
+            pushItem(m.name || m.id, isDec, m.displayName || m.name || m.id);
+        }
+    }
+    if (Array.isArray(payload?.data)) {
+        for (const m of payload.data) {
+            if (typeof m === 'string') pushItem(m, false, m);
+            else if (m && typeof m === 'object') {
+                const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+                const isDec = methods.some((x) => /decision/i.test(String(x || '')));
+                pushItem(m.id || m.name, isDec, m.displayName || m.id || m.name);
+            }
+        }
+    }
+
+    const models = [...map.values()].sort((a, b) => {
+        if (a.isDecision !== b.isDecision) return a.isDecision ? -1 : 1;
+        return a.id.localeCompare(b.id);
+    });
+    const decisionModels = models.filter((m) => m.isDecision);
+    return { models, decisionModels };
 }
 
 export function isOfficialGoogleEndpoint(urlStr) {
@@ -589,8 +670,91 @@ export function createDecisionsClient(options = {}) {
         return { ok: false, errorType: lastErrType, error: lastErrMsg };
     }
 
+    /**
+     * 拉取远端可用模型列表（自动探测 Gemini /v1beta/models 与 OpenAI 兼容 /v1/models）
+     */
+    async function listModels({ settings, apiKeysOverride = '', signal = null } = {}) {
+        const rawEp = String(settings?.endpoint || '').trim();
+        const candidateUrls = deriveModelsListEndpoints(rawEp);
+        if (candidateUrls.length === 0) {
+            return { ok: false, models: [], decisionModels: [], error: '请先填写有效的 API 地址（如 https://域名/v1 或 https://域名）' };
+        }
+        const keys = parseApiKeys(apiKeysOverride || settings?.apiKeys || '');
+        const apiKey = pickKey(keys);
+        const customHeaders = parseCustomHeaders(settings?.customHeadersJson);
+        const timeoutMs = Math.max(4000, Math.min(20000, Number(settings?.timeoutMs) || 12000));
+        const t0 = Date.now();
+        let lastErr = '未获取到模型列表';
+
+        for (const modelUrl of candidateUrls) {
+            const attempts = buildAttemptPlan(modelUrl, settings?.proxyMode || 'auto', apiKey, customHeaders);
+            for (const attempt of attempts) {
+                const localAbort = new AbortController();
+                const onExtAbort = () => localAbort.abort();
+                if (signal) {
+                    if (signal.aborted) return { ok: false, models: [], decisionModels: [], error: '已取消拉取' };
+                    signal.addEventListener('abort', onExtAbort, { once: true });
+                }
+                const timer = setTimeout(() => localAbort.abort(), timeoutMs);
+                try {
+                    const headers = { ...attempt.headers };
+                    delete headers['Content-Type'];
+                    const res = await fetchImpl(attempt.url, {
+                        method: 'GET',
+                        headers,
+                        signal: localAbort.signal,
+                    });
+                    const rawText = await res.text();
+                    const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+
+                    if (attempt.route === 'tt-proxy' && (res.status === 404 || res.status === 405 || res.status === 501 || res.status === 502 || (res.ok && (ct.includes('text/html') || /^\s*<!doctype\s+html/i.test(rawText))))) {
+                        proxyUnavailableInSession = true;
+                        if (attempts.length > 1) continue;
+                    }
+
+                    if (!res.ok) {
+                        lastErr = `HTTP ${res.status}: ${rawText.slice(0, 140)}`;
+                        break;
+                    }
+
+                    let parsed = null;
+                    try {
+                        parsed = JSON.parse(rawText);
+                    } catch {
+                        lastErr = '响应不是有效 JSON';
+                        break;
+                    }
+
+                    const { models, decisionModels } = parseModelsListResponse(parsed);
+                    if (models.length > 0) {
+                        return {
+                            ok: true,
+                            models,
+                            decisionModels,
+                            sourceUrl: modelUrl,
+                            resolvedEndpoint: normalizeDecisionsEndpoint(rawEp),
+                            route: attempt.route,
+                            latencyMs: Date.now() - t0,
+                        };
+                    }
+                    lastErr = '远端返回的模型列表为空';
+                    break;
+                } catch (err) {
+                    lastErr = String(err?.message || err);
+                    if (attempts.length > 1 && attempt !== attempts[attempts.length - 1]) continue;
+                } finally {
+                    clearTimeout(timer);
+                    if (signal) signal.removeEventListener('abort', onExtAbort);
+                }
+            }
+        }
+
+        return { ok: false, models: [], decisionModels: [], error: lastErr, latencyMs: Date.now() - t0 };
+    }
+
     return {
         decide,
+        listModels,
         resetBreaker,
         clearSecretState,
         getMetrics: () => {
