@@ -5,7 +5,7 @@
     "optional": [],
     "js": "index.js",
     "css": "",
-    "author": "Veil Project",
+    "author": "Hallerim",
     "version": "0.8.0",
     "homePage": "https://github.com/Hallerim/Veil-TT",
     "generate_interceptor": "veilGenerateInterceptor",

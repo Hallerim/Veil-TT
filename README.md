@@ -25,3 +25,17 @@
 1. 点击输入框左侧**魔术棒菜单 → Veil 帷幕**（咕咕酒馆自动同步到顶栏「快捷栏」），或在扩展抽屉点击 **打开工作台** / 输入 `/veil`。
 2. 切换到 **接口配置**，点击 **Google 官方 API** 或 **自定义 API 接口** 预设，核对端点地址并填入 API Key。
 3. 确认已勾选 **启用 Veil** 与 **全自动反全知**，点击 **保存配置**，直接开始对话即可自动生效。
+
+## 本地测试
+本项目使用纯原生 ESM JavaScript，无第三方构建依赖，支持直接使用 Node.js 运行单元测试与回归套件：
+
+```bash
+node --test tests/engine.test.mjs tests/redteam.test.mjs
+```
+
+## 致谢与独立声明
+- 感谢 **SillyTavern**、**TauriTavern**、**GuGu Universe（咕咕酒馆）**、**TavernHelper / MVU** 社区生态提供的扩展挂载与变量规范，以及 **Google Gemini Decisions API** 提供的语义判别能力。
+- 本项目为独立原创的第三方社区扩展，仅在运行时通过公开接口与上述宿主及服务进行互操作，不包含第三方项目源码，亦与上述项目、社区及 Google 无官方隶属关系；相关名称与商标归各自所有者所有。
+
+## 开源协议
+本项目基于 [MIT License](./LICENSE) 开源。
