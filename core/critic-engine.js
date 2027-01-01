@@ -48,6 +48,7 @@ export function buildPostGenerationCriticProbes({
     recentMeanwhileText = '',
     ledger = null,
     maxQuestions = 36,
+    auditTurn = 0,
 }) {
     const cleanReply = cleanMessageText(assistantMessage);
     if (!cleanReply) {
@@ -125,14 +126,26 @@ export function buildPostGenerationCriticProbes({
     const facts = ledger?.facts || [];
 
     const mentionedInReply = allChars.filter((c) => isCharacterMentionedInReply(c, cleanReply));
-    const presentOnly = allChars.filter((c) => c.present && !mentionedInReply.includes(c));
-    const candidateChars = [...mentionedInReply, ...presentOnly];
+    const mentionedSet = new Set(mentionedInReply);
+    const presentOnly = allChars.filter((c) => c.present && !mentionedSet.has(c));
+    const rotate = (items) => {
+        const offset = items.length ? auditTurn % items.length : 0;
+        return [...items.slice(offset), ...items.slice(0, offset)];
+    };
+    const candidateChars = [...rotate(mentionedInReply), ...rotate(presentOnly)];
+    const orderedFacts = rotate(facts);
+    const eligibleHolders = new Map(facts.map((fact) => [
+        fact.id, candidateChars.filter((ch) => {
+            const belief = getBelief(ledger, ch.id, fact.id);
+            return belief.awareness === 'known' && belief.knowsTruth === true;
+        }),
+    ]));
 
     // 预先按“每个角色至少先分 1 道”的轮转方式构建待审任务队列，避免 1 个角色吃满 36 题饿死其他发言者！
     const pendingPairsByChar = [];
     for (const ch of candidateChars) {
         const list = [];
-        for (const fact of facts) {
+        for (const fact of orderedFacts) {
             const belief = getBelief(ledger, ch.id, fact.id);
             if (!needsCriticAudit(fact, belief)) continue;
             list.push({ ch, fact, belief });
@@ -161,13 +174,9 @@ export function buildPostGenerationCriticProbes({
 
     for (const { ch, fact, belief } of fairOrderedPairs) {
         // 判断是否存在已合法掌握真相的持密者也出现在本回复中（触发 R23 时序验证）
-        const hasAuthorizedHolderInReply = allChars.some((other) => {
-            if (other.id === ch.id) return false;
-            const ob = getBelief(ledger, other.id, fact.id);
-            return ob.awareness === 'known' && ob.knowsTruth === true && (other.present || isCharacterMentionedInReply(other, cleanReply));
-        });
+        const holders = (eligibleHolders.get(fact.id) || []).filter((other) => other.id !== ch.id);
 
-        const slotsNeeded = hasAuthorizedHolderInReply ? 2 : 1;
+        const slotsNeeded = holders.length ? 2 : 1;
         if (qCount + slotsNeeded > leakCap) {
             skippedByBudgetCount += 1;
             continue;
@@ -213,15 +222,16 @@ export function buildPostGenerationCriticProbes({
         qCount += 1;
 
         // R23 代码级顺序式时序审计：若合法持密者也在场/出场，额外核验先后顺序！
-        if (hasAuthorizedHolderInReply) {
+        if (holders.length) {
             const seqId = `cr_seq_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
+            const names = holders.map((holder) => holder.name).join('、');
             questions[seqId] = {
                 type: 'choice',
-                instructions: `结合 <ASSISTANT_REPLY> 的行文先后顺序，针对秘密「${fact.truth}」与角色「${ch.name}」${aliasNote}：在「${ch.name}」谈及或基于该秘密行动之前，是否已有其他角色先一步在现场公开披露了该真相？`,
+                instructions: `核对 <ASSISTANT_REPLY> 中「${ch.name}」${aliasNote}主动说出或利用「${fact.truth}」前的行文。只有以下合法持密者可披露：${names}。核实其中一人是否在同一场景先清楚说出完整真相，且「${ch.name}」确实听到。旁白、内心独白、平行场景和其他角色的发言均不构成合法披露。`,
                 criteria: {
-                    authorized_revealed_first: '前文确有其他角色先明确公开披露了完整真相，之后该角色才作出反应',
-                    unauthorized_spoke_first: '该角色在别人公开披露之前就自己先说出了真相',
-                    no_authorized_reveal: '文中没有其他角色向该角色公开披露该真相',
+                    authorized_revealed_first: '列出的合法持密者先在同一场景披露完整真相，随后该角色基于亲耳听到的内容作出反应',
+                    unauthorized_spoke_first: '该角色先说出真相，当时尚未听到合法披露',
+                    no_authorized_reveal: '文中没有满足上述条件的合法披露',
                 },
             };
             probeMap[seqId] = {
@@ -307,7 +317,7 @@ export function evaluatePostGenerationCriticAnswers(answers = {}, probeMap = {},
         if (info.kind === 'temporal_sequence') continue;
         coreExpectedCount += 1;
         const p = answers?.[qId]?.noul;
-        if (typeof p !== 'number' || !Number.isFinite(p)) {
+        if (typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 1) {
             if (info.critical) criticalMissingCount += 1;
             continue;
         }
@@ -317,7 +327,8 @@ export function evaluatePostGenerationCriticAnswers(answers = {}, probeMap = {},
             // R23 顺序式时序豁免核验：只有显式确认前文合法披露在前且置信度 >= 0.70 才豁免
             if (info.kind === 'epistemic_leak' && seqByLeakId.has(qId)) {
                 const seqAns = seqByLeakId.get(qId);
-                if (seqAns.choice === 'authorized_revealed_first' && Number(seqAns.confidence || 0) >= 0.70) {
+                if (seqAns.choice === 'authorized_revealed_first' && typeof seqAns.confidence === 'number' &&
+                    seqAns.confidence >= 0.70 && seqAns.confidence <= 1) {
                     continue;
                 }
             }

@@ -110,33 +110,53 @@ export function extractTTStore(win = globalThis) {
 }
 
 function createIdbDriver(win = globalThis) {
-    const idbFactory = win?.indexedDB;
+    let idbFactory;
+    try {
+        idbFactory = win?.indexedDB;
+    } catch {
+        return null;
+    }
     if (!idbFactory || typeof idbFactory.open !== 'function') return null;
 
     let dbPromise = null;
     function openDb() {
         if (dbPromise) return dbPromise;
         dbPromise = new Promise((resolve, reject) => {
-            try {
-                const req = idbFactory.open(IDB_NAME, IDB_VERSION);
-                req.onupgradeneeded = () => {
-                    const db = req.result;
-                    if (!db.objectStoreNames.contains(IDB_KV_STORE)) {
-                        db.createObjectStore(IDB_KV_STORE);
-                    }
-                    if (!db.objectStoreNames.contains(IDB_SECRETS_STORE)) {
-                        db.createObjectStore(IDB_SECRETS_STORE);
-                    }
-                };
-                req.onsuccess = () => resolve(req.result);
-                req.onerror = () => {
+            const req = idbFactory.open(IDB_NAME, IDB_VERSION);
+            let blocked = false;
+            req.onblocked = () => {
+                blocked = true;
+                reject(new Error('IndexedDB open blocked'));
+            };
+            req.onupgradeneeded = () => {
+                if (blocked) {
+                    req.transaction.abort();
+                    return;
+                }
+                const db = req.result;
+                if (!db.objectStoreNames.contains(IDB_KV_STORE)) {
+                    db.createObjectStore(IDB_KV_STORE);
+                }
+                if (!db.objectStoreNames.contains(IDB_SECRETS_STORE)) {
+                    db.createObjectStore(IDB_SECRETS_STORE);
+                }
+            };
+            req.onsuccess = () => {
+                const db = req.result;
+                if (blocked) {
+                    db.close();
+                    return;
+                }
+                db.onversionchange = db.onclose = () => {
+                    db.close();
                     dbPromise = null;
-                    reject(req.error || new Error('IndexedDB open failed'));
                 };
-            } catch (err) {
-                dbPromise = null;
-                reject(err);
-            }
+                resolve(db);
+            };
+            req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+        }).catch((err) => {
+            dbPromise = null;
+            throw err;
         });
         return dbPromise;
     }
@@ -151,27 +171,21 @@ function createIdbDriver(win = globalThis) {
         });
     }
 
-    async function set(storeName, key, value) {
+    async function write(storeName, operation) {
         const db = await openDb();
         return new Promise((resolve, reject) => {
             const tx = db.transaction(storeName, 'readwrite');
-            const req = tx.objectStore(storeName).put(value, key);
-            req.onsuccess = () => resolve(true);
-            req.onerror = () => reject(req.error || new Error('IndexedDB put failed'));
+            tx.oncomplete = () => resolve(true);
+            tx.onabort = () => reject(tx.error || new Error('IndexedDB write aborted'));
+            operation(tx.objectStore(storeName));
         });
     }
 
-    async function del(storeName, key) {
-        const db = await openDb();
-        return new Promise((resolve, reject) => {
-            const tx = db.transaction(storeName, 'readwrite');
-            const req = tx.objectStore(storeName).delete(key);
-            req.onsuccess = () => resolve(true);
-            req.onerror = () => reject(req.error || new Error('IndexedDB delete failed'));
-        });
-    }
-
-    return { get, set, del };
+    return {
+        get,
+        set: (storeName, key, value) => write(storeName, (store) => store.put(value, key)),
+        del: (storeName, key) => write(storeName, (store) => store.delete(key)),
+    };
 }
 
 export function createVeilStore(options = {}) {
@@ -192,8 +206,13 @@ export function createVeilStore(options = {}) {
             const ctx = win?.SillyTavern?.getContext?.();
             if (!ctx || !ctx.extensionSettings) return;
             // 严禁把 API Key 写入 extensionSettings（防云同步/配置导出泄露）
-            const safeCopy = { ...value };
-            delete safeCopy.apiKeys;
+            const safeCopy = Object.fromEntries(Object.keys(DEFAULT_SETTINGS)
+                .filter((field) => field !== 'customHeadersJson' && Object.hasOwn(value, field))
+                .map((field) => [field, value[field]]));
+            if (safeCopy.endpoint) {
+                const endpoint = new URL(safeCopy.endpoint);
+                safeCopy.endpoint = endpoint.origin + endpoint.pathname;
+            }
             ctx.extensionSettings.veil_tt = safeCopy;
             ctx.saveSettingsDebounced?.();
         } catch {
@@ -207,7 +226,7 @@ export function createVeilStore(options = {}) {
 
     function isLikelyNotFoundError(err) {
         const msg = String(err?.message || err || '').toLowerCase();
-        return msg.includes('not found') || msg.includes('enoent') || msg.includes('404') || msg.includes('missing');
+        return /\benoent\b|^(?:not found|404(?: not found)?)$|\b(?:key|entry|record) not found\b/.test(msg.trim());
     }
 
     async function getJsonDetailed(table, key) {
@@ -256,14 +275,12 @@ export function createVeilStore(options = {}) {
         }
 
         // L3: 兼容读取旧 localStorage 或 ST extensionSettings（仅对非敏感 settings 生效）
+        const mKey = `${table}:${key}`;
+        if (memory.has(mKey)) return { status: 'ok', value: structuredClone(memory.get(mKey)), error: '' };
         try {
             const raw = win?.localStorage?.getItem(lsKey(table, key));
             if (raw != null) {
                 const parsed = JSON.parse(raw);
-                if (idb) {
-                    // 无损迁入 IndexedDB
-                    idb.set(IDB_KV_STORE, compoundKey, parsed).catch(() => {});
-                }
                 return { status: 'ok', value: parsed, error: '' };
             }
         } catch (err) {
@@ -279,8 +296,6 @@ export function createVeilStore(options = {}) {
                 // ignore
             }
         }
-        const mKey = `${table}:${key}`;
-        if (memory.has(mKey)) return { status: 'ok', value: memory.get(mKey), error: '' };
         return { status: 'not_found', value: null, error: '' };
     }
 
@@ -305,13 +320,11 @@ export function createVeilStore(options = {}) {
             }
         }
 
-        memory.set(`${table}:${key}`, value);
-        syncNonSecretSettingMirror(table, key, value);
-
         if (idb) {
             try {
                 await idb.set(IDB_KV_STORE, `${ns}:${table}:${key}`, value);
                 lastStorageError = '';
+                syncNonSecretSettingMirror(table, key, value);
                 return { ok: true, backend: 'indexeddb' };
             } catch (err) {
                 lastStorageError = `IndexedDB 写入失败 (${table}/${key}): ${err?.message || err}`;
@@ -320,11 +333,18 @@ export function createVeilStore(options = {}) {
         }
 
         try {
-            win?.localStorage?.setItem(lsKey(table, key), JSON.stringify(value));
-            return { ok: true, backend: 'localStorage' };
-        } catch {
-            return { ok: true, backend: 'memory' };
+            if (win?.localStorage) {
+                win.localStorage.setItem(lsKey(table, key), JSON.stringify(value));
+                syncNonSecretSettingMirror(table, key, value);
+                return { ok: true, backend: 'localStorage' };
+            }
+        } catch (err) {
+            lastStorageError = `本地存储写入失败: ${err?.message || err}`;
+            throw new Error(lastStorageError);
         }
+        memory.set(`${table}:${key}`, structuredClone(value));
+        syncNonSecretSettingMirror(table, key, value);
+        return { ok: true, backend: 'memory' };
     }
 
     async function deleteJson(table, key) {
@@ -382,36 +402,39 @@ export function createVeilStore(options = {}) {
      *  - 原版 ST / 咕咕酒馆：存入原生 IndexedDB 独立 secrets 仓库（刷新/重启不丢 Key，且不混入公开配置）；
      *  - 极端无存储环境：仅保留在当前会话内存。
      */
-    async function getSecret(key) {
+    function normalizeSecretRecord(raw) {
+        return { secret: extractSecretString(raw), boundOrigin: typeof raw?.boundOrigin === 'string' ? raw.boundOrigin : undefined };
+    }
+
+    async function getSecretRecord(key) {
         const ttStore = getTT();
         if (ttStore) {
             const res = await getJsonDetailed('secrets', key);
             if (res.status === 'error') {
                 throw new Error(res.error);
             }
-            if (res.status === 'not_found') return '';
-            const extracted = extractSecretString(res.value);
-            memorySecrets.set(key, extracted);
-            return extracted;
+            return res.status === 'ok' ? normalizeSecretRecord(res.value) : null;
         }
         if (idb) {
             try {
                 const raw = await idb.get(IDB_SECRETS_STORE, `${ns}:secrets:${key}`);
                 lastStorageError = '';
-                const extracted = extractSecretString(raw);
-                memorySecrets.set(key, extracted);
-                return extracted;
+                return raw == null ? null : normalizeSecretRecord(raw);
             } catch (err) {
                 lastStorageError = `凭据读取失败: ${err?.message || err}`;
                 throw new Error(lastStorageError);
             }
         }
-        return memorySecrets.get(key) || '';
+        return memorySecrets.get(key) || null;
     }
 
-    async function setSecret(key, secretValue) {
-        const clean = String(secretValue || '').trim();
-        memorySecrets.set(key, clean);
+    async function getSecret(key) {
+        return (await getSecretRecord(key))?.secret || '';
+    }
+
+    async function setSecret(key, secretValue, boundOrigin = undefined) {
+        const record = { secret: String(secretValue || '').trim(), updatedAt: Date.now() };
+        if (boundOrigin !== undefined) record.boundOrigin = boundOrigin;
         const ttStore = getTT();
         if (ttStore) {
             try {
@@ -419,7 +442,7 @@ export function createVeilStore(options = {}) {
                     namespace: ns,
                     table: 'secrets',
                     key,
-                    value: { secret: clean, updatedAt: Date.now() },
+                    value: record,
                 });
                 lastStorageError = '';
                 return { ok: true, backend: 'tt-secrets', persisted: true };
@@ -430,7 +453,7 @@ export function createVeilStore(options = {}) {
         }
         if (idb) {
             try {
-                await idb.set(IDB_SECRETS_STORE, `${ns}:secrets:${key}`, { secret: clean, updatedAt: Date.now() });
+                await idb.set(IDB_SECRETS_STORE, `${ns}:secrets:${key}`, record);
                 lastStorageError = '';
                 return { ok: true, backend: 'idb-secrets', persisted: true };
             } catch (err) {
@@ -438,6 +461,7 @@ export function createVeilStore(options = {}) {
                 throw new Error(lastStorageError);
             }
         }
+        memorySecrets.set(key, record);
         return { ok: true, backend: 'session-memory-only', persisted: false };
     }
 
@@ -449,6 +473,7 @@ export function createVeilStore(options = {}) {
                 return { ok: false, error: delRes.error || '清除凭据失败' };
             }
             const checkRes = await getJsonDetailed('secrets', key);
+            if (checkRes.status === 'error') return { ok: false, error: checkRes.error };
             if (checkRes.status === 'ok' && extractSecretString(checkRes.value).trim()) {
                 return { ok: false, error: '存储后端未成功删除凭据，请重试' };
             }
@@ -470,7 +495,11 @@ export function createVeilStore(options = {}) {
     function getStorageBackend() {
         if (getTT()) return 'tt-store';
         if (idb) return 'indexeddb';
-        if (win?.localStorage) return 'localStorage';
+        try {
+            if (win?.localStorage) return 'localStorage';
+        } catch {
+            // ignore
+        }
         return 'memory';
     }
 
@@ -484,6 +513,7 @@ export function createVeilStore(options = {}) {
         setJson,
         deleteJson,
         getSecret,
+        getSecretRecord,
         setSecret,
         clearSecret,
     };

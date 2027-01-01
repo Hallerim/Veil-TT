@@ -8,6 +8,7 @@ import { createDecisionsClient } from './core/decisions-client.js';
 import { createSemanticBus } from './core/semantic-bus.js';
 import { createVeilRuntime } from './core/runtime.js';
 import { createVeilUI } from './ui/panel.js';
+import { computeChatChain } from './core/branch-ledger.js';
 
 function getSTContext() {
     try {
@@ -26,10 +27,11 @@ function getActiveChatId() {
         if (ttChat && typeof ttChat.getCurrentChatRef === 'function') {
             const ref = ttChat.getCurrentChatRef();
             if (ref && typeof ref === 'object') {
-                const key = [ref.kind || ref.type || 'chat', ref.characterId ?? ref.groupId ?? '', ref.chatId ?? ref.fileName ?? '']
-                    .filter(Boolean)
-                    .join('::');
-                if (key) return key;
+                const owner = ref.characterId ?? ref.groupId;
+                const chat = ref.chatId ?? ref.fileName;
+                if (owner != null && String(owner).trim() && chat != null && String(chat).trim()) {
+                    return [ref.kind || ref.type || 'chat', owner, chat].join('::');
+                }
             }
         }
     } catch {
@@ -38,7 +40,10 @@ function getActiveChatId() {
 
     const ctx = getSTContext();
     if (!ctx) return 'default_chat';
-    if (ctx.groupId) return `group::${ctx.groupId}::${ctx.chatId || 'main'}`;
+    if (ctx.groupId != null && ctx.groupId !== '') {
+        const fileKey = ctx.chatId == null || ctx.chatId === '' ? 'main' : ctx.chatId;
+        return `group::${ctx.groupId}::${fileKey}`;
+    }
     const charKey = ctx.characterId ?? ctx.name2 ?? 'char';
     const fileKey = ctx.chatId || ctx.getCurrentChatId?.() || 'main';
     return `char::${charKey}::${fileKey}`;
@@ -91,20 +96,20 @@ function setHostExtensionPrompt(key, text, depth = 1) {
     }
 }
 
-let emittingOwnWorldInfo = false;
+const ownWorldInfoBatches = new WeakSet();
 
 async function emitHostWorldInfoExtra(entries) {
     const ctx = getSTContext();
     const et = ctx?.eventTypes || ctx?.event_types;
     if (!ctx?.eventSource?.emit || !et?.WORLD_INFO_ACTIVATED) return false;
-    emittingOwnWorldInfo = true;
+    ownWorldInfoBatches.add(entries);
     try {
         await ctx.eventSource.emit(et.WORLD_INFO_ACTIVATED, entries);
         return true;
     } catch {
         return false;
     } finally {
-        emittingOwnWorldInfo = false;
+        ownWorldInfoBatches.delete(entries);
     }
 }
 
@@ -130,9 +135,9 @@ const runtime = createVeilRuntime({
                 const toast = globalThis?.toastr;
                 if (!toast) return;
                 if (level === 'warning' && typeof toast.warning === 'function') {
-                    toast.warning(String(message || ''), 'Veil 反全知提醒', { timeOut: 6000 });
+                    toast.warning(String(message || ''), 'Veil 反全知提醒', { timeOut: 6000, escapeHtml: true });
                 } else if (typeof toast.info === 'function') {
-                    toast.info(String(message || ''), 'Veil', { timeOut: 4000 });
+                    toast.info(String(message || ''), 'Veil', { timeOut: 4000, escapeHtml: true });
                 }
             } catch {
                 // ignore
@@ -145,23 +150,49 @@ ui = createVeilUI(runtime.controller);
 
 export async function veilGenerateInterceptor(chat, _contextSize, _abort, type) {
     // 跳过静默生成（如总结、标题、后台变量生成）与空跑，避免干扰其他插件或浪费请求
-    if (type === 'quiet' || type === 'dryRun' || type === 'impersonate') {
+    if (disposed || type === 'quiet' || type === 'dryRun' || type === 'impersonate') {
         return;
     }
-    await runtime.handlePreGeneration(chat);
+    stoppedChatId = '';
+    const canonical = getSTContext()?.chat;
+    const history = Array.isArray(canonical)
+        ? (type === 'swipe' ? canonical.slice(0, -1) : canonical)
+        : chat;
+    const tailKey = computeChatChain(history || []).filter(Boolean).at(-1)?.nodeKey || '';
+    generationTailKey = tailKey;
+    const dedupKey = tailKey ? `${tailKey}::${type === 'swipe' || type === 'regenerate' ? 'regen' : 'normal'}` : '';
+    const now = Date.now();
+    if (dedupKey && dedupKey === lastPreGenTailKey && now - lastPreGenAt < 2000) {
+        return;
+    }
+    lastPreGenTailKey = dedupKey;
+    lastPreGenAt = now;
+    await runtime.handlePreGeneration(history);
 }
 
 globalThis.veilGenerateInterceptor = veilGenerateInterceptor;
 
 // 统一生命周期注册与清理 (P2-03)
 let initialized = false;
+let disposed = false;
 let postGenDebounceTimer = null;
+let stoppedChatId = '';
+let generationTailKey;
+let lastPreGenTailKey = '';
+let lastPreGenAt = 0;
 const disposers = [];
 
+function clearPostGenTimer() {
+    clearTimeout(postGenDebounceTimer);
+    postGenDebounceTimer = null;
+}
+
 function registerEvent(eventSource, eventType, handler) {
-    if (!eventSource || !eventType) return;
-    eventSource.on(eventType, handler);
-    if (typeof eventSource.removeListener === 'function') {
+    if (typeof eventSource?.on !== 'function' || !eventType) return;
+    const unsubscribe = eventSource.on(eventType, handler);
+    if (typeof unsubscribe === 'function') {
+        disposers.push(unsubscribe);
+    } else if (typeof eventSource.removeListener === 'function') {
         disposers.push(() => eventSource.removeListener(eventType, handler));
     } else if (typeof eventSource.off === 'function') {
         disposers.push(() => eventSource.off(eventType, handler));
@@ -175,16 +206,13 @@ async function bindTTWorldInfoAudit() {
             await Promise.race([ready, new Promise((r) => setTimeout(r, 3000))]);
         }
         const wiApi = window.__TAURITAVERN__?.api?.worldInfo;
-        if (wiApi) {
-            if (typeof wiApi.getLastActivation === 'function') {
-                const lastBatch = await wiApi.getLastActivation();
-                if (lastBatch) await runtime.handleNativeWorldInfoBatch(lastBatch);
-            }
-            if (typeof wiApi.subscribeActivations === 'function') {
-                const unsub = await wiApi.subscribeActivations((batch) => runtime.handleNativeWorldInfoBatch(batch));
-                if (typeof unsub === 'function') {
-                    disposers.push(unsub);
-                }
+        if (!disposed && typeof wiApi?.subscribeActivations === 'function') {
+            const unsub = await wiApi.subscribeActivations((batch) => {
+                if (!disposed) return runtime.handleNativeWorldInfoBatch(batch);
+            });
+            if (typeof unsub === 'function') {
+                if (disposed) unsub();
+                else disposers.push(unsub);
             }
         }
     } catch (err) {
@@ -244,15 +272,14 @@ async function waitForHostReady(maxWaitMs = 4000) {
 }
 
 async function initOnce() {
-    if (initialized) return;
+    if (initialized || disposed) return;
     initialized = true;
 
     await waitForHostReady(4000);
+    if (disposed) return;
     await runtime.loadSettingsAndSecrets();
+    if (disposed) return;
     ui.mount();
-    await runtime.loadLedgerForChat(getActiveChatId());
-    await runtime.reloadWorldInfoEntries();
-    await bindTTWorldInfoAudit();
     registerSlashCommand();
 
     const ctx = getSTContext();
@@ -262,13 +289,36 @@ async function initOnce() {
     if (es && et) {
         if (et.CHAT_CHANGED) {
             registerEvent(es, et.CHAT_CHANGED, async () => {
-                await runtime.loadLedgerForChat(getActiveChatId());
-                await runtime.reloadWorldInfoEntries();
+                clearPostGenTimer();
+                stoppedChatId = '';
+                lastPreGenTailKey = '';
+                lastPreGenAt = 0;
+                const result = await runtime.loadLedgerForChat(getActiveChatId());
+                if (!disposed && result.status === 'loaded') await runtime.reloadWorldInfoEntries();
             });
+        }
+        // 咕咕酒馆 (GuGu Universe) 生成链路不调用 manifest.generate_interceptor，
+        // 改由其原生 await 的 MESSAGE_SENT（普通发消息）与 GENERATION_AFTER_COMMANDS（刷卡/重生成）兜底触发生成前反全知！
+        if (detectHostPlatform(globalThis) === 'gugu') {
+            if (et.MESSAGE_SENT) {
+                registerEvent(es, et.MESSAGE_SENT, async () => {
+                    if (disposed) return;
+                    await veilGenerateInterceptor(getSafeChatArray(), 0, null, 'normal');
+                });
+            }
+            if (et.GENERATION_AFTER_COMMANDS) {
+                registerEvent(es, et.GENERATION_AFTER_COMMANDS, async (type, options) => {
+                    if (disposed || options?._dlPreSendGate || options?.dryRun) return;
+                    await veilGenerateInterceptor(getSafeChatArray(), 0, null, type || 'regenerate');
+                });
+            }
         }
         for (const evName of ['MESSAGE_SWIPED', 'MESSAGE_DELETED', 'MESSAGE_EDITED']) {
             if (et[evName]) {
                 registerEvent(es, et[evName], () => {
+                    clearPostGenTimer();
+                    lastPreGenTailKey = '';
+                    lastPreGenAt = 0;
                     runtime.handleHistoryStructureChanged();
                 });
             }
@@ -276,42 +326,61 @@ async function initOnce() {
         if (et.WORLD_INFO_ACTIVATED) {
             // 原版 SillyTavern 与咕咕酒馆的原生世界书激活泄密审计入口（跳过 Veil 自身发出的批次防自回环）
             registerEvent(es, et.WORLD_INFO_ACTIVATED, (entries) => {
-                if (emittingOwnWorldInfo) return;
+                if (ownWorldInfoBatches.has(entries)) return;
                 if (Array.isArray(entries) || Array.isArray(entries?.entries)) {
                     return runtime.handleNativeWorldInfoBatch(entries);
                 }
             });
         }
         if (et.MESSAGE_RECEIVED) {
-            registerEvent(es, et.MESSAGE_RECEIVED, () => {
-                if (postGenDebounceTimer) clearTimeout(postGenDebounceTimer);
+            registerEvent(es, et.MESSAGE_RECEIVED, (messageIndex) => {
+                clearPostGenTimer();
+                const chatId = getActiveChatId();
+                const chat = getSafeChatArray();
+                const index = Number.isInteger(messageIndex) ? messageIndex : chat.length - 1;
+                if (stoppedChatId === chatId) {
+                    runtime.markStoppedAssistantMessage(index);
+                    return;
+                }
+                if (index !== chat.length - 1) return;
+                const nodeKey = computeChatChain(chat)[index]?.nodeKey;
                 postGenDebounceTimer = setTimeout(() => {
                     postGenDebounceTimer = null;
-                    runtime.handlePostGeneration();
+                    const live = getSafeChatArray();
+                    if (!disposed && chatId === getActiveChatId() && nodeKey &&
+                        live.length === index + 1 && computeChatChain(live)[index]?.nodeKey === nodeKey) {
+                        runtime.handlePostGeneration();
+                    }
                 }, 400);
             });
         }
         if (et.GENERATION_STOPPED) {
             registerEvent(es, et.GENERATION_STOPPED, () => {
-                if (postGenDebounceTimer) {
-                    clearTimeout(postGenDebounceTimer);
-                    postGenDebounceTimer = null;
-                }
+                clearPostGenTimer();
+                lastPreGenTailKey = '';
+                lastPreGenAt = 0;
+                stoppedChatId = getActiveChatId();
+                const chat = getSafeChatArray();
+                const index = chat.length - 1;
+                if (computeChatChain(chat)[index]?.nodeKey !== generationTailKey) runtime.markStoppedAssistantMessage(index);
                 runtime.cancelAllInFlightTasks();
             });
         }
     }
 
+    const result = await runtime.loadLedgerForChat(getActiveChatId());
+    if (disposed) return;
+    if (result.status === 'loaded') await runtime.reloadWorldInfoEntries();
+    if (disposed) return;
+    if (!et?.WORLD_INFO_ACTIVATED) void bindTTWorldInfoAudit();
     ui.refresh();
-    console.info(`[Veil-TT] Initialized successfully (v1.1.1, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
+    console.info(`[Veil-TT] Initialized successfully (v1.1.2, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
 }
 
 function disposeVeil() {
-    if (postGenDebounceTimer) {
-        clearTimeout(postGenDebounceTimer);
-        postGenDebounceTimer = null;
-    }
-    runtime.cancelAllInFlightTasks();
+    disposed = true;
+    clearPostGenTimer();
+    runtime.cancelAllInFlightTasks({ invalidateSession: true });
     ui?.unmount?.();
     while (disposers.length > 0) {
         const fn = disposers.pop();
@@ -321,23 +390,25 @@ function disposeVeil() {
             // ignore
         }
     }
-    initialized = false;
 }
 
 globalThis.__VEIL_DISPOSE__ = disposeVeil;
 
 if (typeof globalThis.jQuery === 'function') {
     globalThis.jQuery(() => {
+        if (disposed) return;
         const ctx = getSTContext();
         const et = ctx?.eventTypes || ctx?.event_types;
         if (ctx?.eventSource && et?.APP_READY) {
-            ctx.eventSource.on(et.APP_READY, () => initOnce());
+            registerEvent(ctx.eventSource, et.APP_READY, initOnce);
         }
-        setTimeout(() => initOnce(), 600);
+        const timer = setTimeout(initOnce, 600);
+        disposers.push(() => clearTimeout(timer));
     });
 } else if (typeof document !== 'undefined') {
     if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', () => initOnce(), { once: true });
+        document.addEventListener('DOMContentLoaded', initOnce, { once: true });
+        disposers.push(() => document.removeEventListener('DOMContentLoaded', initOnce));
     } else {
         initOnce();
     }

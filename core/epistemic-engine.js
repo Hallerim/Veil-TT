@@ -155,15 +155,15 @@ export function selectActiveProbeCharacters(characters = [], options = {}) {
         picked.push(ch);
     };
 
-    // 优先级 1：当前在场角色
-    for (const ch of characters) {
-        if (ch.present) pushIf(ch);
-    }
-    // 优先级 2：本轮正文（含外号/别名）明确提及的角色
+    // 优先级 1：本轮正文（含外号/别名）明确提及的角色
     if (latestText) {
         for (const ch of characters) {
             if (matchesCharacterInText(ch, latestText)) pushIf(ch);
         }
+    }
+    // 优先级 2：当前在场角色
+    for (const ch of characters) {
+        if (ch.present) pushIf(ch);
     }
     // 优先级 3：MVU 标记同处当前地点的角色
     if (mvuPresentNames.size > 0) {

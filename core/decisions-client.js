@@ -245,15 +245,14 @@ export function parseOpenAIChatAnswers(chatResponse, requestedQuestions = {}) {
                 ch = val.trim();
             } else if (val && typeof val === 'object') {
                 ch = String(val.choice || val.value || val.answer || '').trim();
-                if (typeof val.confidence === 'number' && Number.isFinite(val.confidence)) {
-                    conf = Math.min(1, Math.max(0, val.confidence));
+                if (Object.hasOwn(val, 'confidence')) {
+                    if (!isProbability(val.confidence)) continue;
+                    conf = val.confidence;
                 }
-                if (val.probabilities && typeof val.probabilities === 'object' && !Array.isArray(val.probabilities)) {
-                    probs = val.probabilities;
-                }
+                if (Object.hasOwn(val, 'probabilities')) probs = val.probabilities;
             }
             if (ch && (allowed.length === 0 || allowed.includes(ch))) {
-                if (!probs && allowed.length > 0) {
+                if (probs === null && allowed.length > 0) {
                     probs = {};
                     const rest = allowed.length > 1 ? Math.max(0, (1 - conf) / (allowed.length - 1)) : 0;
                     for (const k of allowed) probs[k] = k === ch ? conf : Number(rest.toFixed(4));
@@ -262,7 +261,7 @@ export function parseOpenAIChatAnswers(chatResponse, requestedQuestions = {}) {
                     type: 'choice',
                     choice: ch,
                     confidence: conf,
-                    ...(probs ? { probabilities: probs } : {}),
+                    ...(probs !== null ? { probabilities: probs } : {}),
                 };
             }
         } else if (spec?.type === 'score') {
@@ -274,13 +273,14 @@ export function parseOpenAIChatAnswers(chatResponse, requestedQuestions = {}) {
             else if (val && typeof val === 'object') {
                 if (typeof val.score === 'number' && Number.isFinite(val.score)) sc = val.score;
                 else if (typeof val.level === 'number' && Number.isFinite(val.level)) sc = val.level;
-                if (typeof val.confidence === 'number' && Number.isFinite(val.confidence)) {
-                    conf = Math.min(1, Math.max(0, val.confidence));
+                if (Object.hasOwn(val, 'confidence')) {
+                    if (!isProbability(val.confidence)) continue;
+                    conf = val.confidence;
                 }
-                if (Array.isArray(val.probabilities)) probs = val.probabilities;
+                if (Object.hasOwn(val, 'probabilities')) probs = val.probabilities;
             }
             if (Number.isInteger(sc) && sc >= 0 && sc <= maxLevel) {
-                if (!probs) {
+                if (probs === null) {
                     const totalLevels = maxLevel + 1;
                     const rest = totalLevels > 1 ? Math.max(0, (1 - conf) / (totalLevels - 1)) : 0;
                     probs = Array.from({ length: totalLevels }, (_, idx) => (idx === sc ? conf : Number(rest.toFixed(4))));
@@ -405,6 +405,10 @@ function isStrictFiniteNumber(v) {
     return typeof v === 'number' && Number.isFinite(v);
 }
 
+function isProbability(value) {
+    return isStrictFiniteNumber(value) && value >= 0 && value <= 1;
+}
+
 /**
  * 严格校验并规范化单题回答：
  * - 拒绝 null / "" / NaN / 越界值，杜绝 Number(null) === 0 (P1-I / R39)
@@ -440,8 +444,8 @@ export function validateAndNormalizeAnswers(rawAnswers, requestedQuestions = {})
                 invalidIds.push(qId);
                 continue;
             }
-            const conf = isStrictFiniteNumber(ans.confidence)
-                ? Math.min(1, Math.max(0, ans.confidence))
+            const conf = isProbability(ans.confidence)
+                ? ans.confidence
                 : Number(Math.abs(ans.noul * 2 - 1).toFixed(4));
             validAnswers[qId] = { ...ans, noul: ans.noul, confidence: conf };
         } else if (spec?.type === 'choice') {
@@ -453,13 +457,17 @@ export function validateAndNormalizeAnswers(rawAnswers, requestedQuestions = {})
             }
 
             let derivedConf = null;
-            if (isStrictFiniteNumber(ans.confidence) && ans.confidence >= 0 && ans.confidence <= 1) {
+            const probs = ans.probabilities;
+            if (probs != null && (typeof probs !== 'object' || Array.isArray(probs) ||
+                !Object.entries(probs).every(([key, value]) =>
+                    (allowedChoices.length === 0 || allowedChoices.includes(key)) && isProbability(value)))) {
+                invalidIds.push(qId);
+                continue;
+            }
+            if (isProbability(ans.confidence)) {
                 derivedConf = ans.confidence;
-            } else if (ans.probabilities && typeof ans.probabilities === 'object') {
-                const p = ans.probabilities[ans.choice];
-                if (isStrictFiniteNumber(p) && p >= 0 && p <= 1) {
-                    derivedConf = p;
-                }
+            } else if (probs && Object.hasOwn(probs, ans.choice) && isProbability(probs[ans.choice])) {
+                derivedConf = probs[ans.choice];
             }
             if (derivedConf === null) {
                 invalidIds.push(qId);
@@ -468,17 +476,19 @@ export function validateAndNormalizeAnswers(rawAnswers, requestedQuestions = {})
 
             validAnswers[qId] = { ...ans, choice: ans.choice, confidence: derivedConf };
         } else if (spec?.type === 'score') {
-            const maxLevel = Array.isArray(spec.criteria) && spec.criteria.length > 0 ? spec.criteria.length - 1 : 254;
+            const levelCount = Array.isArray(spec.criteria) && spec.criteria.length > 0 ? spec.criteria.length : null;
+            const maxLevel = levelCount === null ? 254 : levelCount - 1;
             if (!Number.isInteger(ans.score) || ans.score < 0 || ans.score > maxLevel) {
                 invalidIds.push(qId);
                 continue;
             }
-            let probs = undefined;
-            if (Array.isArray(ans.probabilities)) {
-                const allValid = ans.probabilities.every((p) => isStrictFiniteNumber(p) && p >= 0 && p <= 1);
-                if (allValid) probs = ans.probabilities;
+            const probs = ans.probabilities;
+            if (probs != null && (!Array.isArray(probs) || probs.length <= ans.score || probs.length > maxLevel + 1 ||
+                (levelCount !== null && probs.length !== levelCount) || !probs.every(isProbability))) {
+                invalidIds.push(qId);
+                continue;
             }
-            const conf = isStrictFiniteNumber(ans.confidence) ? Math.min(1, Math.max(0, ans.confidence)) : 0.7;
+            const conf = isProbability(ans.confidence) ? ans.confidence : 0.7;
             validAnswers[qId] = { ...ans, score: ans.score, probabilities: probs, confidence: conf };
         } else {
             validAnswers[qId] = ans;
@@ -616,6 +626,7 @@ export function createDecisionsClient(options = {}) {
 
         if (proxyMode === 'direct') return [directAttempt];
         if (proxyMode === 'proxy') return [proxyAttempt];
+        if (isLocalEndpoint(endpoint)) return [directAttempt];
         if (proxyUnavailableInSession || !hostLikelyHasLocalProxy()) {
             return [directAttempt, proxyAttempt];
         }
@@ -709,7 +720,7 @@ export function createDecisionsClient(options = {}) {
         }
 
         const customHeaders = parseCustomHeaders(settings?.customHeadersJson);
-        const baseTimeoutMs = Math.max(1500, Number(settings?.timeoutMs) || 12000);
+        const baseTimeoutMs = Math.min(90000, Math.max(1500, Number(settings?.timeoutMs) || 12000));
         // OpenAI Chat 兼容模式需要生成 JSON 输出，自动确保足够超时窗口（但尊重短超时单测设置）
         const timeoutMs = protocol === 'openai_chat' && baseTimeoutMs >= 6000 ? Math.max(baseTimeoutMs, 18000) : baseTimeoutMs;
         // 远端偶发慢节点超时时自动重试一次（仅在长超时 >= 6000ms 且未主动取消时触发）
@@ -802,6 +813,14 @@ export function createDecisionsClient(options = {}) {
                         if (data?.error) {
                             lastErrType = 'upstream_error';
                             lastErrMsg = '上游返回错误对象';
+                            break;
+                        }
+                        if (protocol === 'openai_chat' && (!Array.isArray(data?.choices) || !data.choices[0] ||
+                            data.choices[0].finish_reason === 'length')) {
+                            lastErrType = 'invalid_response';
+                            lastErrMsg = data?.choices?.[0]?.finish_reason === 'length'
+                                ? 'OpenAI 兼容模型达到输出长度上限，答卷已截断'
+                                : 'OpenAI 兼容模型未返回候选答卷（choices 为空）';
                             break;
                         }
                         const rawAnswers =
@@ -973,6 +992,7 @@ export function createDecisionsClient(options = {}) {
                     signal.addEventListener('abort', onExtAbort, { once: true });
                 }
                 const timer = setTimeout(() => localAbort.abort(), timeoutMs);
+                let paginationStarted = false;
                 try {
                     const headers = { ...attempt.headers };
                     delete headers['Content-Type'];
@@ -1008,12 +1028,13 @@ export function createDecisionsClient(options = {}) {
                         lastErr = '上游返回错误对象';
                         break;
                     }
-                    if (Array.isArray(parsed?.models) && parsed.nextPageToken) {
+                    if (Array.isArray(parsed?.models) && parsed.nextPageToken != null && parsed.nextPageToken !== '') {
+                        paginationStarted = true;
                         const seenTokens = new Set();
                         const allModels = [...parsed.models];
                         let pageToken = parsed.nextPageToken;
-                        while (pageToken) {
-                            if (typeof pageToken !== 'string' || seenTokens.has(pageToken) || seenTokens.size >= 100) {
+                        while (pageToken != null && pageToken !== '') {
+                            if (typeof pageToken !== 'string' || pageToken.length > 4096 || seenTokens.has(pageToken) || seenTokens.size >= 99) {
                                 throw new Error('invalid_model_pagination');
                             }
                             seenTokens.add(pageToken);
@@ -1026,7 +1047,7 @@ export function createDecisionsClient(options = {}) {
                             if (!pageResponse.ok || page?.error || !Array.isArray(page?.models)) {
                                 throw new Error('invalid_model_pagination');
                             }
-                            allModels.push(...page.models);
+                            for (const model of page.models) allModels.push(model);
                             pageToken = page.nextPageToken;
                         }
                         parsed = { models: allModels, data: parsed.data };
@@ -1048,7 +1069,10 @@ export function createDecisionsClient(options = {}) {
                 } catch (err) {
                     if (signal?.aborted) return cancelled();
                     lastErr = localAbort.signal.aborted ? '拉取模型超时' :
-                        err?.message === 'invalid_model_pagination' ? '模型列表分页响应无效' : '网络请求或响应体读取失败';
+                        paginationStarted ? '模型列表分页响应无效或超过 100 页' : '网络请求或响应体读取失败';
+                    if (paginationStarted) {
+                        return { ok: false, models: [], decisionModels: [], error: lastErr, latencyMs: Date.now() - t0 };
+                    }
                     if (attempts.length > 1 && attempt !== attempts[attempts.length - 1]) continue;
                 } finally {
                     clearTimeout(timer);

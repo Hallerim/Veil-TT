@@ -19,10 +19,13 @@ const STRIP_BLOCKS_RE = [
     /<script[\s\S]*?<\/script>/gi,
     /<!--[\s\S]*?-->/g,
 ];
+const HIDDEN_TAG_NAME_RE = /^(?:updatevariable|jsonpatch|details|style|script|[a-z0-9_-]*(?:thinking|thought|cot|reasoning|analysis|draft|plan|memo|theater|whisper|options|choices|choice|branches|disclaimer|scene_card|summary|memory|status_block|stat_bar|hub|record|bbs_items|active_tweaks))$/i;
+const TAG_OR_COMMENT_RE = /<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][a-z0-9_-]*)(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
 
 const CONTENT_CONTAINER_RE = /<(?:content|maintext|narrative)\b[^>]*>([\s\S]*?)<\/(?:content|maintext|narrative)>/gi;
 const STORY_EXTRACT_RE = /<(?:story)\b[^>]*>([\s\S]*?)<\/(?:story)>/gi;
 const MEANWHILE_EXTRACT_RE = /<(meanwhile|parallel_world|parallel_scene)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+const MEANWHILE_TAGS = new Set(['meanwhile', 'parallel_world', 'parallel_scene']);
 const OOC_LINE_RE = /^\s*(?:\(\s*OOC|\[\s*OOC|（\s*OOC|\/\/\s*OOC|OOC\s*[:：])/i;
 const HEADER_LINE_RE = /^\s*(?:(?:[#*=\-—·◆●✿★■【\[]*\s*)?(?:公元?\d{4}年|第[一二三四五六七八九十百0-9]+[卷章幕节回]|时间[:：]|地点[:：]|场景[:：]|Chapter\s+\d+)|[✿◆●★■—\-=\s]*与此同时[—\-=。.\s]*|[一-龥]{2,6}·[一-龥·]{2,14}[。.]?\s*$)/i;
 const INNER_HINT_RE = /(?:心中暗想|心想|心里想|暗自思忖|内心独白|暗暗想到|心里暗暗|心里却|心里暗想|心道|腹诽|心里默念|thought to (?:himself|herself|themselves)|mentally)/i;
@@ -63,20 +66,45 @@ const MVU_PLACEHOLDER_ALIAS_SET = new Set(['自动', '无', '暂无', '未知', 
 const CN_COMPOUND_SURNAMES_RE = /^(?:古月|欧阳|司马|上官|诸葛|东方|独孤|慕容|皇甫|夏侯|令狐|南宫|轩辕|公孙|长孙|宇文|尉迟|百里|呼延|端木|西门|拓跋|赫连|钟离|闻人|申屠)([一-龥]{2})$/;
 const MVU_NON_CHAR_META_RE = /(?:阶段|总数|数量|上限|版本|设置|开关|规则|日志|记录|统计|说明|备注|模式|类型|标识|进度|评级|汇总)$/;
 
-export function sanitizeForXmlContainer(text) {
-    return String(text || '').replace(ESCAPE_CONTAINER_TAGS_RE, '[tag_escaped]');
+export function sanitizeForXmlContainer(text, legacyFingerprint = false) {
+    const escaped = String(text || '').replace(ESCAPE_CONTAINER_TAGS_RE, '[tag_escaped]');
+    return legacyFingerprint ? escaped : escaped.replace(/<\/?RECENT_ISOLATED_MEANWHILE\b[^>]*>/gi, '[tag_escaped]');
 }
 
-function stripNoiseBlocks(text) {
+function stripNoiseBlocks(text, legacyFingerprint) {
     let out = String(text || '');
-    for (const re of STRIP_BLOCKS_RE) {
-        out = out.replace(re, '\n');
+    if (legacyFingerprint) {
+        for (const re of STRIP_BLOCKS_RE) out = out.replace(re, '\n');
+        return out;
     }
-    return out;
+    let visible = '';
+    let afterRemoved = 0;
+    let hiddenTag = '';
+    let depth = 0;
+    for (const match of out.matchAll(TAG_OR_COMMENT_RE)) {
+        const [tag, closing, name] = match;
+        const key = name?.toLowerCase();
+        if (depth > 0) {
+            if (key === hiddenTag) {
+                if (closing) depth--;
+                else if (!tag.endsWith('/>')) depth++;
+            }
+            if (!depth) afterRemoved = match.index + tag.length;
+        } else if (!key || key === 'statusplaceholderimpl' || (!closing && HIDDEN_TAG_NAME_RE.test(key))) {
+            visible += out.slice(afterRemoved, match.index) + '\n';
+            afterRemoved = match.index + tag.length;
+            if (key && key !== 'statusplaceholderimpl' && !tag.endsWith('/>')) {
+                hiddenTag = key;
+                depth = 1;
+            }
+        }
+    }
+    return depth ? visible : visible + out.slice(afterRemoved);
 }
 
-function stripHtmlTagsOnly(text) {
-    return String(text || '')
+function stripHtmlTagsOnly(text, legacyFingerprint) {
+    const raw = String(text || '');
+    return (legacyFingerprint ? raw : raw.replace(/<\/?(?:气运|天意|仙窍)(?=[\s/>])[^>]*>/g, '\n'))
         // 先保留安全容器标签待后续显式转义，剥离常规 HTML 及社区自定义正文/样式外壳标签（如 <ta_zh>/<scene>/<skill>/<气运>/<天意> 等）
         .replace(/<\/?(?!(?:DECISION_CONTEXT|TASK_POLICY|CANON_STATE|ACTIVE_SCENE|RECENT_TURNS|LATEST_ACTION|PARALLEL_MEANWHILE_SCENE|EXTRA_REFERENCE|CRITIC_REVIEW_CONTEXT|ASSISTANT_REPLY|PREVIOUS_USER_INNER_THOUGHTS)\b)(?:[a-z][a-z0-9_-]{0,24}|气运|天意|仙窍)\b[^>]*>/gi, '\n')
         .replace(/\r\n/g, '\n')
@@ -89,21 +117,50 @@ function stripHtmlTagsOnly(text) {
  * 顺序：先剥离 <thinking>/<*_draft>/<*_plan>/<UpdateVariable> 等噪声祖先块（修复 P1-C），再从合法正文抽平行场景！
  * 容器提取守卫：仅当 <content>/<maintext>/<story> 真正承载了大部分正文时才采纳，防止 30 字 <story> 章节小标题吞掉 3000 字正文！
  */
-export function extractNarrativeChannels(rawText) {
-    const withoutNoise = stripNoiseBlocks(rawText);
+export function extractNarrativeChannels(rawText, legacyFingerprint = false) {
+    const withoutNoise = stripNoiseBlocks(rawText, legacyFingerprint);
+    const cleanTags = (text) => stripHtmlTagsOnly(text, legacyFingerprint);
 
     const meanwhileParts = [];
-    const withoutMeanwhile = withoutNoise.replace(MEANWHILE_EXTRACT_RE, (_m, _tag, inner) => {
-        const cleanedInner = stripHtmlTagsOnly(inner);
+    const collectMeanwhile = (inner) => {
+        const cleanedInner = cleanTags(inner);
         if (cleanedInner) meanwhileParts.push(cleanedInner);
         return '\n';
-    });
+    };
+    let withoutMeanwhile = '';
+    if (legacyFingerprint) {
+        withoutMeanwhile = withoutNoise.replace(MEANWHILE_EXTRACT_RE, (_match, _tag, inner) => collectMeanwhile(inner));
+    } else {
+        const stack = [];
+        let mainStart = 0;
+        let innerStart = 0;
+        for (const match of withoutNoise.matchAll(TAG_OR_COMMENT_RE)) {
+            const [tag, closing, name] = match;
+            const key = name?.toLowerCase();
+            if (!MEANWHILE_TAGS.has(key) || tag.endsWith('/>')) continue;
+            if (!closing) {
+                if (stack.length === 0) {
+                    withoutMeanwhile += withoutNoise.slice(mainStart, match.index);
+                    innerStart = match.index + tag.length;
+                }
+                stack.push(key);
+            } else if (stack.at(-1) === key) {
+                stack.pop();
+                if (stack.length === 0) {
+                    withoutMeanwhile += collectMeanwhile(withoutNoise.slice(innerStart, match.index));
+                    mainStart = match.index + tag.length;
+                }
+            }
+        }
+        if (stack.length) collectMeanwhile(withoutNoise.slice(innerStart));
+        else withoutMeanwhile += withoutNoise.slice(mainStart);
+    }
 
-    const fallbackFull = stripHtmlTagsOnly(withoutMeanwhile);
+    const fallbackFull = cleanTags(withoutMeanwhile);
 
     const pickContainerIfSubstantial = (re) => {
         const parts = [...withoutMeanwhile.matchAll(re)]
-            .map((m) => stripHtmlTagsOnly(m[1]))
+            .map((m) => cleanTags(m[1]))
             .filter(Boolean);
         if (parts.length === 0) return '';
         const joined = parts.join('\n\n');
@@ -121,14 +178,14 @@ export function extractNarrativeChannels(rawText) {
     const meanwhileText = meanwhileParts.join('\n\n');
 
     return {
-        mainText: sanitizeForXmlContainer(mainText),
-        meanwhileText: sanitizeForXmlContainer(meanwhileText),
+        mainText: sanitizeForXmlContainer(mainText, legacyFingerprint),
+        meanwhileText: sanitizeForXmlContainer(meanwhileText, legacyFingerprint),
         hasMeanwhile: Boolean(meanwhileText),
     };
 }
 
-export function cleanMessageText(rawText) {
-    const { mainText, meanwhileText } = extractNarrativeChannels(rawText);
+export function cleanMessageText(rawText, legacyFingerprint = false) {
+    const { mainText, meanwhileText } = extractNarrativeChannels(rawText, legacyFingerprint);
     if (!meanwhileText) return mainText;
     return `${mainText}\n\n[平行幕后场景]\n${meanwhileText}`.trim();
 }

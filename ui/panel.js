@@ -5,7 +5,7 @@
 
 import { getBelief } from '../core/epistemic-engine.js';
 import { openWorldInfoEntryInTT, resolveSidecarMetaForChat } from '../core/worldinfo-bridge.js';
-import { RECOMMENDED_DECISION_MODELS, resolveActualRequestTarget } from '../core/decisions-client.js';
+import { isLocalEndpoint, RECOMMENDED_DECISION_MODELS, resolveActualRequestTarget } from '../core/decisions-client.js';
 
 const STYLE_ID = 'veil_tt_styles_v21';
 const DRAWER_ID = 'veil_tt_drawer_card';
@@ -84,6 +84,15 @@ function injectStyles() {
             background: linear-gradient(145deg, rgba(22, 26, 40, 0.9), rgba(16, 20, 32, 0.92));
             color: #e6ecfa;
             font-size: 13px;
+        }
+        #${DRAWER_ID} code, #${MODAL_ID} code {
+            color: #cfe0ff !important;
+            background: rgba(111, 148, 255, 0.16) !important;
+            border: 1px solid rgba(111, 148, 255, 0.26);
+            padding: 1px 5px;
+            border-radius: 4px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 0.92em;
         }
         #${DRAWER_ID} .veil-drawer-head {
             display: flex;
@@ -348,12 +357,17 @@ export function createVeilUI(controller) {
     let lastPickedWorld = '';
     let wiFilterWorld = '';
     let wiSearchKeyword = '';
+    let selectedWiEntry = '';
+    let modalDraftDirty = false;
+    let renderedLedger;
+    let renderedChatId;
+    let renderedLoadState;
 
     function isUserEditingInsideModal() {
         if (!modalEl || !modalEl.classList.contains('open')) return false;
         const active = document.activeElement;
         if (!active || !modalEl.contains(active)) return false;
-        return ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName);
+        return ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(active.tagName);
     }
 
     function mount() {
@@ -393,10 +407,11 @@ export function createVeilUI(controller) {
                 drawerMountObserver = null;
             }
         });
-        drawerMountObserver.observe(document.body, { childList: true, subtree: true });
+        const observer = drawerMountObserver;
+        observer.observe(document.body, { childList: true, subtree: true });
         setTimeout(() => {
-            if (drawerMountObserver) {
-                drawerMountObserver.disconnect();
+            if (drawerMountObserver === observer) {
+                observer.disconnect();
                 drawerMountObserver = null;
             }
         }, 15000);
@@ -491,6 +506,10 @@ export function createVeilUI(controller) {
         }
         wandMenuEl?.remove();
         wandMenuEl = null;
+        drawerEl?.remove();
+        drawerEl = null;
+        modalEl?.remove();
+        modalEl = null;
     }
 
     function mountModal() {
@@ -522,6 +541,12 @@ export function createVeilUI(controller) {
             el.addEventListener('click', (ev) => {
                 if (ev.target === el) closeModal();
             });
+            const rememberDraft = ({ target }) => {
+                if (activeTab === 'epistemic' && ['INPUT', 'TEXTAREA'].includes(target?.tagName)) modalDraftDirty = true;
+                if (activeTab === 'worldinfo' && /^veil_wi_(?:instr|true|false|fact|thresh)$/.test(target?.id || '')) modalDraftDirty = true;
+            };
+            el.addEventListener('input', rememberDraft);
+            el.addEventListener('change', rememberDraft);
             el.querySelectorAll('.veil-tab').forEach((btn) => {
                 btn.addEventListener('click', () => {
                     modelFetchAbort?.abort();
@@ -552,6 +577,7 @@ export function createVeilUI(controller) {
         if (keyInput) keyInput.value = '';
         pendingConfirmAction = '';
         settingsFormDirty = false;
+        modalDraftDirty = false;
         modalEl?.classList.remove('open');
     }
 
@@ -566,6 +592,8 @@ export function createVeilUI(controller) {
         if (state.ledgerLoadState === 'LOAD_FAILED') {
             badgeText = '读取失败(只读)';
             badgeCls = 'err';
+        } else if (state.ledgerLoadState === 'LOADING') {
+            badgeText = '读取中';
         } else if (state.isDemoSandbox) {
             badgeText = '试玩沙盒';
             badgeCls = 'warn';
@@ -573,7 +601,7 @@ export function createVeilUI(controller) {
             if (m.breakerOpen) {
                 badgeText = '熔断保护';
                 badgeCls = 'err';
-            } else if (!state.hasApiKey) {
+            } else if (!state.hasApiKey && !isLocalEndpoint(s.endpoint)) {
                 badgeText = '待填 Key';
                 badgeCls = 'warn';
             } else if (s.shadowMode) {
@@ -593,7 +621,7 @@ export function createVeilUI(controller) {
                   : `<span class="veil-badge err">越权 ${escHtml(state.lastCritic.overallLevel)}</span>`
             : '';
 
-        drawerEl.innerHTML = `
+        const markup = `
             <div class="veil-drawer-head">
                 <strong>Veil 帷幕</strong>
                 <div class="veil-mini-row">
@@ -611,6 +639,9 @@ export function createVeilUI(controller) {
             </div>
         `;
 
+        if (drawerEl.veilRenderedMarkup === markup) return;
+        drawerEl.veilRenderedMarkup = markup;
+        drawerEl.innerHTML = markup;
         drawerEl.querySelector('#veil_open_wb')?.addEventListener('click', () => openModal('overview'));
         drawerEl.querySelector('#veil_open_settings')?.addEventListener('click', () => openModal('settings'));
         drawerEl.querySelector('#veil_quick_toggle')?.addEventListener('click', async () => {
@@ -930,8 +961,12 @@ export function createVeilUI(controller) {
         container.querySelector('#veil_import_file')?.addEventListener('change', async (ev) => {
             const file = ev.target?.files?.[0];
             if (!file) return;
+            const { chatId, ledger } = state;
+            ev.target.value = '';
             try {
                 const text = await file.text();
+                const current = controller.getState();
+                if (current.chatId !== chatId || current.ledger !== ledger || current.ledgerLoadState !== 'READY') return;
                 await controller.importLedgerJson(text);
                 refresh(true);
             } catch (err) {
@@ -939,14 +974,20 @@ export function createVeilUI(controller) {
             }
         });
         container.querySelector('#veil_clear_ledger')?.addEventListener('click', async () => {
+            const current = controller.getState();
+            if (current.ledgerLoadState !== 'READY' || current.ledger !== state.ledger || current.chatId !== state.chatId) return;
             if (pendingConfirmAction !== 'clear_ledger') {
                 pendingConfirmAction = 'clear_ledger';
                 renderModalBody();
                 return;
             }
             pendingConfirmAction = '';
-            await controller.clearLedger();
-            refresh(true);
+            try {
+                await controller.clearLedger();
+                refresh(true);
+            } catch (err) {
+                alert(err?.message || err);
+            }
         });
 
         container.querySelector('#veil_add_char_btn')?.addEventListener('click', async () => {
@@ -1184,7 +1225,7 @@ export function createVeilUI(controller) {
                 const meta = resolveSidecarMetaForChat(sidecarMap[key], state.chatId);
                 const mark = meta?.enabled ? '★ ' : '';
                 const disTag = e.disabled ? '[原生停用] ' : '';
-                return `<option value="${escHtml(key)}">${mark}${disTag}[${escHtml(e.world)}] ${escHtml(e.comment)}</option>`;
+                return `<option value="${escHtml(key)}"${key === selectedWiEntry ? ' selected' : ''}>${mark}${disTag}[${escHtml(e.world)}] ${escHtml(e.comment)}</option>`;
             })
             .join('');
 
@@ -1240,7 +1281,7 @@ export function createVeilUI(controller) {
                             <div class="veil-field">
                                 <label>支持同时加载多本世界书与 MOD 书（自动读取主书 + 附加 MOD 书 + 全局书，也可继续追加）</label>
                                 <div style="display:flex;gap:6px;">
-                                    <select class="veil-select" id="veil_wi_world_picker">${worldSelectOptions}</select>
+                                    <select class="veil-select" id="veil_wi_world_picker" style="flex:1;min-width:0;">${worldSelectOptions}</select>
                                     <button type="button" class="veil-btn" id="veil_load_world_btn" style="white-space:nowrap;">追加此书</button>
                                 </div>
                                 ${
@@ -1258,7 +1299,7 @@ export function createVeilUI(controller) {
                                             <select class="veil-select" id="veil_wi_filter_world">${worldFilterOptions}</select>
                                         </div>
                                         <div class="veil-field" style="margin-bottom:0;">
-                                            <label>搜索词条（匹配 ${filteredEntries.length} / ${entries.length} 条）</label>
+                                            <label id="veil_wi_search_count">搜索词条（匹配 ${filteredEntries.length} / ${entries.length} 条）</label>
                                             <input class="veil-input" id="veil_wi_search" value="${escHtml(wiSearchKeyword)}" placeholder="输入词条名或关键词快速筛选..." />
                                         </div>
                                     </div>
@@ -1359,6 +1400,7 @@ export function createVeilUI(controller) {
             wiSearchKeyword = ev.target?.value || '';
             const selEl = container.querySelector('#veil_wi_select');
             if (!selEl) return;
+            const previousSelection = selEl.value;
             const q = wiSearchKeyword.trim().toLowerCase();
             const nextList = entries.filter((e) => {
                 if (wiFilterWorld && e.world !== wiFilterWorld) return false;
@@ -1376,15 +1418,19 @@ export function createVeilUI(controller) {
                         const meta = resolveSidecarMetaForChat(sidecarMap[key], state.chatId);
                         const mark = meta?.enabled ? '★ ' : '';
                         const disTag = e.disabled ? '[原生停用] ' : '';
-                        return `<option value="${escHtml(key)}">${mark}${disTag}[${escHtml(e.world)}] ${escHtml(e.comment)}</option>`;
+                        return `<option value="${escHtml(key)}"${key === selectedWiEntry ? ' selected' : ''}>${mark}${disTag}[${escHtml(e.world)}] ${escHtml(e.comment)}</option>`;
                     })
                     .join('') || '<option value="">无匹配词条</option>';
-            fillSidecarForm();
+            const label = container.querySelector('#veil_wi_search_count');
+            if (label) label.textContent = `搜索词条（匹配 ${nextList.length} / ${entries.length} 条）`;
+            if (selEl.value !== previousSelection) fillSidecarForm();
         });
 
         // 切换词条时先重置表单，修复 P2-05 残留上一个词条内容的问题
         const fillSidecarForm = () => {
             const sel = container.querySelector('#veil_wi_select')?.value;
+            selectedWiEntry = sel || '';
+            modalDraftDirty = false;
             const meta = resolveSidecarMetaForChat(sidecarMap[sel], state.chatId);
             const entry = entries.find((e) => `${e.world}::${e.uid}` === sel);
             const previewEl = container.querySelector('#veil_wi_preview');
@@ -1833,6 +1879,8 @@ export function createVeilUI(controller) {
 
     function renderModalBody() {
         if (!modalEl || !modalEl.classList.contains('open')) return;
+        synchronizeModalScope();
+        modalDraftDirty = false;
         renderModalHeaderStatus();
 
         modalEl.querySelectorAll('.veil-tab').forEach((btn) => {
@@ -1849,12 +1897,31 @@ export function createVeilUI(controller) {
         else if (activeTab === 'settings') renderSettingsTab(body);
     }
 
+    function synchronizeModalScope() {
+        const { ledger, chatId, ledgerLoadState } = controller.getState();
+        const changed = ledger !== renderedLedger || chatId !== renderedChatId || ledgerLoadState !== renderedLoadState;
+        if (changed) {
+            pendingConfirmAction = '';
+            selectedWiEntry = '';
+            lastPickedWorld = '';
+            wiFilterWorld = '';
+            wiSearchKeyword = '';
+            modalDraftDirty = false;
+            renderedLedger = ledger;
+            renderedChatId = chatId;
+            renderedLoadState = ledgerLoadState;
+        }
+        return changed;
+    }
+
     function refresh(force = false) {
         renderDrawer();
         renderWandMenuLabel();
         if (modalEl && modalEl.classList.contains('open')) {
+            const scopeChanged = synchronizeModalScope();
             // 用户正在表单里输入，或设置页有未保存改动时，绝不整块重绘覆盖草稿 (P2-04)
-            if (!force && (isUserEditingInsideModal() || (activeTab === 'settings' && settingsFormDirty))) {
+            if (!force && ((activeTab === 'settings' && settingsFormDirty) ||
+                (!scopeChanged && (isUserEditingInsideModal() || modalDraftDirty)))) {
                 renderModalHeaderStatus();
                 return;
             }

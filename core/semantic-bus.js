@@ -7,8 +7,6 @@
  *                新增 resetForChat()，切聊时彻底清空上一聊天的 scene、lastCritic 与 lastWiAudit。
  */
 
-import { getBelief } from './epistemic-engine.js';
-
 export function deepFreeze(obj) {
     if (obj === null || typeof obj !== 'object') return obj;
     if (!Object.isFrozen(obj)) {
@@ -39,7 +37,7 @@ function createEmptySceneSnapshot() {
 
 export function createSemanticBus(win = globalThis) {
     let snapshot = {
-        version: '1.1.1',
+        version: '1.1.2',
         updatedAt: 0,
         chatId: '',
         scene: createEmptySceneSnapshot(),
@@ -47,30 +45,6 @@ export function createSemanticBus(win = globalThis) {
         lastCritic: null,
         lastWiAudit: null,
     };
-
-    function findCharacter(charQuery) {
-        const q = String(charQuery || '').trim().toLowerCase();
-        if (!q || !snapshot.ledger?.characters) return null;
-        return snapshot.ledger.characters.find(
-            (c) =>
-                c.id.toLowerCase() === q ||
-                c.name.toLowerCase() === q ||
-                (Array.isArray(c.aliases) && c.aliases.some((a) => String(a).toLowerCase() === q)),
-        );
-    }
-
-    function findFact(factQuery) {
-        const q = String(factQuery || '').trim().toLowerCase();
-        if (!q || !snapshot.ledger?.facts) return null;
-        return snapshot.ledger.facts.find((f) => f.id.toLowerCase() === q || f.title.toLowerCase() === q);
-    }
-
-    function lookupBelief(charQuery, factQuery) {
-        const ch = findCharacter(charQuery);
-        const fact = findFact(factQuery);
-        if (!ch || !fact || !snapshot.ledger) return null;
-        return getBelief(snapshot.ledger, ch.id, fact.id);
-    }
 
     function buildFrozenPublicApi() {
         const sceneCopy = structuredClone(snapshot.scene);
@@ -93,17 +67,37 @@ export function createSemanticBus(win = globalThis) {
                 locked: Boolean(v.locked),
             };
         }
+        const normalizeQuery = (value) => String(value ?? '').trim().toLowerCase();
+        const characters = (snapshot.ledger?.characters || []).map((c) => ({
+            id: c.id, name: c.name, present: Boolean(c.present),
+        }));
+        const aliases = (snapshot.ledger?.characters || []).map((c) => (c.aliases || []).map(normalizeQuery));
+        const facts = (snapshot.ledger?.facts || []).map((f) => ({ id: f.id, title: normalizeQuery(f.title) }));
+        const findCharacter = (query) => {
+            const key = normalizeQuery(query);
+            if (!key) return null;
+            const direct = characters.find((c) => normalizeQuery(c.id) === key);
+            if (direct) return direct;
+            const names = characters.filter((c) => normalizeQuery(c.name) === key);
+            if (names.length) return names.length === 1 ? names[0] : null;
+            const matches = characters.filter((_, i) => aliases[i].includes(key));
+            return matches.length === 1 ? matches[0] : null;
+        };
+        const lookupBelief = (charQuery, factQuery) => {
+            const character = findCharacter(charQuery);
+            const key = normalizeQuery(factQuery);
+            const fact = key && (facts.find((f) => normalizeQuery(f.id) === key) || facts.find((f) => f.title === key));
+            if (!character || !fact) return null;
+            return beliefsSummary[`${character.id}::${fact.id}`] ||
+                { awareness: 'unaware', maxClueLevel: -1, knowsTruth: false, locked: false };
+        };
 
         const api = {
             version: snapshot.version,
             updatedAt: snapshot.updatedAt,
             chatId: snapshot.chatId,
             scene: sceneCopy,
-            characters: (snapshot.ledger?.characters || []).map((c) => ({
-                id: c.id,
-                name: c.name,
-                present: Boolean(c.present),
-            })),
+            characters,
             beliefs: beliefsSummary,
             lastCritic: snapshot.lastCritic
                 ? {
@@ -153,19 +147,19 @@ export function createSemanticBus(win = globalThis) {
                 });
             },
             isCombatActive() {
-                return Boolean(snapshot.scene.combatActive);
+                return Boolean(sceneCopy.combatActive);
             },
             realityLayer() {
-                return snapshot.scene.realityLayer;
+                return sceneCopy.realityLayer;
             },
             tension() {
-                return snapshot.scene.tensionScore;
+                return sceneCopy.tensionScore;
             },
             hostility() {
-                return snapshot.scene.hostilityScore;
+                return sceneCopy.hostilityScore;
             },
             deception() {
-                return snapshot.scene.deceptionProb;
+                return sceneCopy.deceptionProb;
             },
         };
 
@@ -175,8 +169,9 @@ export function createSemanticBus(win = globalThis) {
     function publish() {
         const frozen = buildFrozenPublicApi();
         try {
-            win.VEIL = frozen;
-            win.veil = frozen;
+            for (const name of ['VEIL', 'veil']) {
+                Object.defineProperty(win, name, { value: frozen, configurable: true, enumerable: true, writable: false });
+            }
         } catch {
             // ignore
         }
@@ -197,7 +192,7 @@ export function createSemanticBus(win = globalThis) {
      */
     function resetForChat(chatId = '', ledger = null) {
         snapshot = {
-            version: '1.1.1',
+            version: '1.1.2',
             updatedAt: Date.now(),
             chatId: String(chatId || ''),
             scene: createEmptySceneSnapshot(),

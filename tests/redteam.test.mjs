@@ -3203,14 +3203,15 @@ test('外号分身合并迁移检查点认知、手动在场覆盖与角色引�
     await runtime.loadLedgerForChat(id);
     const ledger = createEmptyBranchLedger(id);
     ledger.characters = [
-        { id: 'primary', name: '林青', initialPresent: true },
+        { id: 'primary', name: '林青', autoDiscovered: true, initialPresent: false },
         { id: 'duplicate', name: '小青', autoDiscovered: true, initialPresent: false },
     ];
     ledger.manualFacts = [normalizeFact({ id: 'f', title: '约定', truth: '蓝箱内藏有信件。' })];
-    ledger.manualPresenceOverrides = { duplicate: { locked: true, present: false } };
+    ledger.manualPresenceOverrides = { primary: { present: true }, duplicate: { locked: true, present: false } };
     ledger.checkpoint = {
         chainKey: computeChatChain(chat)[0].chainKey,
-        presentMap: { duplicate: true },
+        presentMap: { primary: false, duplicate: true },
+        verifiedPresenceIds: ['duplicate'],
         beliefs: { 'duplicate::f': { awareness: 'known', knowsTruth: true } },
     };
     await runtime.controller.importLedgerJson(JSON.stringify(ledger));
@@ -3220,6 +3221,8 @@ test('外号分身合并迁移检查点认知、手动在场覆盖与角色引�
     assert.equal(merged.characters[0].present, false);
     assert.equal(getBelief(merged, 'primary', 'f').knowsTruth, true);
     assert.equal(merged.checkpoint.beliefs['duplicate::f'], undefined);
+    assert.equal(merged.checkpoint.presentMap.primary, true);
+    assert.deepEqual(merged.checkpoint.verifiedPresenceIds, ['primary']);
     assert.equal(merged.manualPresenceOverrides.primary.locked, true);
 });
 
@@ -3492,4 +3495,641 @@ test('世界书补查等待有上限，停止生成清理隔离和语义补充',
     runtime.cancelAllInFlightTasks();
     assert.equal(runtime.controller.getState().lastWiAudit, null);
     assert.deepEqual(prompts.slice(-2).map((entry) => entry.text), ['', '']);
+});
+
+test('模型分页遇到重复、畸形或超限页标时保留根因并停止探测', async () => {
+    for (const [kind, expectedFetches] of [['repeat', 2], ['malformed', 1], ['limit', 100]]) {
+        const urls = [];
+        const client = createDecisionsClient({
+            fetch: async (url) => {
+                urls.push(new URL(url));
+                return Response.json({
+                    models: [{ name: 'models/fixture' }],
+                    nextPageToken: kind === 'repeat' ? 'same' : kind === 'malformed' ? false : String(urls.length),
+                });
+            },
+        });
+        const result = await client.listModels({
+            settings: { endpoint: 'https://fixture.test', model: 'gemini-decision-1', proxyMode: 'direct' },
+        });
+        assert.equal(result.ok, false);
+        assert.match(result.error, /分页/);
+        assert.equal(urls.length, expectedFetches);
+        assert.ok(urls.every((url) => url.pathname === '/v1beta/models'));
+    }
+});
+
+test('无 Key 的本地 Chat 走直连，截断、空候选及非法概率分别处理', async () => {
+    const replies = [
+        { choices: [{ finish_reason: 'length', message: { content: '{"ordinary":{"noul":0.8}}' } }] },
+        { choices: [] },
+        { choices: [{ message: { content: JSON.stringify({
+            ordinary: { noul: 0.8 },
+            confidence: { choice: 'a', confidence: 4 },
+            distribution: { choice: 'a', confidence: 0.8, probabilities: { a: '0.99', b: 0.01 } },
+            score: { score: 1, probabilities: [0, 0.1, 0.9] },
+        }) } }] },
+    ];
+    const client = createDecisionsClient({
+        fetch: async (url, request) => {
+            assert.equal(url, 'http://127.0.0.1:11434/v1/chat/completions');
+            assert.equal(new Headers(request.headers).has('authorization'), false);
+            return Response.json(replies.shift());
+        },
+    });
+    const request = {
+        settings: { endpoint: 'http://127.0.0.1:11434/v1', apiProtocol: 'openai_chat' },
+        questions: {
+            ordinary: { type: 'noul' },
+            confidence: { type: 'choice', criteria: { a: '甲', b: '乙' } },
+            distribution: { type: 'choice', criteria: { a: '甲', b: '乙' } },
+            score: { type: 'score', criteria: ['低', '高'] },
+        },
+    };
+    assert.match((await client.decide(request)).error, /截断/);
+    assert.match((await client.decide(request)).error, /choices/);
+    const result = await client.decide(request);
+    assert.equal(result.ok, true);
+    assert.deepEqual(Object.keys(result.answers), ['ordinary']);
+    assert.equal(replies.length, 0);
+});
+
+test('新凭据写入后配置失败，重启仍保留凭据自身的域名绑定', async () => {
+    let failConfig = false;
+    const original = 'https://old.fixture.test';
+    const updated = 'https://new.fixture.test';
+    const ttStore = createMockTTStore({}, {
+        onSet(full) {
+            if (failConfig && full.endsWith('/config/settings')) throw new Error('fixture config unavailable');
+        },
+    });
+    const chat = [{ is_user: true, mes: '灯亮了。' }];
+    const calls = [];
+    const setup = () => makeRuntimeHarness({
+        ttStore, initialChat: chat,
+        decideImpl: async (spec) => {
+            calls.push([spec.settings.endpoint, spec.apiKeysOverride]);
+            return { ok: true, answers: {} };
+        },
+    });
+    const { runtime } = setup();
+    await runtime.controller.updateSettings({ endpoint: original, enabled: true }, 'fixture-old');
+    failConfig = true;
+    await assert.rejects(runtime.controller.updateSettings({ endpoint: updated }, 'fixture-new'), /fixture config unavailable/);
+    assert.equal(runtime.controller.getState().settings.endpoint, original);
+    const { runtime: restarted } = setup();
+    await restarted.loadSettingsAndSecrets();
+    await restarted.loadLedgerForChat('chat_A');
+    assert.equal(restarted.controller.getState().settings.secretBoundOrigin, updated);
+    assert.equal((await restarted.handlePreGeneration()).reason, 'secret_origin_mismatch');
+    assert.deepEqual(calls, []);
+    failConfig = false;
+    await restarted.controller.updateSettings({ endpoint: updated });
+    await restarted.handlePreGeneration();
+    assert.deepEqual(calls, [[updated, 'fixture-new']]);
+});
+
+test('IndexedDB 以事务提交确认写入，拒绝提交时配置镜像保持原值', async () => {
+    const extensionSettings = { veil_tt: { enabled: false } };
+    let abortWrite = true;
+    let openCalls = 0;
+    const win = {
+        SillyTavern: { getContext: () => ({ extensionSettings }) },
+        indexedDB: {
+            open() {
+                if (++openCalls === 1) throw Error('temporarily unavailable');
+                const request = {};
+                queueMicrotask(() => {
+                    request.result = {
+                        transaction() {
+                            const tx = {
+                                objectStore: () => ({
+                                    put() {
+                                        const write = {};
+                                        queueMicrotask(() => {
+                                            write.onsuccess?.();
+                                            if (abortWrite) {
+                                                tx.error = new Error('quota at commit');
+                                                tx.onabort?.();
+                                            } else tx.oncomplete?.();
+                                        });
+                                        return write;
+                                    },
+                                }),
+                            };
+                            return tx;
+                        },
+                    };
+                    request.onsuccess();
+                });
+                return request;
+            },
+        },
+    };
+    const store = createVeilStore({ win });
+    const settings = { enabled: true, endpoint: 'https://fixture.test/v1?session=fixture', customHeadersJson: '{"Authorization":"fixture"}' };
+    await assert.rejects(store.setJson('config', 'settings', settings), /temporarily unavailable/);
+    await assert.rejects(store.setJson('config', 'settings', settings), /quota at commit/);
+    assert.deepEqual(extensionSettings.veil_tt, { enabled: false });
+    abortWrite = false;
+    await store.setJson('config', 'settings', settings);
+    assert.equal(openCalls, 2);
+    assert.deepEqual(extensionSettings.veil_tt, { enabled: true, endpoint: 'https://fixture.test/v1' });
+});
+
+test('切聊首个等待前清理旧视图，加载中的编辑和上一聊的撤销均无效', async () => {
+    const pending = Promise.withResolvers();
+    const entered = Promise.withResolvers();
+    const oldId = 'isolation-old';
+    const newId = 'isolation-new';
+    const writes = [];
+    const ttStore = createMockTTStore({}, {
+        async onGet(full) {
+            if (full.includes('/ledgers/isolation-new_')) {
+                entered.resolve();
+                await pending.promise;
+            }
+        },
+        onSet(full) { writes.push(full); },
+    });
+    const { runtime, fakeWin, setChat, bus } = makeRuntimeHarness({ ttStore, initialChatId: oldId });
+    await runtime.loadLedgerForChat(oldId);
+    await runtime.controller.importLedgerJson(JSON.stringify(createDemoMysteryPreset(oldId)));
+    await runtime.controller.clearLedger();
+    assert.equal(runtime.controller.getState().canUndoLedger, true);
+    bus.update({ scene: { events: [], tensionScore: 4 } });
+    const oldView = fakeWin.VEIL;
+    setChat(newId, []);
+    const load = runtime.loadLedgerForChat(newId);
+    await entered.promise;
+    assert.equal(fakeWin.VEIL.chatId, newId);
+    assert.equal(fakeWin.VEIL.tension(), 0);
+    assert.equal(oldView.tension(), 4);
+    assert.equal(runtime.controller.getState().canUndoLedger, false);
+    await assert.rejects(runtime.controller.addCharacter('临时人物'), /账本不可编辑/);
+    assert.equal(await runtime.controller.undoLastLedgerReplace(), false);
+    pending.resolve();
+    assert.equal((await load).status, 'loaded');
+    assert.deepEqual(runtime.controller.getState().ledger.characters, []);
+    assert.ok(writes.every((key) => !key.includes('isolation-new_')));
+});
+
+test('异常嵌套账本导入保留原账本，正常导入仅使用当前聊天归属', async () => {
+    const { runtime } = makeRuntimeHarness({ ttStore: createMockTTStore() });
+    await runtime.loadLedgerForChat('chat_A');
+    await runtime.controller.importLedgerJson(JSON.stringify(createDemoMysteryPreset('foreign-chat')));
+    const before = runtime.controller.exportLedgerJson();
+    assert.equal(JSON.parse(before).chatId, 'chat_A');
+    for (const fixture of [
+        { schemaVersion: 3, nodeDeltas: { a: null } },
+        { schemaVersion: 3, checkpoint: { chainKey: 'x', autoFacts: {} } },
+        { schemaVersion: 3, characters: [{ id: 'same' }, { id: 'same' }] },
+    ]) {
+        await assert.rejects(runtime.controller.importLedgerJson(JSON.stringify(fixture)), /格式不正确|有效且唯一/);
+        assert.equal(runtime.controller.exportLedgerJson(), before);
+    }
+});
+
+test('48 人长局折叠保留重锚增量，检查点可纠偏且不提升未核实角色', () => {
+    const ledger = createEmptyBranchLedger('folded-roster');
+    ledger.characters = Array.from({ length: 48 }, (_, i) => ({
+        id: 'c' + i, name: '角色' + i, initialPresent: false, autoDiscovered: i > 0,
+    }));
+    const chat = [{ is_user: true, mes: '无状态序章' }];
+    for (let i = 0; i < 400; i++) {
+        chat.push({ is_user: true, mes: '有效消息' + i });
+        commitNodeDelta(ledger, makeMessageNodeKey(chat.at(-1), i + 1, chat), {
+            messageIndex: i + 1,
+            presenceUpdates: i === 0 ? { c0: true } : { c1: i % 2 === 1 },
+        }, { chatArr: chat });
+    }
+    chat.shift();
+    assert.equal(syncLedgerWithChat(ledger, chat).appliedCount, 400);
+    chat.push({ is_user: true, mes: '触发折叠' });
+    commitNodeDelta(ledger, makeMessageNodeKey(chat.at(-1), 400, chat), {
+        messageIndex: 400, presenceUpdates: { c1: true },
+    }, { chatArr: chat });
+    assert.ok(ledger.checkpoint);
+    assert.equal(syncLedgerWithChat(ledger, chat).appliedCount, 300);
+    assert.equal(ledger.characters[0].present, true);
+    assert.equal(ledger.characters[1].presenceVerified, true);
+    assert.equal(ledger.characters[47].presenceVerified, false);
+    const rollback = chat.slice(0, ledger.checkpoint.foldedCount);
+    ledger.manualPresenceOverrides.c0 = { present: false, appliedAtChainKey: ledger.checkpoint.chainKey };
+    const state = syncLedgerWithChat(ledger, rollback);
+    assert.equal(state.checkpointBroken, false);
+    assert.equal(state.presentMap.c0, false);
+});
+
+test('停止生成立即结束未响应的世界书补查，迟来的正文无法写回', async () => {
+    const reply = Promise.withResolvers();
+    let signal;
+    const { runtime } = makeRuntimeHarness({
+        ttStore: createMockTTStore(),
+        hostOverrides: { loadSingleWorldEntries: (_world, options) => {
+            signal = options.signal;
+            return reply.promise;
+        } },
+    });
+    await runtime.controller.updateSettings({ enabled: true });
+    await runtime.loadLedgerForChat('chat_A');
+    const audit = runtime.handleNativeWorldInfoBatch([{ world: '档案', uid: 1 }]);
+    runtime.cancelAllInFlightTasks();
+    await audit;
+    assert.equal(signal.aborted, true);
+    assert.equal(runtime.controller.getState().lastWiAudit, null);
+    reply.resolve([{ world: '档案', uid: 1, content: '正文' }]);
+    await reply.promise;
+    assert.deepEqual(runtime.controller.getState().loadedWiEntries, []);
+});
+
+test('嵌套社区噪声和中文包装不混入主剧情，旧节点指纹保持一致', async () => {
+    const { cleanMessageText } = await import('../core/context-framer.js');
+    const { getMessageContentFingerprint } = await import('../core/branch-ledger.js');
+    const { shortHash } = await import('../core/store.js');
+    const mes = '<details>草稿前段<details>草稿内层</details><meanwhile>草稿后段</meanwhile></details><气运>门开了。</气运>';
+    const channels = extractNarrativeChannels(mes);
+    assert.equal(channels.mainText, '门开了。');
+    assert.equal(channels.hasMeanwhile, false);
+    const legacyText = '<气运>门开了。</气运>\n\n[平行幕后场景]\n草稿后段';
+    assert.equal(cleanMessageText(mes, true), legacyText);
+    assert.equal(getMessageContentFingerprint({ mes }), shortHash('A||s0|' + legacyText));
+    const parallel = extractNarrativeChannels('<meanwhile>幕后前段。<meanwhile>内层。</meanwhile>幕后后段。</meanwhile>回到大厅。');
+    assert.equal(parallel.mainText, '回到大厅。');
+    assert.match(parallel.meanwhileText, /幕后后段/);
+});
+
+test('Critic 在相同优先级轮转 48 人，时序豁免指明合法披露人且要求有效置信度', () => {
+    const ledger = createDemoMysteryPreset('critic-rotation');
+    const holder = ledger.characters.find((c) => c.id === 'duke');
+    const group = Array.from({ length: 48 }, (_, i) => ({ id: 'c' + i, name: '角色' + i, present: true }));
+    ledger.characters = [...group, { ...holder, present: true }];
+    const spec = (auditTurn) => buildPostGenerationCriticProbes({ assistantMessage: '门开了。', ledger, auditTurn });
+    const first = spec(0);
+    const second = spec(30);
+    assert.ok(first.auditedCharIds.includes('c0'));
+    assert.ok(second.auditedCharIds.includes('c47') || spec(40).auditedCharIds.includes('c47'));
+    const [key, sequence] = Object.entries(first.probeMap).find(([, q]) => q.kind === 'temporal_sequence');
+    assert.ok(first.questions[key].instructions.includes(holder.name));
+    assert.match(first.questions[key].instructions, /同一场景/);
+    const answers = Object.fromEntries(Object.entries(first.probeMap)
+        .filter(([, q]) => q.kind !== 'temporal_sequence').map(([id]) => [id, { noul: 0.02 }]));
+    answers[sequence.linkedLeakProbeId] = { noul: 0.99 };
+    answers[key] = { choice: 'authorized_revealed_first', confidence: '0.99' };
+    assert.equal(evaluatePostGenerationCriticAnswers(answers, first.probeMap).overallLevel, 'L3');
+});
+
+test('同一回复的手动 L3 审计先完成时，旧自动答卷不能继续入账', async () => {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const chat = [{ is_user: true, mes: '我们继续。' }, { mes: '卫兵在门前说出了真相。' }];
+    let calls = 0;
+    const { runtime } = makeRuntimeHarness({
+        ttStore: createMockTTStore(), initialChat: chat,
+        async decideImpl({ questions }) {
+            const call = ++calls;
+            if (call === 1) {
+                started.resolve();
+                await release.promise;
+            }
+            const answers = Object.fromEntries(Object.entries(questions).map(([id, spec]) => [
+                id,
+                spec.type === 'choice' ? { choice: 'no_authorized_reveal', confidence: 0.95 }
+                    : { noul: call === 2 && id === 'cr_lk_guard_secret_duke_poison' ? 0.99 : 0.02 },
+            ]));
+            return { ok: true, answers };
+        },
+    });
+    await runtime.controller.updateSettings({ enabled: true });
+    await runtime.loadLedgerForChat('chat_A');
+    const ledger = createDemoMysteryPreset('chat_A');
+    ledger.characters.find((c) => c.id === 'guard').initialPresent = true;
+    await runtime.controller.importLedgerJson(JSON.stringify(ledger));
+    const pending = runtime.handlePostGeneration();
+    await started.promise;
+    const manual = await runtime.controller.runManualCriticNow();
+    assert.equal(manual.critic.overallLevel, 'L3');
+    release.resolve();
+    const result = await pending;
+    assert.equal(result.reason, 'manual_critic_blocked');
+    assert.equal(result.ingested, false);
+    assert.equal(calls, 2);
+});
+
+test('共用多个权威姓名的本地角色不会把两位真角色的账本合成一人', async () => {
+    const chat = [{ mes: '两名来客分别行礼。' }];
+    const characters = [{ id: 'reg-one', name: '来客甲' }, { id: 'reg-two', name: '来客乙' }];
+    const ledger = createEmptyBranchLedger('chat_A');
+    ledger.characters = [
+        { id: 'local', name: '本地备注', aliases: characters.map((c) => c.name) },
+        ...characters.map((c) => ({ ...c, autoDiscovered: true })),
+    ];
+    const { runtime } = makeRuntimeHarness({
+        ttStore: createMockTTStore(), initialChat: chat,
+        decideImpl: async () => ({ ok: true, answers: {} }),
+        hostOverrides: { extractMvuCharacterDirectory: () => ({ available: true, characters }) },
+    });
+    await runtime.controller.updateSettings({ enabled: true });
+    await runtime.loadLedgerForChat('chat_A');
+    await runtime.controller.importLedgerJson(JSON.stringify(ledger));
+    await runtime.handlePreGeneration();
+    assert.deepEqual(runtime.controller.getState().ledger.characters.map((c) => c.id), ['local', 'reg-one', 'reg-two']);
+});
+
+test('移除当前聊天的世界书绑定保留另一聊天的敏感保护', async () => {
+    const { runtime, setChat } = makeRuntimeHarness({ ttStore: createMockTTStore() });
+    const key = '档案::7';
+    await runtime.loadLedgerForChat('chat_A');
+    await runtime.controller.saveWiSidecar(key, { linkedFactId: 'first' });
+    setChat('chat_B', []);
+    await runtime.loadLedgerForChat('chat_B');
+    await runtime.controller.saveWiSidecar(key, { linkedFactId: 'second' });
+    await runtime.controller.deleteWiSidecar(key);
+    const meta = runtime.controller.getState().wiSidecarMap[key];
+    assert.equal(resolveSidecarMetaForChat(meta, 'chat_A').linkedFactId, 'first');
+    assert.equal(resolveSidecarMetaForChat(meta, 'chat_B').bindingState, 'sensitive_unbound');
+});
+
+test('宿主重复就绪只注册一次，切聊取消延时复审，停止后补发消息不入账', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { sanitizeStoreKey } = await import('../core/store.js');
+    const ids = ['APP_READY', 'CHAT_CHANGED', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'GENERATION_STOPPED', 'WORLD_INFO_ACTIVATED'];
+    const listeners = new Map();
+    const eventSource = {
+        on(type, listener) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type).add(listener);
+        },
+        removeListener(type, listener) { listeners.get(type).delete(listener); },
+        async emit(type, ...args) {
+            for (const listener of listeners.get(type) || []) await listener(...args);
+        },
+    };
+    const endpoint = 'http://127.0.0.1:11434/v1';
+    const ttStore = createMockTTStore({
+        'veil-tt/config/settings': { ...DEFAULT_SETTINGS, enabled: true, endpoint },
+        ['veil-tt/ledgers/' + sanitizeStoreKey('char::0::B')]: createDemoMysteryPreset('char::0::B'),
+    });
+    const context = {
+        eventSource, eventTypes: Object.fromEntries(ids.map((type) => [type, type])),
+        characterId: 0, chatId: 'A', chat: [{ is_user: true, mes: '发信。' }, { mes: '旧回复。' }],
+        setExtensionPrompt() {},
+    };
+    const dom = new Map();
+    const element = () => ({
+        appendChild(node) { dom.set(node.id, node); node.parentElement = this; },
+        prepend(node) { this.appendChild(node); },
+        remove() { dom.delete(this.id); },
+        classList: { remove() {}, contains: () => false },
+        querySelector: () => ({ addEventListener() {} }),
+        querySelectorAll: () => [],
+        addEventListener() {},
+        setAttribute() {},
+    });
+    const calls = [];
+    const globals = {
+        window: globalThis,
+        SillyTavern: { getContext: () => context },
+        __TAURITAVERN__: { api: { extension: { store: ttStore }, chat: { getCurrentChatRef: () => ({ kind: 'chat' }) } } },
+        jQuery: (fn) => fn(),
+        document: { head: element(), body: element(), createElement: element, getElementById: id => dom.get(id) },
+        fetch: async (url) => {
+            if (String(url).startsWith('/api/')) return Response.json([]);
+            calls.push(url);
+            return Response.json({ answers: {} });
+        },
+    };
+    const names = [...Object.keys(globals), '__VEIL_DISPOSE__', 'veilGenerateInterceptor', 'VEIL', 'veil'];
+    const original = new Map(names.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+    Object.assign(globalThis, globals);
+    try {
+        await import('../index.js?host-event-fixture');
+        await eventSource.emit('APP_READY');
+        await eventSource.emit('APP_READY');
+        assert.equal(listeners.get('MESSAGE_RECEIVED').size, 1);
+        assert.equal(globalThis.VEIL.chatId, 'char::0::A');
+        await eventSource.emit('MESSAGE_RECEIVED', 1);
+        context.chatId = 'B';
+        context.chat = [{ is_user: true, mes: '开门。' }, { mes: '无关的新聊天回复。' }];
+        await eventSource.emit('CHAT_CHANGED');
+        t.mock.timers.tick(400);
+        await new Promise(setImmediate);
+        assert.equal(calls.length, 0);
+        await eventSource.emit('GENERATION_STOPPED');
+        context.chat.push({ mes: '刚停止的半句。' });
+        await eventSource.emit('MESSAGE_RECEIVED', 2);
+        t.mock.timers.tick(400);
+        await new Promise(setImmediate);
+        const saved = ttStore.db.get('veil-tt/ledgers/' + sanitizeStoreKey('char::0::B'));
+        const node = makeMessageNodeKey(context.chat[2], 2, context.chat);
+        assert.equal(saved.nodeStatus[node].status, 'skipped_error');
+        assert.equal(calls.length, 0);
+        globalThis.__VEIL_DISPOSE__();
+        assert.ok([...listeners.values()].every((set) => set.size === 0));
+        assert.equal(dom.has('veil_tt_drawer_card'), false);
+        assert.equal(dom.has('veil_tt_workbench_modal'), false);
+    } finally {
+        for (const [name, descriptor] of original) {
+            if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+            else delete globalThis[name];
+        }
+    }
+});
+
+test('面板切聊取消文件导入与清空确认，重复渲染后的按钮只执行一次', async () => {
+    const { createVeilUI } = await import('../ui/panel.js');
+    let activeId = 'panel-A';
+    let ledger = createEmptyBranchLedger(activeId);
+    let cleared = 0;
+    let imported = 0;
+    const nodes = new Map();
+    const node = () => {
+        const listeners = new Map();
+        return {
+            value: '', addEventListener(type, listener) {
+                if (!listeners.has(type)) listeners.set(type, []);
+                listeners.get(type).push(listener);
+            },
+            async emit(type, data = {}) {
+                for (const listener of listeners.get(type) || []) await listener({ target: this, ...data });
+            },
+        };
+    };
+    const body = {
+        set innerHTML(markup) { this.markup = markup; nodes.clear(); },
+        querySelector(id) {
+            if (!nodes.has(id)) nodes.set(id, node());
+            return nodes.get(id);
+        },
+        querySelectorAll: () => [],
+    };
+    const modal = {
+        classList: { add() {}, contains: () => true },
+        contains: () => true,
+        querySelector: (id) => id === '#veil_tab_content' ? body : node(),
+        querySelectorAll: () => [],
+    };
+    const previousDocument = globalThis.document;
+    globalThis.document = { getElementById: () => modal };
+    try {
+        const controller = {
+            getState: () => ({
+                settings: DEFAULT_SETTINGS, chatId: activeId, ledger, ledgerLoadState: 'READY',
+                lastProjection: {}, recentChanges: [],
+            }),
+            async importLedgerJson() { imported++; },
+            async clearLedger() { cleared++; },
+        };
+        const ui = createVeilUI(controller);
+        ui.openModal('epistemic');
+        await body.querySelector('#veil_clear_ledger').emit('click');
+        const file = Promise.withResolvers();
+        const input = body.querySelector('#veil_import_file');
+        input.files = [{ text: () => file.promise }];
+        const pending = input.emit('change');
+        activeId = 'panel-B';
+        ledger = createEmptyBranchLedger(activeId);
+        globalThis.document.activeElement = { tagName: 'BUTTON' };
+        ui.refresh();
+        file.resolve('{}');
+        await pending;
+        assert.equal(imported, 0);
+        await body.querySelector('#veil_clear_ledger').emit('click');
+        assert.equal(cleared, 0);
+        await body.querySelector('#veil_clear_ledger').emit('click');
+        assert.equal(cleared, 1);
+    } finally {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    }
+});
+
+test('v1.1.2-hotfix: 面板暗色主题 code 亮色高对比度样式 + 咕咕酒馆 MESSAGE_SENT 与 GENERATION_AFTER_COMMANDS 生成前兜底触发与防重', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const panelSrc = fs.readFileSync(path.resolve('ui/panel.js'), 'utf8');
+    assert.equal(panelSrc.includes('#${DRAWER_ID} code, #${MODAL_ID} code'), true);
+    assert.equal(panelSrc.includes('#cfe0ff !important'), true);
+
+    const names = ['window', 'document', 'SillyTavern', '__dlHostDomCompatInstalled', 'fetch', 'veilGenerateInterceptor', '__VEIL_DISPOSE__', 'VEIL', 'veil', 'jQuery'];
+    const original = names.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+    const listeners = new Map();
+    const fetchCalls = [];
+    const dom = new Map();
+    const mkEl = (tag) => ({
+        tagName: String(tag || 'DIV').toUpperCase(),
+        id: '',
+        className: '',
+        textContent: '',
+        innerHTML: '',
+        style: {},
+        children: [],
+        classList: { add() {}, remove() {}, contains: () => false },
+        addEventListener() {},
+        appendChild(c) {
+            this.children.push(c);
+            if (c?.id) dom.set(c.id, c);
+            return c;
+        },
+        prepend(c) {
+            return this.appendChild(c);
+        },
+        querySelector: () => ({ addEventListener() {}, classList: { add() {}, remove() {}, toggle() {} }, dataset: {} }),
+        querySelectorAll: () => [],
+        remove() {
+            if (this.id) dom.delete(this.id);
+        },
+    });
+    const eventSource = {
+        on(ev, fn) {
+            if (!listeners.has(ev)) listeners.set(ev, new Set());
+            listeners.get(ev).add(fn);
+            return () => listeners.get(ev)?.delete(fn);
+        },
+        async emit(ev, ...args) {
+            for (const fn of [...(listeners.get(ev) || [])]) await fn(...args);
+        },
+    };
+    const eventTypes = {
+        APP_READY: 'APP_READY',
+        CHAT_CHANGED: 'CHAT_CHANGED',
+        MESSAGE_SENT: 'MESSAGE_SENT',
+        GENERATION_AFTER_COMMANDS: 'GENERATION_AFTER_COMMANDS',
+        MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
+        GENERATION_STOPPED: 'GENERATION_STOPPED',
+    };
+    const chat = [{ is_user: true, name: 'Player', mes: '苏晚晴在门外轻轻敲了两下门。', swipe_id: 0 }];
+    const context = {
+        chatId: 'gugu_chat_1',
+        chat,
+        eventSource,
+        eventTypes,
+        event_types: eventTypes,
+        extensionSettings: {
+            veil_tt: {
+                enabled: true,
+                endpoint: 'http://127.0.0.1:18080/v1beta/decisions',
+                model: 'gemini-decision-1',
+                proxyMode: 'direct',
+            },
+        },
+        setExtensionPrompt() {},
+    };
+    try {
+        globalThis.window = globalThis;
+        globalThis.__dlHostDomCompatInstalled = true;
+        globalThis.SillyTavern = { getContext: () => context };
+        globalThis.document = {
+            readyState: 'complete',
+            head: mkEl('head'),
+            body: mkEl('body'),
+            createElement: mkEl,
+            getElementById: (id) => dom.get(id) || null,
+            querySelector: () => null,
+            querySelectorAll: () => [],
+        };
+        globalThis.fetch = async (url, init) => {
+            if (!String(url).includes('/decisions')) {
+                return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+            fetchCalls.push({ url, init });
+            const body = JSON.parse(init.body || '{}');
+            const answers = {};
+            for (const [k, spec] of Object.entries(body.questions || {})) {
+                if (spec.type === 'choice') answers[k] = { choice: Object.keys(spec.criteria)[0], confidence: 0.9 };
+                else if (spec.type === 'score') answers[k] = { score: 1, probabilities: [0.1, 0.8, 0.1, 0, 0], confidence: 0.9 };
+                else answers[k] = { noul: 0.85, confidence: 0.85 };
+            }
+            return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        };
+
+        await import(`../index.js?gugu_test=${Date.now()}`);
+        await new Promise((r) => setTimeout(r, 30));
+
+        // 确认在咕咕酒馆宿主下已注册 MESSAGE_SENT 与 GENERATION_AFTER_COMMANDS
+        assert.equal((listeners.get('MESSAGE_SENT')?.size || 0) >= 1, true);
+        assert.equal((listeners.get('GENERATION_AFTER_COMMANDS')?.size || 0) >= 1, true);
+
+        // 1. 普通发消息前的 _dlPreSendGate 阶段（用户消息尚未入队）应跳过不触发
+        await eventSource.emit('GENERATION_AFTER_COMMANDS', 'normal', { _dlPreSendGate: true });
+        assert.equal(fetchCalls.length, 0);
+
+        // 2. 用户消息入队后触发 MESSAGE_SENT：真实走通 handlePreGeneration 发起 1 次决策请求
+        await eventSource.emit('MESSAGE_SENT', 0);
+        assert.equal(fetchCalls.length, 1);
+
+        // 3. 2 秒内若宿主又调了一次 generate_interceptor（同一条消息 normal）：防重锁生效，绝不发第 2 次请求！
+        await globalThis.veilGenerateInterceptor(chat, 0, null, 'normal');
+        assert.equal(fetchCalls.length, 1);
+
+        // 4. 清理挂载
+        globalThis.__VEIL_DISPOSE__();
+        assert.equal(listeners.get('MESSAGE_SENT')?.size || 0, 0);
+        assert.equal(listeners.get('GENERATION_AFTER_COMMANDS')?.size || 0, 0);
+    } finally {
+        for (const [name, descriptor] of original) {
+            if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+            else delete globalThis[name];
+        }
+    }
 });

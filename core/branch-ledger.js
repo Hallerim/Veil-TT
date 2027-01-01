@@ -27,7 +27,8 @@ export const NODE_STATUS = {
  */
 export function getMessageContentFingerprint(msg) {
     const swipeId = Number(msg?.swipe_id || 0);
-    const cleaned = cleanMessageText(msg?.mes ?? msg?.content ?? '');
+    // 旧账本使用原清洗规则生成节点键，语境解析升级时保留这些键。
+    const cleaned = cleanMessageText(msg?.mes ?? msg?.content ?? '', true);
     return shortHash(`${msg?.is_user ? 'U' : 'A'}|${msg?.name || ''}|s${swipeId}|${cleaned}`);
 }
 
@@ -232,6 +233,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
 
     const presentMap = {};
     const verifiedPresenceSet = new Set();
+    const validCharIds = new Set((ledger.characters || []).map((c) => c.id));
     for (const c of ledger.characters || []) {
         presentMap[c.id] = c.initialPresent !== undefined ? Boolean(c.initialPresent) : Boolean(c.present);
         if (!c.autoDiscovered) verifiedPresenceSet.add(c.id);
@@ -270,8 +272,14 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
                 beliefs[k] = normalizeBelief(v);
             }
             for (const [cid, pres] of Object.entries(ledger.checkpoint.presentMap || {})) {
+                if (!validCharIds.has(cid)) continue;
+                if (!Array.isArray(ledger.checkpoint.verifiedPresenceIds) && presentMap[cid] !== Boolean(pres)) {
+                    verifiedPresenceSet.add(cid);
+                }
                 presentMap[cid] = Boolean(pres);
-                verifiedPresenceSet.add(cid);
+            }
+            for (const cid of ledger.checkpoint.verifiedPresenceIds || []) {
+                if (validCharIds.has(cid)) verifiedPresenceSet.add(cid);
             }
             startIdx = cpPos + 1;
             effectiveParentKey = ledger.checkpoint.effectiveParentKey || ledger.checkpoint.chainKey;
@@ -280,8 +288,8 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
         }
     }
 
-    const validCharIds = new Set((ledger.characters || []).map((c) => c.id));
-    const allDeltas = Object.values(ledger.nodeDeltas || {});
+    const deltaKeys = new Map(Object.entries(ledger.nodeDeltas || {}).filter(([, delta]) => delta).map(([key, delta]) => [delta, key]));
+    const allDeltas = [...deltaKeys.keys()];
 
     // 整理按时间节点生效的人工纠偏（未锁定纠偏只在对应节点位置生效，不阻塞后续新回合学习；已锁定纠偏全程保护）
     const rootBeliefOverrides = [];
@@ -325,7 +333,18 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
     }
 
     for (const item of rootBeliefOverrides) beliefs[item.bKey] = structuredClone(item.belief);
-    for (const item of rootPresenceOverrides) presentMap[item.cid] = item.present;
+    for (const item of rootPresenceOverrides) {
+        presentMap[item.cid] = item.present;
+        verifiedPresenceSet.add(item.cid);
+    }
+    const applyPositionalOverrides = (chainKey) => {
+        for (const item of positionalBeliefOverrides.get(chainKey) || []) beliefs[item.bKey] = structuredClone(item.belief);
+        for (const item of positionalPresenceOverrides.get(chainKey) || []) {
+            presentMap[item.cid] = item.present;
+            verifiedPresenceSet.add(item.cid);
+        }
+    };
+    if (startIdx > 0) applyPositionalOverrides(ledger.checkpoint.chainKey);
 
     const trackedNpcIds = (ledger.characters || []).filter((c) => !c.isPlayer).map((c) => c.id);
     const enforceAutoFactLimit = () => {
@@ -361,6 +380,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
     }
 
     const appliedNodes = [];
+    const appliedDeltas = [];
     const activeLogs = [];
     const usedDeltaKeys = new Set();
 
@@ -403,7 +423,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
         // 若下标未前移但父链哈希变了（即前置消息被原地编辑或 Swipe 换分支，即使该前置消息本身无认知增量），绝不重锚定！(R30 / R31 / R32)
         if (!delta && !prefixEdited) {
             const candidates = allDeltas.filter((d) => {
-                if (!d || usedDeltaKeys.has(d.nodeKey)) return false;
+                if (usedDeltaKeys.has(deltaKeys.get(d))) return false;
                 if (d.contentFp !== node.contentFp) return false;
                 if (!(Number.isFinite(d.messageIndex) && node.index < d.messageIndex)) return false;
                 if ((d.effectiveParentKey || 'ROOT') !== effectiveParentKey) return false;
@@ -424,7 +444,8 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
         }
 
         if (delta) {
-            usedDeltaKeys.add(delta.nodeKey);
+            const deltaKey = deltaKeys.get(delta);
+            usedDeltaKeys.add(deltaKey);
 
             // 分支级自动秘密注册：Swipe 切走自动消失、切回自动恢复，最多保留 16 条活跃自动秘密。
             if (Array.isArray(delta.addedFacts) && delta.addedFacts.length > 0) {
@@ -472,27 +493,18 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
             }
 
             appliedNodes.push(node.nodeKey);
+            appliedDeltas.push({ index: i, key: deltaKey });
         }
 
         // 在对应时间节点位置应用未锁定的人工纠偏（覆盖此节点及之前旧状态，但不阻塞之后新回合学习！）
-        const posB = positionalBeliefOverrides.get(node.chainKey);
-        if (posB) {
-            for (const item of posB) beliefs[item.bKey] = structuredClone(item.belief);
-        }
-        const posP = positionalPresenceOverrides.get(node.chainKey);
-        if (posP) {
-            for (const item of posP) {
-                presentMap[item.cid] = item.present;
-                verifiedPresenceSet.add(item.cid);
-            }
-        }
+        applyPositionalOverrides(node.chainKey);
         enforceAutoFactLimit();
     }
 
     // 清理已不在当前活跃分支秘密集合中的孤立 belief 键
     for (const bKey of Object.keys(beliefs)) {
         const fid = bKey.split('::')[1];
-        if (!activeFactsMap.has(fid)) delete beliefs[bKey];
+        if (!validCharIds.has(bKey.split('::')[0]) || !activeFactsMap.has(fid)) delete beliefs[bKey];
     }
 
     // 最后应用显式锁定项（折叠历史 checkpoint 时通过 ignoreLockedOverrides=true 避免将临时锁永久烘焙进早期历史！）
@@ -513,6 +525,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
         verifiedPresenceSet,
         activeFacts: [...activeFactsMap.values()],
         appliedNodes,
+        appliedDeltas,
         activeLogs: activeLogs.filter((change) => activeFactsMap.has(change.factId)).slice(0, 60),
         effectiveParentKey,
         lastChainKey: [...chainNodes].reverse().find(Boolean)?.chainKey || 'ROOT',
@@ -565,7 +578,8 @@ function foldOldestEffectiveDeltasIntoCheckpoint(ledger, chatArr = [], maxEffect
     if (!Array.isArray(chatArr) || chatArr.length === 0) return;
 
     const chainNodes = computeChatChain(chatArr);
-    const activeSet = new Set(chainNodes.filter(Boolean).map((n) => n.nodeKey));
+    const { appliedDeltas } = materializeLedgerState(ledger, chatArr);
+    const activeSet = new Set(appliedDeltas.map(({ key }) => key));
 
     // 先清理不在当前活跃分支且最老的分支废弃节点（保留至少一半配额给活跃路径）
     const inactiveKeys = keys
@@ -580,19 +594,9 @@ function foldOldestEffectiveDeltasIntoCheckpoint(ledger, chatArr = [], maxEffect
         return;
     }
 
-    for (const k of inactiveKeys) {
-        delete ledger.nodeDeltas[k];
-    }
-
     // 活跃分支本身有效增量超过上限：把前半段折叠进 checkpoint 再裁掉已折叠节点
-    const remainingActiveIndices = chainNodes
-        .map((n, idx) => (n && ledger.nodeDeltas[n.nodeKey] ? idx : -1))
-        .filter((idx) => idx >= 0);
-
-    if (remainingActiveIndices.length <= maxEffectiveDeltas) return;
-
-    const foldCount = remainingActiveIndices.length - Math.floor(maxEffectiveDeltas * 0.75);
-    const checkpointIdx = remainingActiveIndices[Math.max(0, foldCount - 1)];
+    const foldCount = appliedDeltas.length - Math.floor(maxEffectiveDeltas * 0.75);
+    const checkpointIdx = appliedDeltas[foldCount - 1].index;
     const checkpointNode = chainNodes[checkpointIdx];
     if (!checkpointNode) return;
 
@@ -607,14 +611,13 @@ function foldOldestEffectiveDeltasIntoCheckpoint(ledger, chatArr = [], maxEffect
         autoFacts: structuredClone(foldedAutoFacts),
         beliefs: structuredClone(materialized.beliefs),
         presentMap: structuredClone(materialized.presentMap),
+        verifiedPresenceIds: [...materialized.verifiedPresenceSet],
         foldedCount: (ledger.checkpoint?.foldedCount || 0) + foldCount,
         createdAt: Date.now(),
     };
 
-    for (const idx of remainingActiveIndices.slice(0, foldCount)) {
-        const nk = chainNodes[idx]?.nodeKey;
-        if (nk) delete ledger.nodeDeltas[nk];
-    }
+    for (const key of inactiveKeys) delete ledger.nodeDeltas[key];
+    for (const { key } of appliedDeltas.slice(0, foldCount)) delete ledger.nodeDeltas[key];
 }
 
 /**
