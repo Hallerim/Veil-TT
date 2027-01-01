@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "",
     "author": "Veil Project",
-    "version": "0.3.2",
+    "version": "0.4.0",
     "homePage": "https://github.com/Hallerim/Veil-TT",
     "generate_interceptor": "veilGenerateInterceptor",
     "description": "基于 Gemini 决策模型（支持 gemini-decision-1 / gemini-decision-2）的反全知角色认知管理、防读心与世界书防泄密扩展。"

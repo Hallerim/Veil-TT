@@ -31,12 +31,13 @@ const STOP_ENTITY_WORDS = new Set([
     '微微', '轻轻', '缓缓', '慢慢', '静静', '冷冷', '淡淡', '默默', '暗暗', '悄悄', '低低', '深深', '紧紧', '狠狠', '猛地', '不禁', '不由',
     '其实', '确实', '果然', '已经', '依然', '还是', '只是', '不是', '没有', '不能', '不会', '应该', '必须', '需要', '可以', '可能',
     '知道', '听见', '看见', '发现', '以为', '觉得', '认为', '想起', '记得', '明白', '了解', '相信', '怀疑', '担心', '害怕', '希望', '想要',
+    '起身', '站起', '坐下', '咧嘴', '蹙眉', '皱眉', '挑眉', '快步', '慢步', '力道', '变化', '漫天', '绯红', '一双', '半步', '转身', '抬头', '低头',
     '孤儿', '孩童', '孩子', '女孩', '男孩', '姑娘', '丫头', '少年', '少女', '女人', '男人', '大人', '老人', '家伙', '醉鬼', '人群', '众人', '后勤', '厨房', '宿舍', '禁闭室', '值班室', '礼拜堂', '黑天鹅港',
 ]);
 
-// 显式说话人格式：{角色名}「...」 / 【角色名】“...” / 行首 角色名：“...”
+// 显式说话人/分镜人物格式：{角色名}「...」 / 【角色名】“...” / 行首 角色名：“...” 或 角色名:分镜叙述
 const EXPLICIT_SPEAKER_RE =
-    /(?:(?:\{|【|\[)([一-龥A-Za-z·]{2,12})(?:\}|】|\])\s*(?=[「『“"：:])|(?:^|\n)\s*([一-龥]{2,5}|[A-Z][a-z]{2,15})\s*[:：]\s*(?=[「『“"]))/g;
+    /(?:(?:\{|【|\[)([一-龥A-Za-z·]{2,12})(?:\}|】|\])\s*(?=[「『“"：:])|(?:^|\n)\s*([一-龥]{2,4}|[A-Z][a-z]{2,15})\s*[:：]\s*(?=[「『“"一-龥A-Za-z]))/g;
 
 // 中文强动作/神态/生理描写引导模式（非贪婪匹配人名，仅保留明确指向有意识人物的动作/神态，杜绝物体误抓；含右引号后紧跟人物动作）
 const CN_SUBJECT_ACTION_RE =
@@ -46,14 +47,14 @@ const CN_SUBJECT_ACTION_RE =
 const CN_DE_ENTITY_RE =
     /的([一-龥]{2,4}?)(?=(?:终于跑|原本已经|立刻横跨|披着|提着|抓到|抓住|上前|淡金色的(?:眼眸|瞳仁|眸子)|深蓝色的(?:眼眸|瞳仁|眸子)|眼眸|瞳仁|脸色|眼神|目光|转身|回头|冷笑|说道|低声|皱眉|冲出|点了点头|摇了摇头|伸手|举起))/g;
 
-// 中文对话/动作对象引导模式：例如 “对身旁的蕾娜塔说” / “对身旁的王后亲口承认” / “告诉侦探”
+// 中文对话/动作对象引导模式（禁用裸单字“道/说”，彻底杜绝“梦道/剑道/甬道/传说”截断误报！）
 const CN_OBJECT_ADDRESSEE_RE =
-    /(?:(?:对|向|朝|给|和|与|跟)(?:身旁的|身边的|面前的|眼前的|一旁的|角落里的)?([一-龥]{2,4}?)(?=(?:(?:亲口|亲自|偷偷|悄悄|暗自|私下|低声|轻声|冷声|沉声|大声|微微|缓缓)?(?:说|道|低语|承认|耳语|招手|摇头|点头|笑道|问道|提醒|保证|解释|递|塞|示意)))|(?:告诉|提醒|警告|询问|质问|交给|塞给|递给)([一-龥]{2,4}?)(?=[，,。！？!?\s：:的说一那这把]))/g;
+    /(?:(?:对|向|朝|给|和|与|跟)(?:身旁的|身边的|面前的|眼前的|一旁的|角落里的)?([一-龥]{2,4}?)(?=(?:(?:亲口|亲自|偷偷|悄悄|暗自|私下|低声|轻声|冷声|沉声|大声|微微|缓缓)?(?:说道|说了一|说了声|说[：:“"「『]|低语|承认|耳语|招手|摇头|点头|笑道|问道|提醒|保证|解释|递给|塞给|示意)))|(?:告诉|提醒|警告|询问|质问|交给|塞给|递给)([一-龥]{2,4}?)(?=[，,。！？!?\s：:的说一那这把]))/g;
 
-const MODIFIER_NOISE_RE = /(?:亲口|亲自|低声|轻声|冷声|沉声|大声|暗自|偷偷|悄悄|私下|突然|忽然|微微|缓缓|轻轻|静静|淡淡|转身|回头|走远|离开|原本|终于|立刻|猛地|淡金|深蓝|苍白|瘦削|细瘦|宽大|厚重|冰冷|温热)/;
+const MODIFIER_NOISE_RE = /(?:亲口|亲自|低声|轻声|冷声|沉声|大声|暗自|偷偷|悄悄|私下|突然|忽然|微微|缓缓|轻轻|静静|淡淡|转身|回头|走远|离开|原本|终于|立刻|猛地|淡金|深蓝|苍白|瘦削|细瘦|宽大|厚重|冰冷|温热|起身|咧嘴|蹙眉|快步|慢步|一双|绯红|像是|仿佛|漫天|炼制|自创|百倍)/;
 
 // 绝对非单个具名人物的尾字（复数“们”、介词及纯空间/器物/物理量尾字，注意保留“衣/雪/风/光/影”等常见人名尾字）
-const NON_PERSON_SUFFIX_RE = /[们的了着吗呢吧啊哦嘛啦压被把将向对从往在处里外内旁边间廊厅室房门窗墙灯罐瓶杯棍靴鞋服帽味感气雾声]$/;
+const NON_PERSON_SUFFIX_RE = /[们的了着吗呢吧啊哦嘛啦压被把将向对从往在处里外内旁边间廊厅室房门窗墙灯罐瓶杯棍靴鞋服帽味感气雾声迎传刺]$/;
 
 const EN_STOP_WORDS = new Set([
     'the', 'he', 'she', 'they', 'we', 'you', 'it', 'this', 'that', 'these', 'those', 'there', 'here',
@@ -115,8 +116,8 @@ function isValidEntityName(name, playerAliases = new Set(), ignoredSet = new Set
     }
     if (STOP_ENTITY_WORDS.has(clean)) return false;
     if (MODIFIER_NOISE_RE.test(clean)) return false;
-    // 剔除以代词、虚词或明显动作副词开头的伪主语（如“我压”“他轻”“你低”）
-    if (/^[我你他她它咱俺的了着在把被对向从与和将不没很太更最也又都就还却只才已仍再正]/.test(clean)) return false;
+    // 剔除以代词、数词、虚词或明显动作副词开头的伪主语（如“我压”“他轻”“五转剑”“地提醒”）
+    if (/^[我你他她它咱俺的了着在把被对向从与和将不没很太更最也又都就还却只才已仍再正地一二三四五六七八九十百千万半带]/.test(clean)) return false;
     if (NON_PERSON_SUFFIX_RE.test(clean)) return false;
     return true;
 }
@@ -144,28 +145,29 @@ function countOccurrences(haystack, needle) {
 }
 
 /**
- * 从宿主角色信息与近期聊天自动发现追踪人物候选（纯本地零成本）
+ * 第一阶段：纯本地粗召回候选实体（供语义实体门禁核验，也支撑长局 LRU 换位）
  */
-export function discoverCharactersFromContext({
+export function proposeEntityCandidates({
     hostCharacterNames = [],
     chat = [],
     existingCharacters = [],
     ignoredNames = [],
+    rejectedNames = [],
     playerName = '',
-    maxAutoCharacters = 8,
+    maxCandidates = 4,
 }) {
-    const ignoredSet = new Set((ignoredNames || []).map((s) => String(s || '').trim().toLowerCase()).filter(Boolean));
+    const ignoredSet = new Set(
+        [...(ignoredNames || []), ...(rejectedNames || [])]
+            .map((s) => String(s || '').trim().toLowerCase())
+            .filter(Boolean),
+    );
     const playerAliases = extractPlayerSelfAliases(chat, playerName);
     const existingSet = new Set();
     for (const c of existingCharacters || []) {
         existingSet.add(String(c.name || '').trim().toLowerCase());
         for (const a of c.aliases || []) existingSet.add(String(a || '').trim().toLowerCase());
     }
-
     const existingList = [...existingSet];
-    const existingAutoCount = (existingCharacters || []).filter((c) => c.autoDiscovered).length;
-    const budget = Math.max(0, maxAutoCharacters - existingAutoCount);
-    if (budget === 0) return [];
 
     const recent = (chat || []).slice(-12);
     const cleanedEntries = [];
@@ -176,7 +178,7 @@ export function discoverCharactersFromContext({
     }
     const combinedText = cleanedEntries.map((x) => x.cleaned).filter(Boolean).join('\n');
 
-    const candidateScores = new Map(); // name -> score
+    const candidateScores = new Map();
 
     const addScore = (name, delta) => {
         const clean = String(name || '').trim();
@@ -185,14 +187,12 @@ export function discoverCharactersFromContext({
         candidateScores.set(clean, (candidateScores.get(clean) || 0) + delta);
     };
 
-    // 1. 宿主当前角色卡名 / 群聊成员名（过滤群像/世界观/RPG 叙事卡壳名）
     for (const rawName of hostCharacterNames || []) {
         const clean = String(rawName || '').trim();
         if (WORLD_CARD_SUFFIX_RE.test(clean) && countOccurrences(combinedText, clean) === 0) continue;
         addScore(clean, 10);
     }
 
-    // 2. 近期聊天消息的发言者名、显式说话人标签、高频文学动作主语
     for (const { msg, cleaned } of cleanedEntries) {
         if (!msg.is_user && msg.name) {
             const spk = String(msg.name).trim();
@@ -217,7 +217,6 @@ export function discoverCharactersFromContext({
         CN_DE_ENTITY_RE.lastIndex = 0;
         while ((m = CN_DE_ENTITY_RE.exec(cleaned)) !== null) {
             const cand = m[1];
-            // “的+人名”模式必须要求该词在近期正文中出现 >= 2 次，杜绝偶发普通名词误报
             if (cand && countOccurrences(combinedText, cand) >= 2) {
                 addScore(cand, 2);
             }
@@ -240,7 +239,6 @@ export function discoverCharactersFromContext({
         }
     }
 
-    // 合并同源候选（例如同时出现“护士长”与“黑天鹅港护士长”时保留更简洁的核心称呼并累加权重）
     const rawRanked = [...candidateScores.entries()]
         .filter(([, score]) => score >= 2)
         .sort((a, b) => b[1] - a[1]);
@@ -253,7 +251,6 @@ export function discoverCharactersFromContext({
             return exLower.length >= 2 && (lower.endsWith(exLower) || exLower.endsWith(lower) || lower.startsWith(exLower));
         });
         if (existingIdx >= 0) {
-            // 优先保留更短的核心称呼（如“护士长”替代“黑天鹅港护士长”）
             const [exName, exScore] = merged[existingIdx];
             const preferred = name.length < exName.length ? name : exName;
             merged[existingIdx] = [preferred, exScore + score];
@@ -262,11 +259,45 @@ export function discoverCharactersFromContext({
         }
     }
 
-    const ranked = merged.sort((a, b) => b[1] - a[1]).slice(0, budget);
+    return merged
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, Math.max(0, Number(maxCandidates) || 4))
+        .map(([name, score]) => ({
+            id: `auto_c_${shortHash(name).slice(0, 8)}`,
+            name,
+            score,
+        }));
+}
 
-    return ranked.map(([name]) => ({
-        id: `auto_c_${shortHash(name).slice(0, 8)}`,
-        name,
+/**
+ * 兼容离线/纯本地调用的直接角色发现（复用 proposeEntityCandidates）
+ */
+export function discoverCharactersFromContext({
+    hostCharacterNames = [],
+    chat = [],
+    existingCharacters = [],
+    ignoredNames = [],
+    rejectedNames = [],
+    playerName = '',
+    maxAutoCharacters = 8,
+}) {
+    const existingAutoCount = (existingCharacters || []).filter((c) => c.autoDiscovered).length;
+    const budget = Math.max(0, maxAutoCharacters - existingAutoCount);
+    if (budget === 0) return [];
+
+    const candidates = proposeEntityCandidates({
+        hostCharacterNames,
+        chat,
+        existingCharacters,
+        ignoredNames,
+        rejectedNames,
+        playerName,
+        maxCandidates: budget,
+    });
+
+    return candidates.map((c) => ({
+        id: c.id,
+        name: c.name,
         aliases: [],
         isPlayer: false,
         present: false,
@@ -274,6 +305,160 @@ export function discoverCharactersFromContext({
         autoDiscovered: true,
         presenceVerified: false,
     }));
+}
+
+/**
+ * 第二阶段：Decisions 语义实体门禁 + 同步物理在场探针（0 额外请求，1 轮同时完成验真+在场判定！）
+ */
+export function buildAutoEntityVerificationProbes(candidates = [], options = {}) {
+    const questions = {};
+    const probeMap = {};
+    const playerName = String(options.playerName || '').trim();
+    const maxChecks = Math.max(0, Number(options.maxChecks) || 4);
+
+    for (const cand of (candidates || []).slice(0, maxChecks)) {
+        if (!cand?.id || !cand?.name) continue;
+        const hashSuffix = shortHash(cand.name).slice(0, 8);
+        const entQId = `ad_ent_${hashSuffix}`;
+        const presQId = `ad_pres_${hashSuffix}`;
+
+        questions[entQId] = {
+            type: 'noul',
+            instructions: `判断「${cand.name}」在当前剧情里是否是一位独立具名的 NPC 角色（真实存在的人物/智慧个体，且不是玩家主角本人${playerName ? `「${playerName}」` : ''}）？注意：作品/世界观标题、地点名词、招式/功法/流派、物品、身体部位、动作动词或复数泛指词，一律判 false。`,
+            criteria: {
+                true_description: `「${cand.name}」是故事中除玩家主角之外的一位独立具名角色/NPC。`,
+                false_description: `「${cand.name}」是作品/卡片标题、场景地点、招式/流派/物品、身体部位、动作形容词、复数群体，或玩家主角本人。`,
+            },
+        };
+        probeMap[entQId] = { kind: 'auto_entity_verify', candId: cand.id, name: cand.name, presQId };
+
+        questions[presQId] = {
+            type: 'noul',
+            instructions: `假设「${cand.name}」是剧情人物：根据 <RECENT_TURNS> 与 <LATEST_ACTION>（不含 <PARALLEL_MEANWHILE_SCENE>），判断「${cand.name}」此刻是否亲自处于主角所在主场景的物理范围内（能直接听见或看见主场景言行）？仅通过广播、电话、书信、传闻、幻象、梦境提及的必须判 false。`,
+            criteria: {
+                true_description: `「${cand.name}」亲自在当前主场景现场或门边，能直接看见听见主角言行。`,
+                false_description: `「${cand.name}」不在主场景现场、仅通过广播/电话/传闻/幻象/梦境出现、或并非真实人物。`,
+            },
+        };
+        probeMap[presQId] = { kind: 'auto_entity_presence', candId: cand.id, name: cand.name };
+    }
+
+    return { questions, probeMap };
+}
+
+/**
+ * 评估语义实体门禁结果，并支持长局自动角色槽位满时的安全 LRU 淘汰腾位
+ */
+export function evaluateAutoEntityVerifications({
+    answers = {},
+    probeMap = {},
+    ledger = null,
+    currentTurnIndex = 0,
+    maxAutoCharacters = 10,
+    approveThreshold = 0.72,
+    rejectThreshold = 0.45,
+    presentThreshold = 0.65,
+    absentThreshold = 0.40,
+}) {
+    const approvedCharacters = [];
+    const presenceUpdates = {};
+    const rejectedNames = [];
+    const evictedCharIds = [];
+
+    const existingIds = new Set((ledger?.characters || []).map((c) => c.id));
+    const existingNamesLower = new Set((ledger?.characters || []).map((c) => String(c.name || '').trim().toLowerCase()));
+
+    for (const [qId, info] of Object.entries(probeMap || {})) {
+        if (info.kind !== 'auto_entity_verify') continue;
+        const pEnt = answers?.[qId]?.noul;
+        if (typeof pEnt !== 'number' || !Number.isFinite(pEnt)) continue;
+
+        if (pEnt <= rejectThreshold) {
+            rejectedNames.push(info.name);
+            continue;
+        }
+        if (pEnt < approveThreshold) continue;
+
+        const lower = String(info.name || '').trim().toLowerCase();
+        if (existingIds.has(info.candId) || existingNamesLower.has(lower)) continue;
+
+        const pPres = answers?.[info.presQId]?.noul;
+        let verified = false;
+        let isPresent = false;
+        if (typeof pPres === 'number' && Number.isFinite(pPres)) {
+            if (pPres >= presentThreshold) {
+                verified = true;
+                isPresent = true;
+                presenceUpdates[info.candId] = true;
+            } else if (pPres <= absentThreshold) {
+                verified = true;
+                isPresent = false;
+                presenceUpdates[info.candId] = false;
+            }
+        }
+
+        approvedCharacters.push({
+            id: info.candId,
+            name: info.name,
+            aliases: [],
+            isPlayer: false,
+            present: isPresent,
+            initialPresent: false,
+            autoDiscovered: true,
+            presenceVerified: verified,
+            lastActiveTurn: currentTurnIndex,
+        });
+        existingIds.add(info.candId);
+        existingNamesLower.add(lower);
+    }
+
+    // 长局安全 LRU 换位：当自动角色总数超过上限时，仅淘汰“当前离场 + 未人工锁定 + 无独占活跃秘密”的最冷门旧自动龙套
+    const currentAutoChars = (ledger?.characters || []).filter((c) => c.autoDiscovered && !c.isPlayer);
+    let overflow = currentAutoChars.length + approvedCharacters.length - maxAutoCharacters;
+    if (overflow > 0 && approvedCharacters.length > 0) {
+        const lockedPresence = ledger?.manualPresenceOverrides || {};
+        const lockedBeliefs = ledger?.manualOverrides || {};
+        const activeFacts = ledger?.facts || [];
+
+        const evictable = currentAutoChars
+            .filter((ch) => {
+                if (ch.present) return false;
+                if (lockedPresence[ch.id]?.locked) return false;
+                if (Object.keys(lockedBeliefs).some((k) => k.startsWith(`${ch.id}::`) && lockedBeliefs[k]?.locked)) {
+                    return false;
+                }
+                // 若该角色是某个活跃秘密的唯一知情者，绝不淘汰！
+                const hasExclusiveTruth = activeFacts.some((f) => {
+                    const b = ledger?.beliefs?.[`${ch.id}::${f.id}`];
+                    if (!b?.knowsTruth) return false;
+                    const otherHolders = (ledger?.characters || []).filter(
+                        (o) => o.id !== ch.id && ledger?.beliefs?.[`${o.id}::${f.id}`]?.knowsTruth,
+                    );
+                    return otherHolders.length === 0;
+                });
+                return !hasExclusiveTruth;
+            })
+            .sort((a, b) => (Number(a.lastActiveTurn) || 0) - (Number(b.lastActiveTurn) || 0));
+
+        for (const victim of evictable) {
+            if (overflow <= 0) break;
+            evictedCharIds.push(victim.id);
+            overflow -= 1;
+        }
+        // 若仍超出上限（在场/锁定角色已满），截断本次新入册数量以严守上限
+        if (overflow > 0) {
+            const keepCount = Math.max(0, approvedCharacters.length - overflow);
+            const dropped = approvedCharacters.splice(keepCount);
+            for (const d of dropped) delete presenceUpdates[d.id];
+        }
+    }
+
+    return {
+        approvedCharacters,
+        presenceUpdates,
+        rejectedNames,
+        evictedCharIds,
+    };
 }
 
 const SECRET_SIGNAL_RE =
@@ -331,9 +516,9 @@ export function buildAutoSecretProbes(events = [], options = {}) {
         probeMap[qId] = { kind: 'auto_secret_main', eventId: ev.id, text: ev.text, scene: 'main' };
     }
 
-    // 平行幕后场景事件：天然与主场景物理隔绝，只要包含实质剧情事件即自动捕获为隔离秘密！
-    for (const ev of mwEvents.slice(0, 2)) {
-        if (!ev.text || ev.text.length < 8) continue;
+    // 平行幕后场景事件：天然与主场景物理隔绝，过滤极短纯标题行，仅对有实质内容的事件自动捕获为隔离秘密！
+    const substantialMw = mwEvents.filter((ev) => String(ev.text || '').trim().length >= 16);
+    for (const ev of substantialMw.slice(0, 2)) {
         const qId = `as_mw_${ev.id}`;
         questions[qId] = {
             type: 'noul',
@@ -412,10 +597,15 @@ export function evaluateAutoSecretDetections({
         // 即使当前所有已追踪角色都在场，高置信私密事件 (>= 0.85) 也值得记录，以便后续新入场角色自动受防全知保护
         if (!isMw && !hasAbsentChar && p < 0.85) continue;
 
-        const shortTitle = cleanTruth.replace(/[“"”‘'’\s]+/g, '').slice(0, 14);
+        // 自动清理前导时间/过渡状语，让面板标题一眼能看懂具体发生了什么秘密
+        const titleBody = cleanTruth
+            .replace(/^(?:(?:就在|正值|正当)[^，,。]{2,16}[，,]|与此同时[，,]|沉默(?:了)?许久后[，,]|过了一会儿[，,]|片刻之后[，,]|没过多久[，,]|几乎同一刻[，,]|紧接着[，,]|随后[，,]|突然[，,]|忽然[，,])+/g, '')
+            .replace(/[“"”‘'’\s]+/g, '')
+            .trim();
+        const titleCore = (titleBody.length >= 6 ? titleBody : cleanTruth.replace(/[“"”‘'’\s]+/g, '')).slice(0, 16);
         const fact = normalizeFact({
             id: factId,
-            title: `${isMw ? '幕后事件' : '私密事件'}：${shortTitle}${cleanTruth.length > 14 ? '…' : ''}`,
+            title: `${isMw ? '幕后事件' : '私密事件'}：${titleCore}${titleBody.length > 16 ? '…' : ''}`,
             publicLabel: isMw ? '另一处发生的不明动静' : '某件私下发生的异常之事',
             truth: cleanTruth,
             clues: [],

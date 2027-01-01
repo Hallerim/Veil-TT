@@ -18,9 +18,11 @@ import { DEFAULT_SETTINGS, getOriginSafe, sanitizeStoreKey } from './store.js';
 import { buildDecisionContext, cleanMessageText, extractMvuSnapshot, extractNarrativeChannels, segmentEvents } from './context-framer.js';
 import { buildCoreSceneProbes, computeRequestFingerprint, summarizeCoreSceneAnswers } from './probe-engine.js';
 import {
+    buildAutoEntityVerificationProbes,
     buildAutoSecretProbes,
-    discoverCharactersFromContext,
+    evaluateAutoEntityVerifications,
     evaluateAutoSecretDetections,
+    proposeEntityCandidates,
 } from './auto-discovery.js';
 import {
     beliefKey,
@@ -67,6 +69,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     const loadSingleWorldFn = host.loadSingleWorldEntries || ((name) => loadSingleWorldEntries(name, globalThis));
     const extractMvuFn = host.extractMvuSnapshot || ((chat) => extractMvuSnapshot(globalThis, chat));
     const onStateChange = host.onStateChange || (() => {});
+    const notifyUser = host.notifyUser || (() => {});
 
     let settings = { ...DEFAULT_SETTINGS };
     let secretApiKeys = '';
@@ -98,6 +101,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     let lastWiEvaluations = [];
     let lastUserEvents = [];
     let lastError = '';
+    // Critic 抓到 L3 越权后的脱敏 Swipe 自动纠偏缓存：{ chatId, parentChainKey, rules: string[], createdAt }
+    let pendingSwipeCorrection = null;
 
     // 并发控制与单点版本锁 (P0-F / P0-H / R12 / R13)
     let sessionEpoch = 0;
@@ -159,20 +164,105 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         };
     }
 
-    function runAutoCharacterDiscovery(workLedger, chatArr) {
-        if (settings.enableAutoDiscovery === false) return 0;
-        const newlyFound = discoverCharactersFromContext({
+    function proposeAutoCharacterCandidates(workLedger, chatArr) {
+        if (settings.enableAutoDiscovery === false) return [];
+        return proposeEntityCandidates({
             hostCharacterNames: getHostCharacterNames(),
             chat: chatArr,
             existingCharacters: workLedger.characters || [],
             ignoredNames: workLedger.ignoredCharacterNames || [],
+            rejectedNames: workLedger.autoRejectedNames || [],
             playerName: getPlayerName(),
-            maxAutoCharacters: 8,
+            maxCandidates: 4,
         });
-        if (newlyFound.length > 0) {
-            workLedger.characters.push(...newlyFound);
+    }
+
+    function applyAutoEntityVerificationOutcome(workLedger, entityEval, delta, currentTurnIndex) {
+        let changed = false;
+        if (!entityEval) return false;
+
+        if (entityEval.rejectedNames.length > 0) {
+            if (!Array.isArray(workLedger.autoRejectedNames)) workLedger.autoRejectedNames = [];
+            const set = new Set(workLedger.autoRejectedNames.map((x) => String(x).toLowerCase()));
+            for (const rn of entityEval.rejectedNames) {
+                const lower = String(rn || '').trim().toLowerCase();
+                if (lower && !set.has(lower)) {
+                    workLedger.autoRejectedNames.push(rn);
+                    set.add(lower);
+                    changed = true;
+                }
+            }
+            if (workLedger.autoRejectedNames.length > 120) {
+                workLedger.autoRejectedNames = workLedger.autoRejectedNames.slice(-120);
+            }
         }
-        return newlyFound.length;
+
+        if (entityEval.evictedCharIds.length > 0) {
+            const evictSet = new Set(entityEval.evictedCharIds);
+            workLedger.characters = (workLedger.characters || []).filter((c) => !evictSet.has(c.id));
+            changed = true;
+        }
+
+        if (entityEval.approvedCharacters.length > 0) {
+            workLedger.characters.push(...entityEval.approvedCharacters);
+            changed = true;
+        }
+
+        // 把新准入角色的在场判定合并进本轮增量与 presenceMap（供同轮自动秘密准确授知情权！）
+        for (const [cid, pres] of Object.entries(entityEval.presenceUpdates || {})) {
+            delta.presenceUpdates[cid] = pres;
+            if (delta.presenceMap instanceof Map) {
+                delta.presenceMap.set(cid, pres ? 0.92 : 0.08);
+            }
+            changed = true;
+        }
+
+        // 刷新本轮在场自动角色的活跃回合号（供长局 LRU 淘汰决策）
+        for (const ch of workLedger.characters || []) {
+            if (!ch.autoDiscovered) continue;
+            const presNow = ch.id in delta.presenceUpdates ? delta.presenceUpdates[ch.id] : ch.present;
+            if (presNow) {
+                ch.lastActiveTurn = Math.max(Number(ch.lastActiveTurn) || 0, currentTurnIndex);
+            }
+        }
+
+        return changed;
+    }
+
+    function getLastUserChainKey(chatArr, chain) {
+        for (let i = chatArr.length - 1; i >= 0; i--) {
+            const m = chatArr[i];
+            if (m && m.is_user && !m.is_system && chain[i]?.chainKey) {
+                return chain[i].chainKey;
+            }
+        }
+        return '';
+    }
+
+    function buildSanitizedSwipeCorrectionRules(criticResult, ledgerObj) {
+        if (!criticResult || criticResult.overallLevel !== 'L3') return [];
+        const rules = [];
+        const seen = new Set();
+        for (const v of criticResult.violations || []) {
+            let rule = '';
+            if (v.kind === 'mind_reading') {
+                rule = '上一版回复出现了偷听玩家内心独白的越权行为。本次重生成严禁任何角色察觉、复述或暗示玩家未说出口的心理活动。';
+            } else if (v.kind === 'parallel_leak') {
+                rule = '上一版回复出现了平行幕后场景串台。主场景角色绝对不知道平行幕后场景中发生的任何事，禁止提及或暗示。';
+            } else if (v.kind === 'epistemic_leak' && v.charId) {
+                const ch = (ledgerObj?.characters || []).find((c) => c.id === v.charId);
+                const f = (ledgerObj?.facts || []).find((x) => x.id === v.factId);
+                const charName = ch?.name || '该角色';
+                // 严格只使用脱敏公开标签，绝不反向泄露真相文本！
+                const safeTopic = f?.publicLabel || '某件未公开内幕';
+                rule = `上一版回复中「${charName}」越权提及了其不应知晓的【${safeTopic}】。本次重生成中「${charName}」对此事必须保持完全不知情，绝不可主动提及、试探或暗示。`;
+            }
+            if (rule && !seen.has(rule)) {
+                seen.add(rule);
+                rules.push(rule);
+            }
+        }
+        return rules.slice(0, 4);
     }
 
     function applyEpistemicPromptInjection(text) {
@@ -358,6 +448,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         }
 
         currentChatId = targetChatId;
+        pendingSwipeCorrection = null;
         const key = sanitizeStoreKey(targetChatId);
         const res = await store.getJsonDetailed('ledgers', key);
 
@@ -410,6 +501,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         ledgerRevision += 1;
         const myRev = ledgerRevision;
         currentLedger = nextLedger;
+        pendingSwipeCorrection = null;
         syncLedgerWithChat(currentLedger, getChatArray());
         lastProjection = buildEpistemicProjection(currentLedger);
         applyEpistemicPromptInjection(
@@ -503,8 +595,6 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         try {
             // 先基于当前活跃分支重放同步状态（毫秒级 Swipe/删除/编辑对齐）
             syncLedgerWithChat(workLedger, chatArr);
-            // 自动发现对话与角色卡中的活跃 NPC（零配置全自动反全知）
-            runAutoCharacterDiscovery(workLedger, chatArr);
 
             const chain = computeChatChain(chatArr);
             let latestIdx = -1;
@@ -574,10 +664,23 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                   })
                 : { questions: {}, probeMap: {} };
 
+            // 两阶段语义实体门禁：对新冒出的 NPC 候选顺路做真角色核验 + 物理在场判定（0 额外请求！）
+            const autoCandidates =
+                shouldIngestUser && settings.enableAutoDiscovery !== false
+                    ? proposeAutoCharacterCandidates(workLedger, chatArr)
+                    : [];
+            const autoEntityProbes =
+                autoCandidates.length > 0
+                    ? buildAutoEntityVerificationProbes(autoCandidates, {
+                          playerName: getPlayerName(),
+                          maxChecks: 4,
+                      })
+                    : { questions: {}, probeMap: {} };
+
             // 自动私密事件捕获探针（零配置全自动反全知：顺路合并在同一次请求中，不增加额外请求）
             const autoSecProbes =
                 shouldIngestUser && settings.enableAutoDiscovery !== false
-                    ? buildAutoSecretProbes(framed.events, { maxEventChecks: 3 })
+                    ? buildAutoSecretProbes(framed.events, { maxEventChecks: 4 })
                     : { questions: {}, probeMap: {} };
 
             const activeWiEntries = loadedWiChatId === taskToken.chatId ? loadedWiEntries : [];
@@ -592,6 +695,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             const mergedQuestions = {
                 ...coreProbes.questions,
                 ...epProbes.questions,
+                ...autoEntityProbes.questions,
                 ...autoSecProbes.questions,
                 ...wiProbes.questions,
             };
@@ -645,7 +749,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 enterThreshold: settings.enterThreshold,
             });
 
-            // 仅提交用户消息的认知增量（含自动发现的私密事件，随分支账本无损回滚！）
+            // 仅提交用户消息的认知增量（含两阶段语义验真新角色与自动私密事件，随分支账本无损回滚！）
             if (shouldIngestUser) {
                 const delta =
                     Object.keys(epProbes.probeMap).length > 0
@@ -660,6 +764,18 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                               swipeId: Number(latestMsg.swipe_id || 0),
                           })
                         : { changes: [], presenceUpdates: {}, beliefUpdates: {}, presenceMap: new Map(), mwPresenceMap: new Map() };
+
+                const entityEval =
+                    Object.keys(autoEntityProbes.probeMap).length > 0
+                        ? evaluateAutoEntityVerifications({
+                              answers: result.answers,
+                              probeMap: autoEntityProbes.probeMap,
+                              ledger: workLedger,
+                              currentTurnIndex: latestIdx,
+                              maxAutoCharacters: 10,
+                          })
+                        : null;
+                const entityChanged = applyAutoEntityVerificationOutcome(workLedger, entityEval, delta, latestIdx);
 
                 const autoDet =
                     Object.keys(autoSecProbes.probeMap).length > 0
@@ -693,16 +809,34 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     { chatArr },
                 );
 
-                if (commitRes.committed) {
+                if (commitRes.committed || entityChanged) {
                     syncLedgerWithChat(workLedger, chatArr);
                     await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
                     if (!isTaskValid(taskToken) || myTaskId !== preGenTaskId) return { skipped: true, reason: 'stale_after_persist' };
                 }
             }
 
-            // 物理认知投影注入（含零配置内心独白、平行场景与现实层通用反全知边界）
+            // 物理认知投影注入（含零配置内心独白、平行场景、现实层与上一刷 L3 越权自动纠偏闭环）
+            const lastUserChainKey = getLastUserChainKey(chatArr, chain);
+            let activeSwipeRules = [];
+            if (pendingSwipeCorrection) {
+                if (
+                    pendingSwipeCorrection.chatId === taskToken.chatId &&
+                    pendingSwipeCorrection.parentChainKey &&
+                    pendingSwipeCorrection.parentChainKey === lastUserChainKey
+                ) {
+                    activeSwipeRules = pendingSwipeCorrection.rules || [];
+                } else {
+                    // 已切到新回合或新聊天，立刻清理旧的临时纠偏
+                    pendingSwipeCorrection = null;
+                }
+            }
+
             const ambient = extractRecentAmbientConstraints(chatArr, framed.events, sceneSummary);
-            lastProjection = buildEpistemicProjection(workLedger, { ambientConstraints: ambient });
+            lastProjection = buildEpistemicProjection(workLedger, {
+                ambientConstraints: ambient,
+                swipeCorrectionRules: activeSwipeRules,
+            });
             if (!settings.shadowMode && settings.enableEpistemicProjection) {
                 applyEpistemicPromptInjection(lastProjection.text);
             } else {
@@ -833,7 +967,6 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     Boolean(workLedger.processedKeys?.[aiNodeKey]);
 
                 // 重放“本条 AI 消息发生前”的精确父状态供 Critic 审计！
-                runAutoCharacterDiscovery(workLedger, chatArr);
                 const beforeState = materializeLedgerState(workLedger, chatArr, { upToExclusiveIndex: latestIdx });
                 const ledgerBefore = {
                     ...workLedger,
@@ -926,6 +1059,36 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             }
                         }
                         criticClearedForIngest = !lastCritic.inconclusive;
+
+                        // Critic L3 抓包 -> 记录脱敏 Swipe 自动纠偏护栏 + 非侵入式轻量提示；若通过则清除旧纠偏！
+                        const parentUserChainKey = getLastUserChainKey(chatArr.slice(0, latestIdx), chain);
+                        if (lastCritic.overallLevel === 'L3' && parentUserChainKey) {
+                            const corrRules = buildSanitizedSwipeCorrectionRules(lastCritic, ledgerBefore);
+                            if (corrRules.length > 0) {
+                                pendingSwipeCorrection = {
+                                    chatId: taskToken.chatId,
+                                    parentChainKey: parentUserChainKey,
+                                    rules: corrRules,
+                                    createdAt: Date.now(),
+                                };
+                                const summaryLabels = (lastCritic.violations || [])
+                                    .slice(0, 2)
+                                    .map((v) => v.label)
+                                    .join('；');
+                                try {
+                                    notifyUser('warning', `Veil 抓到越权：${summaryLabels}。点击刷卡（Swipe）将自动注入纠偏。`);
+                                } catch {
+                                    // ignore
+                                }
+                            }
+                        } else if (
+                            lastCritic.passed &&
+                            pendingSwipeCorrection &&
+                            pendingSwipeCorrection.chatId === taskToken.chatId &&
+                            pendingSwipeCorrection.parentChainKey === parentUserChainKey
+                        ) {
+                            pendingSwipeCorrection = null;
+                        }
                     } else {
                         lastCritic = {
                             overallLevel: 'INCONCLUSIVE',
@@ -972,17 +1135,34 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         taintedFactIds,
                         blockedPairs: blockedByCriticPairs,
                     });
-                    // 若本次 AI 回复没有触发越权违例，也允许顺手捕获 AI 正文里新产生的合法私密事件/幕后事件
+                    // 若本次 AI 回复没有触发越权违例，也允许顺手做两阶段语义角色发现与合法私密事件捕获
                     const allowAutoCapture =
                         settings.enableAutoDiscovery !== false && blockedByCriticPairs.size === 0 && taintedFactIds.size === 0;
+                    const autoAiCandidates = allowAutoCapture ? proposeAutoCharacterCandidates(workLedger, chatArr) : [];
+                    const autoAiEntityProbes =
+                        autoAiCandidates.length > 0
+                            ? buildAutoEntityVerificationProbes(autoAiCandidates, {
+                                  playerName: getPlayerName(),
+                                  maxChecks: 4,
+                              })
+                            : { questions: {}, probeMap: {} };
                     const autoSecAiProbes = allowAutoCapture
-                        ? buildAutoSecretProbes(framedAi.events, { maxEventChecks: 3 })
+                        ? buildAutoSecretProbes(framedAi.events, { maxEventChecks: 4 })
                         : { questions: {}, probeMap: {} };
 
-                    if (Object.keys(epProbes.probeMap).length > 0 || Object.keys(autoSecAiProbes.probeMap).length > 0) {
+                    if (
+                        Object.keys(epProbes.probeMap).length > 0 ||
+                        Object.keys(autoAiEntityProbes.probeMap).length > 0 ||
+                        Object.keys(autoSecAiProbes.probeMap).length > 0
+                    ) {
                         const rIngest = await client.decide({
                             input: framedAi.input,
-                            questions: { ...coreAiProbes.questions, ...epProbes.questions, ...autoSecAiProbes.questions },
+                            questions: {
+                                ...coreAiProbes.questions,
+                                ...epProbes.questions,
+                                ...autoAiEntityProbes.questions,
+                                ...autoSecAiProbes.questions,
+                            },
                             settings: { ...settings, timeoutMs: criticTimeout },
                             apiKeysOverride: secretApiKeys,
                             purpose: 'critic',
@@ -1020,12 +1200,24 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                                   })
                                 : { changes: [], presenceUpdates: {}, beliefUpdates: {}, presenceMap: new Map(), mwPresenceMap: new Map() };
 
+                        const aiEntityEval =
+                            Object.keys(autoAiEntityProbes.probeMap).length > 0
+                                ? evaluateAutoEntityVerifications({
+                                      answers: rIngest.answers,
+                                      probeMap: autoAiEntityProbes.probeMap,
+                                      ledger: workLedger,
+                                      currentTurnIndex: latestIdx,
+                                      maxAutoCharacters: 10,
+                                  })
+                                : null;
+                        const aiEntityChanged = applyAutoEntityVerificationOutcome(workLedger, aiEntityEval, delta, latestIdx);
+
                         const autoDetAi =
                             Object.keys(autoSecAiProbes.probeMap).length > 0
                                 ? evaluateAutoSecretDetections({
                                       answers: rIngest.answers,
                                       probeMap: autoSecAiProbes.probeMap,
-                                      ledger: ledgerBefore,
+                                      ledger: workLedger,
                                       presenceMap: delta.presenceMap,
                                       mwPresenceMap: delta.mwPresenceMap,
                                       sceneSummary: aiSceneSummary,
@@ -1052,7 +1244,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             { chatArr },
                         );
 
-                        if (commitRes.committed) {
+                        if (commitRes.committed || aiEntityChanged) {
                             const liveNowChat = getChatArray();
                             const replayChat = Array.isArray(liveNowChat) && liveNowChat.length >= chatArr.length ? liveNowChat : chatArr;
                             syncLedgerWithChat(workLedger, replayChat);

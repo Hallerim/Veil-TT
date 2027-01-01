@@ -1,6 +1,6 @@
 /**
  * Veil-TT Decisions API 基准实测脚本
- * 直接对接 Google 官方 Decisions API 或任意兼容中转网关 (/v1beta/decisions)
+ * 直接对接 Google 官方 Decisions API 或任意兼容自定义端点 (/v1beta/decisions)
  *
  * 用法：
  *   $env:DECISIONS_ENDPOINT="https://generativelanguage.googleapis.com/v1beta/decisions"

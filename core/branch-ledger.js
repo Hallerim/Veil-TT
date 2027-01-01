@@ -100,6 +100,7 @@ export function createEmptyBranchLedger(chatId = 'default') {
         facts: [],                 // 手动秘密 + 当前活跃分支派生的自动秘密
         manualFacts: [],           // 用户显式创建的秘密基线（与分支级 autoFacts 彻底分离）
         ignoredCharacterNames: [], // 用户手动删掉过的自动角色名黑名单
+        autoRejectedNames: [],     // 语义门禁已确认非 NPC 的噪声词缓存（如书名/招式/动作词），免重复消耗探针
         ignoredFactIds: [],        // 用户手动删掉过的自动秘密 ID 黑名单
         initialBeliefs: {},
         manualOverrides: {},
@@ -128,6 +129,8 @@ export function migrateLedgerToV2(raw, chatId = 'default') {
         present: Boolean(c.present),
         initialPresent: c.initialPresent !== undefined ? Boolean(c.initialPresent) : Boolean(c.present),
         autoDiscovered: Boolean(c.autoDiscovered),
+        presenceVerified: c.presenceVerified !== undefined ? Boolean(c.presenceVerified) : !c.autoDiscovered,
+        lastActiveTurn: Number(c.lastActiveTurn || 0),
     }));
     const rawManualFacts = Array.isArray(raw.manualFacts)
         ? raw.manualFacts
@@ -135,6 +138,7 @@ export function migrateLedgerToV2(raw, chatId = 'default') {
     base.manualFacts = rawManualFacts.map((f) => normalizeFact(f));
     base.facts = structuredClone(base.manualFacts);
     base.ignoredCharacterNames = Array.isArray(raw.ignoredCharacterNames) ? raw.ignoredCharacterNames.map(String) : [];
+    base.autoRejectedNames = Array.isArray(raw.autoRejectedNames) ? raw.autoRejectedNames.map(String) : [];
     base.ignoredFactIds = Array.isArray(raw.ignoredFactIds) ? raw.ignoredFactIds.map(String) : [];
 
     const srcInitial = raw.schemaVersion >= 2 && raw.initialBeliefs ? raw.initialBeliefs : raw.beliefs || {};

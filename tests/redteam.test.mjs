@@ -1049,7 +1049,7 @@ test('Google 官方 API Key 绝不附带 Authorization: Bearer 防 401 + 智能�
     assert.equal(capturedHeaders[0]['x-goog-api-key'], 'AIzaSyTestFakeKey123');
     assert.equal('Authorization' in capturedHeaders[0], false);
 
-    // 2. 自建反代端点：同时附带 x-goog-api-key 与 Authorization: Bearer
+    // 2. 自定义兼容端点：同时附带 x-goog-api-key 与 Authorization: Bearer
     await client.decide({
         input: 'hi',
         questions: { q1: { type: 'noul', instructions: 't' } },
@@ -1352,7 +1352,10 @@ test('v0.3.0-1: 零手动录入——自动发现 NPC、自动捕获私密事件
         decideImpl: async ({ questions }) => {
             const answers = {};
             for (const [qId, spec] of Object.entries(questions)) {
-                if (qId.startsWith('ep_pres_')) {
+                if (qId.startsWith('ad_ent_')) {
+                    const isRealChar = spec.instructions.includes('玛莎') || spec.instructions.includes('蕾娜塔');
+                    answers[qId] = { noul: isRealChar ? 0.96 : 0.04, confidence: 0.96 };
+                } else if (qId.startsWith('ad_pres_') || qId.startsWith('ep_pres_')) {
                     const isMasha = spec.instructions.includes('玛莎');
                     answers[qId] = { noul: isMasha ? 0.05 : 0.96, confidence: 0.96 };
                 } else if (qId.startsWith('as_sec_')) {
@@ -1607,4 +1610,220 @@ test('v0.3.2-1: 回归测试——短<story>标题不吞正文 + 梦境首尾过
     const secProbes = buildAutoSecretProbes(framedLong.events);
     const hasMidSecret = Object.values(secProbes.probeMap).some((p) => p.text.includes('挡住护士视线掩护蕾娜塔'));
     assert.equal(hasMidSecret, true);
+});
+
+test('v0.4.0-1: 两阶段语义实体门禁 + 长局安全 LRU 换位 + Critic L3 Swipe 自动纠偏闭环 + 社区复杂标签剥离', async () => {
+    const {
+        proposeEntityCandidates,
+        buildAutoEntityVerificationProbes,
+        evaluateAutoEntityVerifications,
+        evaluateAutoSecretDetections,
+    } = await import('../core/auto-discovery.js');
+    const { extractNarrativeChannels } = await import('../core/context-framer.js');
+
+    // 1. 社区多预设标签剥离 + <parallel_world> 平行通道抽取 + 过滤纯装饰过渡标题行
+    const complexRaw = [
+        '<ta_plan>内部规划：角色其实知道秘密</ta_plan>',
+        '<erii_memo>作者备忘：下章反转</erii_memo>',
+        '<bbs_items>论坛小剧场水帖</bbs_items>',
+        '<ta_zh>阿米娅轻声说道：“先确认走廊有没有人。”</ta_zh>',
+        '<parallel_world>✿与此同时——\n南疆·东南群山高空。\n凯尔希独自销毁了加密档案，绝不让外人察觉。</parallel_world>',
+        '<branches>选项A / 选项B</branches>',
+    ].join('\n');
+    const parsed = extractNarrativeChannels(complexRaw);
+    assert.equal(parsed.mainText.includes('内部规划'), false);
+    assert.equal(parsed.mainText.includes('作者备忘'), false);
+    assert.equal(parsed.mainText.includes('论坛小剧场'), false);
+    assert.equal(parsed.mainText.includes('选项A'), false);
+    assert.equal(parsed.mainText.includes('阿米娅轻声说道'), true);
+    assert.equal(parsed.hasMeanwhile, true);
+    assert.equal(parsed.meanwhileText.includes('凯尔希独自销毁了加密档案'), true);
+    const mwEvents = segmentEvents(complexRaw, { speaker: 'Narrator', isUser: false }).filter((e) => e.scene === 'meanwhile');
+    assert.equal(mwEvents.some((e) => e.text.includes('与此同时')), false);
+    assert.equal(mwEvents.some((e) => e.text.includes('东南群山高空')), false);
+    assert.equal(mwEvents.some((e) => e.text.includes('凯尔希独自销毁了加密档案')), true);
+
+    // 2. 两阶段语义实体门禁：放行真 NPC、拒识作品标题并记忆不再复问 + 长局安全 LRU 换位
+    const cands = proposeEntityCandidates({
+        hostCharacterNames: ['奇幻世界志'],
+        chat: [{ is_user: false, name: '奇幻世界志', mes: '古月方源冷笑道：“休想套我的话。”' }],
+        existingCharacters: [],
+    });
+    const entProbes = buildAutoEntityVerificationProbes(cands);
+    const lruLedger = createEmptyBranchLedger('lru_test');
+    // 填满 10 个自动角色：c0 最老离场龙套（可淘汰）；c1 锁定（不可淘汰）；c2 唯一持密者（不可淘汰）；其余在场（不可淘汰）
+    lruLedger.facts = [{ id: 'f_sole', title: '独家秘密', publicLabel: '某事', truth: '秘密内容', clues: [] }];
+    for (let i = 0; i < 10; i++) {
+        lruLedger.characters.push({
+            id: `old_${i}`,
+            name: `角色${i}`,
+            aliases: [],
+            isPlayer: false,
+            present: i >= 3,
+            initialPresent: false,
+            autoDiscovered: true,
+            lastActiveTurn: i,
+        });
+    }
+    lruLedger.manualPresenceOverrides = { old_1: { present: false, locked: true } };
+    lruLedger.beliefs = { 'old_2::f_sole': { awareness: 'known', knowsTruth: true, maxClueLevel: -1 } };
+
+    const mockAnswers = {};
+    for (const [qId, info] of Object.entries(entProbes.probeMap)) {
+        if (info.kind === 'auto_entity_verify') {
+            mockAnswers[qId] = { noul: info.name === '古月方源' ? 0.97 : 0.03, confidence: 0.97 };
+        } else {
+            mockAnswers[qId] = { noul: info.name === '古月方源' ? 0.92 : 0.05, confidence: 0.92 };
+        }
+    }
+    const evRes = evaluateAutoEntityVerifications({
+        answers: mockAnswers,
+        probeMap: entProbes.probeMap,
+        ledger: lruLedger,
+        currentTurnIndex: 25,
+        maxAutoCharacters: 10,
+    });
+    assert.equal(evRes.approvedCharacters.some((c) => c.name === '古月方源'), true);
+    assert.equal(evRes.rejectedNames.includes('奇幻世界志'), true);
+    assert.deepEqual(evRes.evictedCharIds, ['old_0']);
+
+    // 已被拒识的词下次不会再被 propose 出来
+    const secondCands = proposeEntityCandidates({
+        hostCharacterNames: ['奇幻世界志'],
+        chat: [{ is_user: false, name: '奇幻世界志', mes: '风吹过走廊。' }],
+        existingCharacters: [],
+        rejectedNames: evRes.rejectedNames,
+    });
+    assert.equal(secondCands.some((c) => c.name === '奇幻世界志'), false);
+
+    // 3. 自动秘密标题剥离前导时间状语
+    const secDet = evaluateAutoSecretDetections({
+        answers: { as_sec_E01: { noul: 0.94 } },
+        probeMap: {
+            as_sec_E01: {
+                kind: 'auto_secret_main',
+                eventId: 'E01',
+                text: '就在红漆木门弹开的同一刹那，她悄悄挡住护士视线掩护蕾娜塔溜走。',
+                scene: 'main',
+            },
+        },
+        ledger: createEmptyBranchLedger('title_test'),
+        sceneSummary: { realityLayer: 'main_reality', realityAccepted: true },
+    });
+    assert.equal(secDet.addedFacts.length, 1);
+    assert.equal(secDet.addedFacts[0].title.includes('就在红漆木门弹开的同一刹那'), false);
+    assert.equal(secDet.addedFacts[0].title.includes('悄悄挡住护士视线'), true);
+
+    // 4. Critic L3 抓包 -> Toast 通知 + Swipe 重生成自动注入脱敏 <SWIPE_CORRECTION_GUARD>（绝不泄露真相！）-> 合规后清除
+    const ttStore = createMockTTStore();
+    const notifications = [];
+    const u1 = { is_user: true, name: 'Player', mes: '大厅里一片安静。', swipe_id: 0 };
+    const aiLeak = { is_user: false, name: 'Narrator', mes: '卫兵冷笑道：“公爵亲手用毒酒毒死了国王！”', swipe_id: 0 };
+    const aiFixed = { is_user: false, name: 'Narrator', mes: '卫兵只是安静地守在门口，对宫廷传闻一无所知。', swipe_id: 1 };
+    let curChat = [u1, aiLeak];
+    const prompts = [];
+    const { runtime } = makeRuntimeHarness({
+        ttStore,
+        initialChatId: 'chat_swipe_corr',
+        initialChat: curChat,
+        decideImpl: async ({ questions, input }) => {
+            const answers = {};
+            const isFixedReply = String(input || '').includes('安静地守在门口');
+            for (const [qId, spec] of Object.entries(questions)) {
+                if (qId === 'cr_lk_guard_secret_duke_poison') {
+                    answers[qId] = { noul: isFixedReply ? 0.02 : 0.98, confidence: 0.98 };
+                } else if (qId.startsWith('cr_seq_')) {
+                    answers[qId] = { choice: 'no_authorized_reveal', confidence: 0.95 };
+                } else if (qId.startsWith('cr_')) {
+                    answers[qId] = { noul: 0.02, confidence: 0.98 };
+                } else if (qId === 'sc_reality') {
+                    answers[qId] = { choice: 'main_reality', probabilities: { main_reality: 0.97, flashback: 0.03 }, confidence: 0.97 };
+                } else if (qId.endsWith('_now_real')) {
+                    answers[qId] = { noul: 0.95, confidence: 0.95 };
+                } else if (qId.endsWith('_nonreal_chk')) {
+                    answers[qId] = { noul: 0.05, confidence: 0.95 };
+                } else if (spec.type === 'choice') {
+                    answers[qId] = { choice: Object.keys(spec.criteria)[0], confidence: 0.9 };
+                } else if (spec.type === 'score') {
+                    answers[qId] = { score: 1, probabilities: [0.1, 0.8, 0.1, 0, 0], confidence: 0.9 };
+                } else {
+                    answers[qId] = { noul: 0.1, confidence: 0.9 };
+                }
+            }
+            return { ok: true, answers, latencyMs: 10 };
+        },
+    });
+    // 注入自定义 host 捕获提示与 Prompt（重建一个带 notifyUser 的 runtime 验证）
+    const rtWithNotify = createVeilRuntime({
+        store: createVeilStore({ win: {}, ttStore }),
+        client: createDecisionsClient({
+            fetch: async (_url, init) => {
+                const body = JSON.parse(init.body);
+                const answers = {};
+                const txt = JSON.stringify(body.input || '');
+                const isFixedReply = txt.includes('安静地守在门口');
+                for (const [qId, spec] of Object.entries(body.questions || {})) {
+                    if (qId === 'cr_lk_guard_secret_duke_poison') {
+                        answers[qId] = { noul: isFixedReply ? 0.02 : 0.98, confidence: 0.98 };
+                    } else if (qId.startsWith('cr_seq_')) {
+                        answers[qId] = { choice: 'no_authorized_reveal', confidence: 0.95 };
+                    } else if (qId.startsWith('cr_')) {
+                        answers[qId] = { noul: 0.02, confidence: 0.98 };
+                    } else if (qId === 'sc_reality') {
+                        answers[qId] = { choice: 'main_reality', probabilities: { main_reality: 0.97, flashback: 0.03 }, confidence: 0.97 };
+                    } else if (qId.endsWith('_now_real')) {
+                        answers[qId] = { noul: 0.95, confidence: 0.95 };
+                    } else if (qId.endsWith('_nonreal_chk')) {
+                        answers[qId] = { noul: 0.05, confidence: 0.95 };
+                    } else if (spec.type === 'choice') {
+                        answers[qId] = { choice: Object.keys(spec.criteria)[0], confidence: 0.9 };
+                    } else if (spec.type === 'score') {
+                        answers[qId] = { score: 1, probabilities: [0.1, 0.8, 0.1, 0, 0], confidence: 0.9 };
+                    } else {
+                        answers[qId] = { noul: 0.1, confidence: 0.9 };
+                    }
+                }
+                return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            },
+        }),
+        bus: createSemanticBus({}),
+        host: {
+            getChatId: () => 'chat_swipe_corr2',
+            getChatArray: () => curChat,
+            setExtensionPrompt: (k, text) => prompts.push({ k, text }),
+            notifyUser: (level, msg) => notifications.push({ level, msg }),
+            loadWorldInfoEntries: async () => ({ available: false, entries: [], worlds: [] }),
+        },
+    });
+    void runtime;
+    await rtWithNotify.controller.updateSettings(
+        { enabled: true, endpoint: 'https://gw.test/v1beta/decisions', proxyMode: 'direct', enableAutoDiscovery: false },
+        'test-key',
+    );
+    await rtWithNotify.loadLedgerForChat('chat_swipe_corr2');
+    const demo = createDemoMysteryPreset('chat_swipe_corr2');
+    demo.characters.find((c) => c.id === 'guard').present = true;
+    await rtWithNotify.controller.importLedgerJson(JSON.stringify(demo));
+
+    // A) AI 越权泄密 -> 触发 L3 + Toast 通知
+    const postBad = await rtWithNotify.handlePostGeneration([u1, aiLeak]);
+    assert.equal(postBad.critic.overallLevel, 'L3');
+    assert.equal(notifications.length, 1);
+
+    // B) 用户点 Swipe 重新生成 -> 自动注入脱敏 <SWIPE_CORRECTION_GUARD>，严禁包含真相文本“毒酒”！
+    curChat = [u1];
+    await rtWithNotify.handlePreGeneration([u1]);
+    const swipePrompt = [...prompts].reverse().find((p) => p.k === 'veil_epistemic_projection')?.text || '';
+    assert.equal(swipePrompt.includes('<SWIPE_CORRECTION_GUARD>'), true);
+    assert.equal(swipePrompt.includes('卫兵'), true);
+    assert.equal(swipePrompt.includes('国王暴毙一事'), true);
+    assert.equal(swipePrompt.includes('毒死了国王'), false);
+
+    // C) 刷出合规回复通过 Critic (L0) -> 再次 preGen 时旧纠偏自动消失！
+    curChat = [u1, aiFixed];
+    const postGood = await rtWithNotify.handlePostGeneration([u1, aiFixed]);
+    assert.equal(postGood.critic.overallLevel, 'L0');
+    await rtWithNotify.handlePreGeneration([u1]);
+    const afterPrompt = [...prompts].reverse().find((p) => p.k === 'veil_epistemic_projection')?.text || '';
+    assert.equal(afterPrompt.includes('<SWIPE_CORRECTION_GUARD>'), false);
 });

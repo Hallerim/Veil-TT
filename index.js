@@ -118,6 +118,19 @@ const runtime = createVeilRuntime({
         setExtensionPrompt: setHostExtensionPrompt,
         emitWorldInfoExtra: emitHostWorldInfoExtra,
         onStateChange: () => ui?.refresh?.(),
+        notifyUser: (level, message) => {
+            try {
+                const toast = globalThis?.toastr;
+                if (!toast) return;
+                if (level === 'warning' && typeof toast.warning === 'function') {
+                    toast.warning(String(message || ''), 'Veil 反全知提醒', { timeOut: 6000 });
+                } else if (typeof toast.info === 'function') {
+                    toast.info(String(message || ''), 'Veil', { timeOut: 4000 });
+                }
+            } catch {
+                // ignore
+            }
+        },
     },
 });
 
@@ -261,7 +274,7 @@ async function initOnce() {
     }
 
     ui.refresh();
-    console.info('[Veil-TT] Initialized successfully (v0.3.2).');
+    console.info('[Veil-TT] Initialized successfully (v0.4.0).');
 }
 
 function disposeVeil() {

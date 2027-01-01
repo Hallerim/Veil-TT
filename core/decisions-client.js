@@ -267,7 +267,7 @@ export function createDecisionsClient(options = {}) {
         if (apiKey) {
             remoteHeaders['x-goog-api-key'] = apiKey;
             // Google 官方接口收到 Authorization: Bearer AIza... 会误判为 OAuth2 Token 并直接 401；
-            // 仅在非 Google 官方域（自定义反代/中转网关）才附带 Bearer 头以兼容网关鉴权。
+            // 仅在非 Google 官方域（自定义 API 端点）才附带 Bearer 头以兼容标准鉴权。
             const officialGoogle = isOfficialGoogleEndpoint(endpoint);
             if (!officialGoogle && !remoteHeaders.Authorization && !remoteHeaders.authorization) {
                 remoteHeaders.Authorization = `Bearer ${apiKey}`;
@@ -383,7 +383,7 @@ export function createDecisionsClient(options = {}) {
         const selectedModel = String(modelOverride || settings?.model || 'gemini-decision-1').trim() || 'gemini-decision-1';
         const customHeaders = parseCustomHeaders(settings?.customHeadersJson);
         const timeoutMs = Math.max(1500, Number(settings?.timeoutMs) || 12000);
-        // 反代/中转网关偶发慢节点超时时自动换次重试（仅在长超时 >= 6000ms 且未主动取消时触发）
+        // 远端偶发慢节点超时时自动重试一次（仅在长超时 >= 6000ms 且未主动取消时触发）
         const maxTimeoutRetries = timeoutMs >= 6000 ? 1 : 0;
 
         const payload = {

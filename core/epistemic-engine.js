@@ -465,11 +465,15 @@ export function buildEpistemicProjection(ledger, options = {}) {
         ambientLines.push(`【现实层级边界】当前片段属于 ${ambient.realityLayer}（非当下现实公开事件），在场角色不可将其当作此刻现场发生之事直接反应。`);
     }
 
+    const swipeCorrectionRules = Array.isArray(options.swipeCorrectionRules)
+        ? options.swipeCorrectionRules.map((r) => sanitizeProjectionText(r)).filter(Boolean)
+        : [];
+
     const focusChars = options.povCharacterId
         ? characters.filter((c) => c.id === options.povCharacterId)
         : characters.filter((c) => c.present);
 
-    if (focusChars.length === 0 && ambientLines.length === 0) {
+    if (focusChars.length === 0 && ambientLines.length === 0 && swipeCorrectionRules.length === 0) {
         return {
             text: '',
             includedCharacters: [],
@@ -500,6 +504,12 @@ export function buildEpistemicProjection(ledger, options = {}) {
                 sections.push(`【${safeName} 当前认知边界】\n  - 仅凭眼前所见所闻做出反应，不掌握任何未公开内幕。`);
             }
         }
+    }
+
+    if (swipeCorrectionRules.length > 0) {
+        sections.push(
+            `<SWIPE_CORRECTION_GUARD>\n本次为重新生成，请务必避免上一版回复中的越权错误：\n${swipeCorrectionRules.map((r) => `  - ${r}`).join('\n')}\n</SWIPE_CORRECTION_GUARD>`,
+        );
     }
 
     if (sections.length === 0 && ambientLines.length === 0) {

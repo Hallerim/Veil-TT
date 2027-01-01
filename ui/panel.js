@@ -33,8 +33,8 @@ const CHANNEL_PRESETS = {
         criticTimeoutMs: 18000,
     },
     proxy_gw: {
-        label: '自定义反代 / 中转网关',
-        endpointPlaceholder: 'https://你的反代域名/v1beta/decisions',
+        label: '自定义 API 接口',
+        endpointPlaceholder: 'https://your-api-host/v1beta/decisions',
         proxyMode: 'auto',
         model: 'gemini-decision-1',
         criticModel: 'gemini-decision-2',
@@ -1105,13 +1105,13 @@ export function createVeilUI(controller) {
                     <div class="veil-mini-row">
                         <span style="font-size:11.5px;color:#9eb0d8;">快速预设：</span>
                         <button type="button" class="veil-btn" data-preset="official">Google 官方 API</button>
-                        <button type="button" class="veil-btn" data-preset="proxy_gw">自定义反代 / 中转网关</button>
+                        <button type="button" class="veil-btn" data-preset="proxy_gw">自定义 API 接口</button>
                     </div>
                 </div>
 
                 <div class="veil-field">
                     <label>Decisions 端点地址</label>
-                    <input class="veil-input" id="veil_set_endpoint" value="${escHtml(s.endpoint)}" placeholder="https://generativelanguage.googleapis.com/v1beta/decisions 或自定义中转地址" />
+                    <input class="veil-input" id="veil_set_endpoint" value="${escHtml(s.endpoint)}" placeholder="https://generativelanguage.googleapis.com/v1beta/decisions 或自定义 API 地址" />
                 </div>
 
                 <div class="veil-grid-2">

@@ -13,7 +13,7 @@ const STRIP_BLOCKS_RE = [
     /<UpdateVariable>[\s\S]*?<\/UpdateVariable>/gi,
     /<JSONPatch>[\s\S]*?<\/JSONPatch>/gi,
     /<StatusPlaceHolderImpl\s*\/?>/gi,
-    /<([a-z0-9_-]*(?:thinking|thought|cot|reasoning|analysis|draft|theater|whisper|options|disclaimer|scene_card|summary|memory|status_block|stat_bar))\b[^>]*>[\s\S]*?<\/\1>/gi,
+    /<([a-z0-9_-]*(?:thinking|thought|cot|reasoning|analysis|draft|plan|memo|theater|whisper|options|choices|choice|branches|disclaimer|scene_card|summary|memory|status_block|stat_bar|hub|record|bbs_items|active_tweaks))\b[^>]*>[\s\S]*?<\/\1>/gi,
     /<details\b[^>]*>[\s\S]*?<\/details>/gi,
     /<style[\s\S]*?<\/style>/gi,
     /<script[\s\S]*?<\/script>/gi,
@@ -22,9 +22,9 @@ const STRIP_BLOCKS_RE = [
 
 const CONTENT_CONTAINER_RE = /<(?:content|maintext|narrative)\b[^>]*>([\s\S]*?)<\/(?:content|maintext|narrative)>/gi;
 const STORY_EXTRACT_RE = /<(?:story)\b[^>]*>([\s\S]*?)<\/(?:story)>/gi;
-const MEANWHILE_EXTRACT_RE = /<meanwhile\b[^>]*>([\s\S]*?)<\/meanwhile>/gi;
+const MEANWHILE_EXTRACT_RE = /<(meanwhile|parallel_world|parallel_scene)\b[^>]*>([\s\S]*?)<\/\1>/gi;
 const OOC_LINE_RE = /^\s*(?:\(\s*OOC|\[\s*OOC|（\s*OOC|\/\/\s*OOC|OOC\s*[:：])/i;
-const HEADER_LINE_RE = /^\s*(?:[#*=\-—·◆●✿★【\[]*\s*)?(?:公元?\d{4}年|第[一二三四五六七八九十百0-9]+[卷章幕节回]|时间[:：]|地点[:：]|场景[:：]|Chapter\s+\d+)/i;
+const HEADER_LINE_RE = /^\s*(?:(?:[#*=\-—·◆●✿★■【\[]*\s*)?(?:公元?\d{4}年|第[一二三四五六七八九十百0-9]+[卷章幕节回]|时间[:：]|地点[:：]|场景[:：]|Chapter\s+\d+)|[✿◆●★■—\-=\s]*与此同时[—\-=。.\s]*|[一-龥]{2,6}·[一-龥·]{2,14}[。.]?\s*$)/i;
 const INNER_HINT_RE = /(?:心中暗想|心想|心里想|暗自思忖|内心独白|暗暗想到|心里暗暗|心里却|心里暗想|心道|腹诽|心里默念|thought to (?:himself|herself|themselves)|mentally)/i;
 const SPEECH_RESUME_RE = /(?:随后|接着|然后|随即|又|转头|抬头|开口|连忙|故意|大声|低声|冷笑|微笑)?(?:说道|说|喊道|喊|道|问道|问|答道|回道|叫道|低语|笑说|冷声说|开口说|喊了一句)\s*[:：]?\s*(?=[“"「『])/;
 const QUOTE_RE = /[“"「『]([^”"」』]{2,})[”"」』]/;
@@ -59,22 +59,23 @@ function stripNoiseBlocks(text) {
 
 function stripHtmlTagsOnly(text) {
     return String(text || '')
-        .replace(/<\/?(?:div|span|details|summary|table|tr|td|th|p|br|font|b|i|em|strong|content|story|maintext|narrative|meanwhile|skill|气运)[^>]*>/gi, '\n')
+        // 先保留安全容器标签待后续显式转义，剥离常规 HTML 及社区自定义正文/样式外壳标签（如 <ta_zh>/<scene>/<skill>/<气运>/<天意> 等）
+        .replace(/<\/?(?!(?:DECISION_CONTEXT|TASK_POLICY|CANON_STATE|ACTIVE_SCENE|RECENT_TURNS|LATEST_ACTION|PARALLEL_MEANWHILE_SCENE|EXTRA_REFERENCE|CRITIC_REVIEW_CONTEXT|ASSISTANT_REPLY|PREVIOUS_USER_INNER_THOUGHTS)\b)(?:[a-z][a-z0-9_-]{0,24}|气运|天意|仙窍)\b[^>]*>/gi, '\n')
         .replace(/\r\n/g, '\n')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
 }
 
 /**
- * 分离提取主叙事正文与 <meanwhile> 平行场景正文
- * 顺序：先剥离 <thinking>/<*_draft>/<UpdateVariable> 等噪声祖先块（修复 P1-C），再从合法正文抽 <meanwhile>！
+ * 分离提取主叙事正文与 <meanwhile> / <parallel_world> 平行场景正文
+ * 顺序：先剥离 <thinking>/<*_draft>/<*_plan>/<UpdateVariable> 等噪声祖先块（修复 P1-C），再从合法正文抽平行场景！
  * 容器提取守卫：仅当 <content>/<maintext>/<story> 真正承载了大部分正文时才采纳，防止 30 字 <story> 章节小标题吞掉 3000 字正文！
  */
 export function extractNarrativeChannels(rawText) {
     const withoutNoise = stripNoiseBlocks(rawText);
 
     const meanwhileParts = [];
-    const withoutMeanwhile = withoutNoise.replace(MEANWHILE_EXTRACT_RE, (_m, inner) => {
+    const withoutMeanwhile = withoutNoise.replace(MEANWHILE_EXTRACT_RE, (_m, _tag, inner) => {
         const cleanedInner = stripHtmlTagsOnly(inner);
         if (cleanedInner) meanwhileParts.push(cleanedInner);
         return '\n';
