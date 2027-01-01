@@ -1,9 +1,9 @@
-# Veil-TT (v0.8.0)
+# Veil-TT (v0.9.0)
 
 兼容 **TauriTavern（TT 酒馆）**、**原版 SillyTavern** 与 **咕咕酒馆（GuGu Universe）** 的**全自动反全知**防读心、防剧透扩展，基于 Google **Gemini Decisions API**（支持 `gemini-decision-1` 与 `gemini-decision-2`）。
 
 ## 主要功能
-1. **开箱即自动反全知（支持 MVU 角色/外号/空间联动）**：默认开启自动发现，无需手动填表——自动读取 MVU 角色名录、外号/马甲、主角与 NPC 实时所在地点（无 MVU 卡则走「本地粗召回 + 决策模型语义核验」），支持 48 人大账本热路径动态聚焦、外号分身自动合并与智能秘密生命周期管理（近重复去重 + 优先淘汰已公开旧事），随 Swipe / 删除 / 编辑无损回滚。
+1. **开箱即自动反全知（MVU + 柏宝书 + 主流数据库四源联动）**：默认开启自动发现，无需手动填表——自动只读联动 **MVU 变量**、**柏宝书（ST-BaiBai-Book）**、**龙血玄黄 / ACU 数据库（AutoCardUpdaterAPI）** 与 **记忆增强表格（st-memory-enhancement）**，提取角色全名、外号/马甲、主角与 NPC 实时所在地点（严格白名单不读内心/秘密/好感列），支持 48 人大账本热路径动态聚焦、外号分身自动合并与智能秘密生命周期管理，随 Swipe / 删除 / 编辑无损回滚。
 2. **防读心与 Swipe 自动纠偏闭环**：AI 回复完成后自动检查越权泄密、偷听玩家内心独白与平行场景串台；抓到严重越权时发出轻量提示，并在你点击刷卡（Swipe）重生成时自动注入脱敏纠偏约束，压制重复穿帮。
 3. **三端自适应存储与网络路由**：
    - **TauriTavern**：使用原生扩展存储与 `/proxy/` 通道；
@@ -34,7 +34,7 @@ node --test tests/engine.test.mjs tests/redteam.test.mjs
 ```
 
 ## 致谢与独立声明
-- 感谢 **SillyTavern**、**TauriTavern**、**GuGu Universe（咕咕酒馆）**、**TavernHelper / MVU** 社区生态提供的扩展挂载与变量规范，以及 **Google Gemini Decisions API** 提供的语义判别能力。
+- 感谢 **SillyTavern**、**TauriTavern**、**GuGu Universe（咕咕酒馆）**、**TavernHelper / MVU**、**ST-BaiBai-Book（柏宝书）**、**AutoCardUpdaterAPI（ACU/数据库生态）** 与 **st-memory-enhancement（记忆增强表格）** 社区生态提供的公开扩展与只读数据接口，以及 **Google Gemini Decisions API** 提供的语义判别能力。
 - 本项目为独立原创的第三方社区扩展，仅在运行时通过公开接口与上述宿主及服务进行互操作，不包含第三方项目源码，亦与上述项目、社区及 Google 无官方隶属关系；相关名称与商标归各自所有者所有。
 
 ## 开源协议

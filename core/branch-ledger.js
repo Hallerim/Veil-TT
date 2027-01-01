@@ -259,6 +259,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
                 if (!f?.id || ignoredFactSet.has(f.id)) continue;
                 const nf = normalizeFact(f);
                 nf.autoDiscovered = true;
+                nf.covert = Boolean(f.covert);
                 nf.originNodeKey = f.originNodeKey || '';
                 nf.originScene = f.originScene || 'main';
                 if (!activeFactsMap.has(nf.id)) autoFactOrder.push(nf.id);
@@ -404,6 +405,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
                     if (!rawF?.id || ignoredFactSet.has(rawF.id)) continue;
                     const nf = normalizeFact(rawF);
                     nf.autoDiscovered = true;
+                    nf.covert = Boolean(rawF.covert);
                     nf.originNodeKey = rawF.originNodeKey || delta.nodeKey;
                     nf.originScene = rawF.originScene || 'main';
                     if (!activeFactsMap.has(nf.id)) {

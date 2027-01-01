@@ -650,6 +650,7 @@ export function createVeilUI(controller) {
                     <h4>运行状态</h4>
                     <div style="line-height:1.8;font-size:12.5px;">
                         主模型 / 精审模型: <code>${escHtml(state.settings.model)}</code> / <code>${escHtml(state.settings.criticModel || '跟随主模型')}</code><br/>
+                        名录联动来源: <b>${escHtml(Array.isArray(state.linkedSources) && state.linkedSources.length ? state.linkedSources.join(' · ') : '纯剧情自动发现')}</b><br/>
                         成功 / 超时 / 过滤 / 取消: <b>${m.successCalls || 0}</b> / <b>${m.timeoutCalls || 0}</b> / <b>${m.blockedCalls || 0}</b> / <b>${m.abortedCalls || 0}</b><br/>
                         最近延迟 / 输入 Token: <b>${m.lastLatencyMs || 0} ms</b> / <b>${m.lastInputTokens || 0}</b><br/>
                         最近异常: <span style="color:#ff9aa8;">${escHtml(state.lastError || '无')}</span>

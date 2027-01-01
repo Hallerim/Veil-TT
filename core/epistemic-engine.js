@@ -232,8 +232,12 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
             mvuLocByCharName.get(String(ch.name || '').trim().toLowerCase()) ||
             (ch.aliases || []).map((a) => mvuLocByCharName.get(String(a || '').trim().toLowerCase())).find(Boolean) ||
             '';
+        const spatialSourceLabel =
+            Array.isArray(options.mvuDirectory?.sourceLabels) && options.mvuDirectory.sourceLabels.length > 0
+                ? options.mvuDirectory.sourceLabels.join('/')
+                : 'MVU';
         const mvuSpatialHint = mvuCharLoc
-            ? `【MVU空间参考：${mvuCurLoc ? `主角在「${mvuCurLoc}」，` : ''}该角色在「${mvuCharLoc}」】`
+            ? `【${spatialSourceLabel}空间参考：${mvuCurLoc ? `主角在「${mvuCurLoc}」，` : ''}该角色在「${mvuCharLoc}」】`
             : '';
         const isUnverifiedAuto = Boolean(ch.autoDiscovered && ch.presenceVerified === false);
         const prevStateHint = isUnverifiedAuto

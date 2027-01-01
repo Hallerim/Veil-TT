@@ -18,11 +18,11 @@ import { DEFAULT_SETTINGS, getHostPlatformLabel, getOriginSafe, sanitizeStoreKey
 import {
     buildDecisionContext,
     cleanMessageText,
-    extractMvuCharacterDirectory,
     extractMvuSnapshot,
     extractNarrativeChannels,
     segmentEvents,
 } from './context-framer.js';
+import { extractExternalCharacterDirectory } from './external-roster.js';
 import { buildCoreSceneProbes, computeRequestFingerprint, summarizeCoreSceneAnswers } from './probe-engine.js';
 import {
     buildAutoEntityVerificationProbes,
@@ -76,7 +76,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     const loadWiEntriesFn = host.loadWorldInfoEntries || ((opts) => loadNativeWorldInfoEntries(globalThis, opts));
     const loadSingleWorldFn = host.loadSingleWorldEntries || ((name) => loadSingleWorldEntries(name, globalThis));
     const extractMvuFn = host.extractMvuSnapshot || ((chat) => extractMvuSnapshot(globalThis, chat));
-    const extractMvuDirFn = host.extractMvuCharacterDirectory || ((chat) => extractMvuCharacterDirectory(globalThis, chat));
+    const extractMvuDirFn =
+        host.extractExternalCharacterDirectory ||
+        host.extractMvuCharacterDirectory ||
+        ((chat) => extractExternalCharacterDirectory(globalThis, chat, { playerName: getPlayerName() }));
     const onStateChange = host.onStateChange || (() => {});
     const notifyUser = host.notifyUser || (() => {});
 
@@ -111,6 +114,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     let lastWiAudit = null;
     let lastWiEvaluations = [];
     let lastUserEvents = [];
+    let lastLinkedSources = [];
     let lastError = '';
     // Critic 抓到 L3 越权后的脱敏 Swipe 自动纠偏缓存：{ chatId, parentChainKey, rules: string[], createdAt }
     let pendingSwipeCorrection = null;
@@ -615,6 +619,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         lastProjectionSwipeRules = [];
         lastWiEvaluations = [];
         lastUserEvents = [];
+        lastLinkedSources = [];
         decisionCache.clear();
         wiProcessedNodes.clear();
         for (const k of Object.keys(wiHysteresis)) delete wiHysteresis[k];
@@ -817,6 +822,11 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 Boolean(workLedger.processedKeys?.[latestNodeKey]);
 
             const mvuDir = extractMvuDirFn(chatArr);
+            lastLinkedSources = Array.isArray(mvuDir?.sourceLabels)
+                ? mvuDir.sourceLabels
+                : mvuDir?.available
+                  ? ['MVU']
+                  : [];
             const aliasMergedPre = syncMvuAliasesIntoLedger(workLedger, mvuDir);
             const mvuSnap = enrichMvuSnapshotWithLocations(extractMvuFn(chatArr), mvuDir, workLedger.characters);
             const framed = buildDecisionContext({
@@ -1308,6 +1318,11 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 // 2) 执行 AI 正文合法秘密传播入账（含 R27 来源归因 + MVU 空间位置与外号同步）
                 if (needIngest) {
                     const aiMvuDir = extractMvuDirFn(chatArr);
+                    lastLinkedSources = Array.isArray(aiMvuDir?.sourceLabels)
+                        ? aiMvuDir.sourceLabels
+                        : aiMvuDir?.available
+                          ? ['MVU']
+                          : [];
                     const aliasMergedPost = syncMvuAliasesIntoLedger(workLedger, aiMvuDir);
                     const aiMvuSnap = enrichMvuSnapshotWithLocations(extractMvuFn(chatArr), aiMvuDir, ledgerBefore.characters);
                     const framedAi = buildDecisionContext({
@@ -1524,6 +1539,19 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
     const controller = {
         getState() {
+            let liveSources = lastLinkedSources;
+            if (!liveSources || liveSources.length === 0) {
+                try {
+                    const probeDir = extractMvuDirFn(getChatArray());
+                    if (Array.isArray(probeDir?.sourceLabels) && probeDir.sourceLabels.length > 0) {
+                        liveSources = probeDir.sourceLabels;
+                    } else if (probeDir?.available) {
+                        liveSources = ['MVU'];
+                    }
+                } catch {
+                    // ignore
+                }
+            }
             return {
                 settings,
                 hasApiKey: Boolean(secretApiKeys && secretApiKeys.trim()),
@@ -1537,6 +1565,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 lastCritic,
                 lastWiAudit,
                 lastWiEvaluations,
+                linkedSources: liveSources,
                 loadedWiEntries: loadedWiChatId === currentChatId ? loadedWiEntries : [],
                 loadedWiWorlds: loadedWiChatId === currentChatId ? [...loadedWiByWorld.keys()] : [],
                 availableWiWorlds,

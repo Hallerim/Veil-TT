@@ -212,7 +212,8 @@ export function proposeEntityCandidates({
             const atCurrentLocation = mc.presentHint === true && !mc.archived;
 
             if (mentionedInRecent || atCurrentLocation) {
-                const boost = atCurrentLocation && mentionedInRecent ? 28 : atCurrentLocation ? 24 : 20;
+                const importanceBonus = mc.important ? 4 : 0;
+                const boost = (atCurrentLocation && mentionedInRecent ? 28 : atCurrentLocation ? 24 : 20) + importanceBonus;
                 candidateScores.set(clean, (candidateScores.get(clean) || 0) + boost);
                 mvuMetaByName.set(clean, {
                     aliases: Array.isArray(mc.aliases) ? mc.aliases : [],
@@ -371,7 +372,7 @@ export function buildAutoEntityVerificationProbes(candidates = [], options = {})
         const entQId = `ad_ent_${hashSuffix}`;
         const presQId = `ad_pres_${hashSuffix}`;
         const aliasHint = cand.aliases?.length ? `（别名：${cand.aliases.join('、')}）` : '';
-        const locHint = cand.mvuLocation ? `【MVU记录该角色所在地点：${cand.mvuLocation}】` : '';
+        const locHint = cand.mvuLocation ? `【外部名录记录该角色所在地点：${cand.mvuLocation}】` : '';
 
         if (cand.verifiedByMvu) {
             // MVU 角色名录已确认是真人物：省掉 ad_ent_* 验真题，直接用 ad_pres_* 确认此刻物理在场！

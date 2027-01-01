@@ -2426,3 +2426,174 @@ test('v0.8.0-1: 原生世界书换词防泄密隔离盾 + 自动秘密近重复�
     assert.equal(covertDet.addedFacts[0].covert, true);
     assert.equal(Object.keys(covertDet.beliefUpdates).length, 0, '趁人转身偷藏动作绝不误授给在场的楚子航');
 });
+
+test('v0.9.0-1: 柏宝书 + ACU/龙血玄黄数据库 + 记忆增强表格 + MVU 四源权威人物名录聚合与白名单防泄密', async () => {
+    const {
+        extractBaiBaiBookDirectory,
+        extractAcuDatabaseDirectory,
+        extractMemoryTableDirectory,
+        extractExternalCharacterDirectory,
+    } = await import('../core/external-roster.js');
+    const { proposeEntityCandidates, buildAutoEntityVerificationProbes } = await import('../core/auto-discovery.js');
+
+    // 1. 构造模拟宿主：同时挂载 柏宝书 + ACU 数据库 + 记忆增强表格
+    const mockWin = {
+        STBaiBaiBook: {
+            getSnapshot: () => ({
+                state: { location: '青瓦茶楼二楼', locationPath: ['京城', '青瓦茶楼二楼'] },
+                npcs: [
+                    {
+                        id: 'npc_1',
+                        name: '苏晚晴',
+                        follow: true,
+                        important: true,
+                        location: '',
+                        affinityInner: -2,
+                        affinityNote: '暗中计划刺杀主角的绝密内心想法',
+                    },
+                    {
+                        id: 'npc_2',
+                        name: '林玄',
+                        follow: false,
+                        location: '城北铁匠铺',
+                        affinityNote: '隐藏身份为前朝密探',
+                    },
+                ],
+                lifeDetails: [{ subject: '苏晚晴', text: '绝密生活隐私不可泄露' }],
+            }),
+        },
+        AutoCardUpdaterAPI: {
+            exportTableAsJson: () => ({
+                mate: { type: 'chatSheets', version: 1 },
+                sheet_0: {
+                    name: '时空与全局表',
+                    content: [
+                        [null, '当前时间', '当前地点'],
+                        [null, '寅时三刻', '青瓦茶楼二楼'],
+                    ],
+                },
+                sheet_1: {
+                    name: '重要人物表',
+                    content: [
+                        [null, '姓名', '外号/称呼', '所在地点', '在场', '身份', '隐藏秘密'],
+                        [null, '顾长风', '主角本人', '青瓦茶楼二楼', '是', '主角', '主角底牌'],
+                        [null, '苏晚晴（青鸾）', '晚晴姑娘', '青瓦茶楼二楼', '在场', '同行者', '暗杀计划绝密内容'],
+                        [null, '古月方源', '大爱仙尊、柳贯一', '青茅山客栈', '不在场', '散修', '春秋蝉绝密'],
+                    ],
+                },
+                sheet_2: {
+                    name: '物品背包表',
+                    content: [
+                        [null, '名称', '数量', '描述'],
+                        [null, '青铜长剑', '1', '一把古剑'],
+                    ],
+                },
+            }),
+        },
+        stMemoryEnhancement: {
+            ext_getAllTables: () => [
+                {
+                    name: '角色信息表',
+                    data: [
+                        ['角色名', '别名', '当前位置', '状态', '内心想法'],
+                        ['林玄', '玄铁掌柜', '城北铁匠铺', '离场', '其实早已背叛'],
+                        ['沈千帆', '千帆道长', '青瓦茶楼二楼', '随行', '不可告人的密谋'],
+                    ],
+                },
+            ],
+        },
+    };
+
+    // 单独验证 柏宝书（含严格防反向剧透检查）
+    const bbDir = extractBaiBaiBookDirectory(mockWin, { playerName: '顾长风' });
+    assert.equal(bbDir.available, true);
+    assert.equal(bbDir.currentLocation, '青瓦茶楼二楼');
+    const bbSu = bbDir.characters.find((c) => c.name === '苏晚晴');
+    const bbLin = bbDir.characters.find((c) => c.name === '林玄');
+    assert.equal(bbSu.presentHint, true);
+    assert.equal(bbSu.important, true);
+    assert.equal(bbLin.presentHint, false);
+    assert.equal(JSON.stringify(bbDir).includes('刺杀'), false, '柏宝书严禁读取内心好感备注！');
+    assert.equal(JSON.stringify(bbDir).includes('生活隐私'), false, '柏宝书严禁读取生活档案！');
+
+    // 单独验证 ACU 数据库（排除物品表、排除主角、拆括号别名、不读隐藏秘密列）
+    const acuDir = extractAcuDatabaseDirectory(mockWin, { playerName: '顾长风' });
+    assert.equal(acuDir.available, true);
+    assert.equal(acuDir.characters.some((c) => c.name === '青铜长剑'), false, '物品表绝不能被误抓为人物');
+    assert.equal(acuDir.characters.some((c) => c.name === '顾长风'), false, '主角行应自动排除');
+    const acuSu = acuDir.characters.find((c) => c.name === '苏晚晴');
+    assert.equal(acuSu.aliases.includes('青鸾'), true);
+    assert.equal(acuSu.aliases.includes('晚晴姑娘'), true);
+    const acuFy = acuDir.characters.find((c) => c.name === '古月方源');
+    assert.equal(acuFy.aliases.includes('大爱仙尊'), true);
+    assert.equal(acuFy.aliases.includes('方源'), true);
+    assert.equal(acuFy.presentHint, false);
+    assert.equal(JSON.stringify(acuDir).includes('暗杀计划'), false, 'ACU 数据库严禁读取隐藏秘密列！');
+    assert.equal(JSON.stringify(acuDir).includes('春秋蝉'), false, 'ACU 数据库严禁读取隐藏秘密列！');
+
+    // 单独验证 记忆增强表格（含 chat.dataTable 兜底）
+    const memDir = extractMemoryTableDirectory(mockWin, [], { playerName: '顾长风' });
+    assert.equal(memDir.available, true);
+    assert.equal(memDir.characters.some((c) => c.name === '沈千帆' && c.aliases.includes('千帆道长') && c.presentHint === true), true);
+    assert.equal(JSON.stringify(memDir).includes('背叛'), false, '记忆表格严禁读取内心想法列！');
+
+    const fallbackMem = extractMemoryTableDirectory(
+        {},
+        [
+            {
+                is_user: false,
+                mes: '测试',
+                dataTable: [
+                    {
+                        name: '人物关系表',
+                        content: [
+                            ['姓名', '外号', '地点'],
+                            ['白素贞', '白娘子', '断桥'],
+                        ],
+                    },
+                ],
+            },
+        ],
+    );
+    assert.equal(fallbackMem.available, true);
+    assert.equal(fallbackMem.characters[0].name, '白素贞');
+    assert.equal(fallbackMem.characters[0].aliases.includes('白娘子'), true);
+
+    // 四源合一聚合：跨源合并 苏晚晴 / 林玄 不重人，合并全部别名与位置，并报告完整 sourceLabels
+    const unified = extractExternalCharacterDirectory(mockWin, [], { playerName: '顾长风' });
+    assert.equal(unified.available, true);
+    assert.deepEqual(unified.sourceLabels, ['柏宝书', 'ACU数据库', '记忆表格']);
+    assert.equal(unified.characters.filter((c) => c.name === '苏晚晴').length, 1);
+    const uSu = unified.characters.find((c) => c.name === '苏晚晴');
+    assert.equal(uSu.aliases.includes('青鸾'), true);
+    assert.equal(uSu.location, '青瓦茶楼二楼');
+    assert.equal(uSu.presentHint, true);
+    const uLin = unified.characters.find((c) => c.name === '林玄');
+    assert.equal(uLin.aliases.includes('玄铁掌柜'), true);
+    assert.equal(uLin.location, '城北铁匠铺');
+    assert.equal(uLin.presentHint, false);
+
+    // 接入 proposeEntityCandidates & buildAutoEntityVerificationProbes：全部免 ad_ent_* 验真题，直接带外部地点参考问在场！
+    const cands = proposeEntityCandidates({
+        chat: [{ is_user: true, name: '顾长风', mes: '青鸾和千帆道长坐在茶桌旁，玄铁掌柜在远处托人带了口信。' }],
+        existingCharacters: [],
+        playerName: '顾长风',
+        mvuDirectory: unified,
+        maxCandidates: 6,
+    });
+    assert.equal(cands.some((c) => c.name === '苏晚晴' && c.verifiedByMvu === true), true);
+    assert.equal(cands.some((c) => c.name === '沈千帆' && c.verifiedByMvu === true), true);
+    assert.equal(cands.some((c) => c.name === '林玄' && c.verifiedByMvu === true), true);
+    const entProbes = buildAutoEntityVerificationProbes(cands, { playerName: '顾长风', maxChecks: 6 });
+    const entVerifyQs = Object.keys(entProbes.questions).filter((k) => k.startsWith('ad_ent_'));
+    assert.equal(entVerifyQs.length, 0, '来自柏宝书/数据库的权威人物无需额外 ad_ent_* 验真题');
+
+    // ep_pres_* 在场探针自动标注多源空间参考
+    const led = createEmptyBranchLedger('ext_roster_probe');
+    led.characters = [{ id: 'c_lin', name: '林玄', aliases: ['玄铁掌柜'], isPlayer: false, present: false, initialPresent: false }];
+    const epProbes = buildEpistemicUpdateProbes(led, { latestText: '玄铁掌柜派人送来一封信。', mvuDirectory: unified });
+    const linPresQ = Object.values(epProbes.questions).find((q) => q.instructions.includes('林玄'));
+    assert.ok(linPresQ);
+    assert.equal(linPresQ.instructions.includes('柏宝书/ACU数据库/记忆表格空间参考'), true);
+    assert.equal(linPresQ.instructions.includes('城北铁匠铺'), true);
+});
