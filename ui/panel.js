@@ -1443,10 +1443,28 @@ export function createVeilUI(controller) {
             mergedOptionItems.push({ id: rm.id, label: rm.label, isDecision: true });
         }
 
+        const buildGroupedPickerHtml = (keyword = '') => {
+            const q = String(keyword || '').trim().toLowerCase();
+            const matchFn = (m) => !q || m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q);
+            const decItems = mergedOptionItems.filter((m) => m.isDecision && matchFn(m));
+            const otherItems = mergedOptionItems.filter((m) => !m.isDecision && matchFn(m));
+            const totalMatched = decItems.length + otherItems.length;
+            let html = `<option value="">从远端列表手动选择（匹配 ${totalMatched} / ${mergedOptionItems.length} 个）...</option>`;
+            if (decItems.length > 0) {
+                html += `<optgroup label="★ 识别到的决策模型 (${decItems.length})">${decItems
+                    .map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`)
+                    .join('')}</optgroup>`;
+            }
+            if (otherItems.length > 0) {
+                html += `<optgroup label="全部其他远端模型 · 任意命名可选 (${otherItems.length})">${otherItems
+                    .map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.id)}</option>`)
+                    .join('')}</optgroup>`;
+            }
+            return html;
+        };
+
         const modelDatalist = mergedOptionItems.map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`).join('');
-        const pickerOptions =
-            '<option value="">从已拉取列表快速填入...</option>' +
-            mergedOptionItems.map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`).join('');
+        const pickerOptions = buildGroupedPickerHtml('');
 
         const hasOriginMismatch = Boolean(state.lastError && state.lastError.includes('绑定'));
         const resolvedEpPreview = normalizeDecisionsEndpoint(s.endpoint || '');
@@ -1482,10 +1500,19 @@ export function createVeilUI(controller) {
                     </div>
                 </div>
 
+                ${
+                    fetched.length > 0
+                        ? `<div class="veil-field" style="margin-bottom:8px;">
+                            <label>筛选已拉取的远端模型（共 ${fetched.length} 个，不同渠道任意命名均可手动挑选）</label>
+                            <input class="veil-input" id="veil_model_filter" placeholder="输入关键词快速筛选下拉列表，如 official / decision / 自定义渠道名..." />
+                           </div>`
+                        : ''
+                }
+
                 <div class="veil-grid-2">
                     <div class="veil-field">
-                        <label>主模型（生成前热路径，推荐 gemini-decision-1）</label>
-                        <input class="veil-input" id="veil_set_model" list="veil_model_options" value="${escHtml(s.model)}" placeholder="gemini-decision-1 或 渠道/gemini-decision-1" />
+                        <label>主模型（生成前热路径，支持手填或从下拉列表任选）</label>
+                        <input class="veil-input" id="veil_set_model" list="veil_model_options" value="${escHtml(s.model)}" placeholder="gemini-decision-1 或 渠道/自定义模型名" />
                         ${
                             fetched.length > 0
                                 ? `<select class="veil-select" id="veil_pick_main_model" style="margin-top:5px;">${pickerOptions}</select>`
@@ -1493,8 +1520,8 @@ export function createVeilUI(controller) {
                         }
                     </div>
                     <div class="veil-field">
-                        <label>生成后精审模型（可选，留空跟随主模型；推荐 gemini-decision-2）</label>
-                        <input class="veil-input" id="veil_set_critic_model" list="veil_model_options" value="${escHtml(s.criticModel || '')}" placeholder="留空跟随主模型，或填 gemini-decision-2" />
+                        <label>生成后精审模型（可选，留空跟随主模型，支持从下拉列表任选）</label>
+                        <input class="veil-input" id="veil_set_critic_model" list="veil_model_options" value="${escHtml(s.criticModel || '')}" placeholder="留空跟随主模型，或填任意自定义模型名" />
                         ${
                             fetched.length > 0
                                 ? `<select class="veil-select" id="veil_pick_critic_model" style="margin-top:5px;">${pickerOptions}</select>`
@@ -1609,6 +1636,15 @@ export function createVeilUI(controller) {
         };
         container.querySelector('#veil_set_endpoint')?.addEventListener('input', updateEpHint);
 
+        container.querySelector('#veil_model_filter')?.addEventListener('input', (ev) => {
+            const q = ev.target?.value || '';
+            const html = buildGroupedPickerHtml(q);
+            const mainSel = container.querySelector('#veil_pick_main_model');
+            const criticSel = container.querySelector('#veil_pick_critic_model');
+            if (mainSel) mainSel.innerHTML = html;
+            if (criticSel) criticSel.innerHTML = html;
+        });
+
         container.querySelector('#veil_pick_main_model')?.addEventListener('change', (ev) => {
             const v = ev.target?.value;
             if (v) {
@@ -1637,8 +1673,8 @@ export function createVeilUI(controller) {
                 if (res.ok) {
                     const decNames = (res.decisionModels || []).map((m) => m.id);
                     lastLabOutput =
-                        `拉取成功 (${res.latencyMs}ms · ${res.route})\n来源：${res.sourceUrl}\n共获取 ${res.models.length} 个模型，其中决策模型 ${decNames.length} 个：` +
-                        (decNames.length ? `\n  ★ ${decNames.join('\n  ★ ')}` : '\n  （未发现名称含 decision 的模型，请确认当前端点是否支持 Decisions API）');
+                        `拉取成功 (${res.latencyMs}ms · ${res.route})\n来源：${res.sourceUrl}\n共获取全部 ${res.models.length} 个远端模型（已全部放入下方下拉列表，任意命名均可手动选择），其中按名称/能力识别到决策模型 ${decNames.length} 个：` +
+                        (decNames.length ? `\n  ★ ${decNames.join('\n  ★ ')}` : '\n  （未检测到常见 decision 命名，可直接在下方筛选框或下拉列表里手动挑选你的渠道模型）');
                     // 保留用户正在编辑的表单字段，只刷新下拉模型选项避免把未保存输入冲掉！
                     const savedPatch = { ...patch, _rawKey: newKey || '' };
                     refresh(true);
