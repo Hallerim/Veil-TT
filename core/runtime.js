@@ -1,0 +1,1722 @@
+/**
+ * Veil-TT Runtime Coordinator (v0.2.1)
+ *
+ * 统一的运行时事务中心（零 DOM 依赖，便于 TauriTavern 宿主接入与全真生命周期自动化测试）：
+ *  - P0-A (R25)：preGen 仅消费用户消息，AI 正文统一走 postGen 审计入口；
+ *  - P0-B (R26/R27)：Critic 检出泄密事实，默认阻断同轮旁听者借非法来源升级；
+ *  - P0-C (R28)：开启 Critic 时，INCONCLUSIVE/失败绝不放行 AI 正文自动入账；
+ *  - P0-F (R12)：任务入口立即锁定不可变身份，过期或失败加载直接终止外层任务；
+ *  - P0-G (R43)：TT Store 读取失败进入只读 LOAD_FAILED 保护态，禁止空账本覆盖旧档；
+ *  - P0-H (R35)：清空/导入/切聊统一走版本化账本替换并取消全部在途任务，写队列核验版本；
+ *  - P1-N/O (R44)：凭据迁移先写后读回核验，失败绝不删旧副本；
+ *  - P1-R (R46)：忽略携带 extra.api_error 的失败回复；
+ *  - P1-T (R48)：演示沙盒彻底与真实宿主 Prompt 注入及真实聊天 Sidecar 隔离；
+ *  - 适配 gemini-decision-1 / gemini-decision-2 快慢双模型分工。
+ */
+
+import { DEFAULT_SETTINGS, getOriginSafe, sanitizeStoreKey } from './store.js';
+import { buildDecisionContext, cleanMessageText, extractMvuSnapshot, extractNarrativeChannels, segmentEvents } from './context-framer.js';
+import { buildCoreSceneProbes, computeRequestFingerprint, summarizeCoreSceneAnswers } from './probe-engine.js';
+import {
+    buildAutoSecretProbes,
+    discoverCharactersFromContext,
+    evaluateAutoSecretDetections,
+} from './auto-discovery.js';
+import {
+    beliefKey,
+    buildEpistemicProjection,
+    buildEpistemicUpdateProbes,
+    createDemoMysteryPreset,
+    createEmptyEpistemicLedger,
+    evaluateEpistemicDelta,
+} from './epistemic-engine.js';
+import {
+    NODE_STATUS,
+    commitNodeDelta,
+    computeChatChain,
+    getNodeStatus,
+    makeMessageNodeKey,
+    materializeLedgerState,
+    migrateLedgerToV2,
+    setNodeStatus,
+    syncLedgerWithChat,
+} from './branch-ledger.js';
+import { buildPostGenerationCriticProbes, evaluatePostGenerationCriticAnswers } from './critic-engine.js';
+import {
+    auditNativeWorldInfoActivation,
+    buildWorldInfoAugmentPrompt,
+    buildWorldInfoSemanticProbes,
+    computeWiFingerprint,
+    evaluateWorldInfoProbes,
+    loadNativeWorldInfoEntries,
+    loadSingleWorldEntries,
+} from './worldinfo-bridge.js';
+import { normalizeBelief, normalizeFact } from './knowledge-policy.js';
+
+export const PROMPT_INJECT_KEY = 'veil_epistemic_projection';
+export const WI_AUGMENT_PROMPT_KEY = 'veil_worldinfo_augment';
+
+export function createVeilRuntime({ store, client, bus, host = {} }) {
+    const getChatId = host.getChatId || (() => 'default_chat');
+    const getChatArray = host.getChatArray || (() => []);
+    const getHostCharacterNames = host.getHostCharacterNames || (() => []);
+    const getPlayerName = host.getPlayerName || (() => '');
+    const setExtensionPrompt = host.setExtensionPrompt || (() => {});
+    const emitWorldInfoExtra = host.emitWorldInfoExtra || (async () => false);
+    const loadWiEntriesFn = host.loadWorldInfoEntries || ((opts) => loadNativeWorldInfoEntries(globalThis, opts));
+    const loadSingleWorldFn = host.loadSingleWorldEntries || ((name) => loadSingleWorldEntries(name, globalThis));
+    const extractMvuFn = host.extractMvuSnapshot || ((chat) => extractMvuSnapshot(globalThis, chat));
+    const onStateChange = host.onStateChange || (() => {});
+
+    let settings = { ...DEFAULT_SETTINGS };
+    let secretApiKeys = '';
+    let usingTTStore = false;
+
+    let currentChatId = '';
+    let currentLedger = createEmptyEpistemicLedger('default');
+    let ledgerLoadState = 'READY'; // 'READY' | 'LOAD_FAILED'
+    let ledgerRevision = 1;
+    let undoLedgerBackup = null;
+
+    // 独立演示沙盒隔离状态 (P1-T / R48)
+    let isDemoSandbox = false;
+    let savedRealLedgerRef = null;
+    let savedRealLoadState = 'READY';
+    let demoLedger = null;
+
+    let wiSidecarMap = {};
+    let availableWiWorlds = [];
+    let loadedWiEntries = [];
+    const loadedWiByWorld = new Map();
+    let loadedWiChatId = '';
+    const wiHysteresis = {};
+    const wiProcessedNodes = new Set();
+
+    let lastProjection = { text: '', includedCharacters: [], omittedPairsCount: 0 };
+    let lastCritic = null;
+    let lastWiAudit = null;
+    let lastWiEvaluations = [];
+    let lastUserEvents = [];
+    let lastError = '';
+
+    // 并发控制与单点版本锁 (P0-F / P0-H / R12 / R13)
+    let sessionEpoch = 0;
+    let preGenTaskId = 0;
+    let postGenTaskId = 0;
+    let preGenAbort = null;
+    let postGenAbort = null;
+    let activePostGenPromise = null;
+    let activePostGenNodeKey = '';
+    const decisionCache = new Map();
+    const persistChains = new Map();
+
+    function notifyUI() {
+        try {
+            onStateChange();
+        } catch {
+            // ignore
+        }
+    }
+
+    function cancelAllInFlightTasks() {
+        preGenTaskId += 1;
+        postGenTaskId += 1;
+        if (preGenAbort) {
+            try {
+                preGenAbort.abort();
+            } catch {
+                // ignore
+            }
+            preGenAbort = null;
+        }
+        if (postGenAbort) {
+            try {
+                postGenAbort.abort();
+            } catch {
+                // ignore
+            }
+            postGenAbort = null;
+        }
+    }
+
+    function extractRecentAmbientConstraints(chatArr = [], latestEvents = [], sceneSummary = null) {
+        const hasInner =
+            (latestEvents || []).some((e) => e.channel === 'inner') ||
+            (lastUserEvents || []).some((e) => e.channel === 'inner');
+
+        const recentMwTexts = [];
+        for (const msg of (chatArr || []).slice(-3)) {
+            if (!msg || msg.is_system) continue;
+            const ch = extractNarrativeChannels(msg.mes ?? msg.content ?? '');
+            if (ch.hasMeanwhile && ch.meanwhileText) recentMwTexts.push(ch.meanwhileText);
+        }
+
+        return {
+            hasRecentInnerThoughts: hasInner,
+            hasRecentMeanwhile: recentMwTexts.length > 0,
+            recentMeanwhileText: recentMwTexts.join('\n---\n'),
+            realityLayer: sceneSummary?.realityLayer || 'main_reality',
+        };
+    }
+
+    function runAutoCharacterDiscovery(workLedger, chatArr) {
+        if (settings.enableAutoDiscovery === false) return 0;
+        const newlyFound = discoverCharactersFromContext({
+            hostCharacterNames: getHostCharacterNames(),
+            chat: chatArr,
+            existingCharacters: workLedger.characters || [],
+            ignoredNames: workLedger.ignoredCharacterNames || [],
+            playerName: getPlayerName(),
+            maxAutoCharacters: 8,
+        });
+        if (newlyFound.length > 0) {
+            workLedger.characters.push(...newlyFound);
+        }
+        return newlyFound.length;
+    }
+
+    function applyEpistemicPromptInjection(text) {
+        const rawDepth = settings.projectionDepth;
+        const depth = rawDepth === 0 || rawDepth === '0' ? 0 : Math.max(0, Number(rawDepth) || 1);
+        setExtensionPrompt(PROMPT_INJECT_KEY, text || '', depth);
+    }
+
+    function applyWorldInfoAugmentInjection(text) {
+        const rawDepth = settings.projectionDepth;
+        const depth = rawDepth === 0 || rawDepth === '0' ? 0 : Math.max(0, Number(rawDepth) || 1);
+        setExtensionPrompt(WI_AUGMENT_PROMPT_KEY, text || '', depth);
+    }
+
+    function clearAllPromptInjections() {
+        applyEpistemicPromptInjection('');
+        applyWorldInfoAugmentInjection('');
+    }
+
+    /**
+     * 串行版本化持久化（禁止 LOAD_FAILED / 演示沙盒 / 过期 ledgerRevision 写入，写完清理键防泄漏 P0-G / P0-H / P2-01）
+     */
+    function enqueuePersistLedger(chatId, ledgerObj, expectedRevision = ledgerRevision) {
+        if (!chatId || isDemoSandbox || ledgerLoadState === 'LOAD_FAILED') {
+            return Promise.resolve({ skipped: true, reason: ledgerLoadState === 'LOAD_FAILED' ? 'load_failed_readonly' : 'demo_or_empty' });
+        }
+        const snapshot = structuredClone(ledgerObj);
+        const key = sanitizeStoreKey(chatId);
+        const prev = persistChains.get(chatId) || Promise.resolve();
+
+        let thisPromise;
+        thisPromise = prev
+            .catch(() => {})
+            .then(async () => {
+                // 落盘前再次核验版本与归属，过期快照绝不覆写新账本！(P0-H / R35)
+                if (isDemoSandbox || ledgerLoadState === 'LOAD_FAILED') return { skipped: true };
+                if (chatId === currentChatId && expectedRevision !== ledgerRevision) {
+                    return { skipped: true, reason: 'stale_ledger_revision' };
+                }
+                await store.setJson('ledgers', key, snapshot);
+                return { ok: true };
+            })
+            .catch((err) => {
+                lastError = String(err?.message || err);
+                return { ok: false, error: lastError };
+            })
+            .finally(() => {
+                if (persistChains.get(chatId) === thisPromise) {
+                    persistChains.delete(chatId);
+                }
+            });
+
+        persistChains.set(chatId, thisPromise);
+        return thisPromise;
+    }
+
+    async function saveSettingsOnly() {
+        const cleanSettings = { ...settings };
+        delete cleanSettings.apiKeys;
+        await store.setJson('config', 'settings', cleanSettings);
+    }
+
+    /**
+     * 启动加载设置与独立凭据（P1-N / R44：先写后读回核验，失败绝不删旧副本！）
+     */
+    async function loadSettingsAndSecrets() {
+        usingTTStore = store.isUsingTTStore();
+        const savedRes = await store.getJsonDetailed('config', 'settings');
+        const saved = savedRes.status === 'ok' ? savedRes.value : null;
+
+        let migratedSecret = '';
+        if (saved && typeof saved === 'object') {
+            const cleaned = { ...saved };
+            if (typeof cleaned.apiKeys === 'string' && cleaned.apiKeys.trim()) {
+                migratedSecret = cleaned.apiKeys.trim();
+                try {
+                    const writeRes = await store.setSecret('api_keys', migratedSecret);
+                    const readBack = await store.getSecret('api_keys');
+                    if (writeRes?.persisted && readBack === migratedSecret) {
+                        delete cleaned.apiKeys;
+                        if (!cleaned.secretBoundOrigin && cleaned.endpoint) {
+                            cleaned.secretBoundOrigin = getOriginSafe(cleaned.endpoint);
+                        }
+                        await store.setJson('config', 'settings', cleaned);
+                    } else {
+                        // 仅会话内存或未读回一致：保留旧副本绝不删！(R44)
+                        lastError = '凭据独立存储未能确认持久化，已保留原配置副本';
+                    }
+                } catch (err) {
+                    lastError = `凭据迁移写入失败，已保留旧凭据副本: ${err?.message || err}`;
+                }
+            }
+            const cleanCopy = { ...cleaned };
+            delete cleanCopy.apiKeys;
+            settings = { ...DEFAULT_SETTINGS, ...cleanCopy };
+        }
+
+        try {
+            const fromSecretTable = await store.getSecret('api_keys');
+            secretApiKeys = fromSecretTable || migratedSecret || '';
+        } catch (err) {
+            secretApiKeys = migratedSecret || '';
+            lastError = String(err?.message || err);
+        }
+
+        // 旧配置升级保护：若已有 endpoint 与凭据但尚未记录 secretBoundOrigin，立即锁定为原加载端点域名，防后续换陌生域名绕过确认！
+        if (secretApiKeys && settings.endpoint && !settings.secretBoundOrigin) {
+            settings.secretBoundOrigin = getOriginSafe(settings.endpoint);
+        }
+
+        const sidecarRes = await store.getJsonDetailed('wi_meta', 'sidecar_map');
+        wiSidecarMap = sidecarRes.status === 'ok' && sidecarRes.value && typeof sidecarRes.value === 'object' ? sidecarRes.value : {};
+    }
+
+    function rebuildLoadedWiEntriesList() {
+        const merged = [];
+        for (const list of loadedWiByWorld.values()) {
+            merged.push(...list);
+        }
+        loadedWiEntries = merged;
+    }
+
+    async function reloadWorldInfoEntries(extraTargetWorlds = []) {
+        const targetChat = currentChatId;
+        const sidecarWorlds = Object.keys(wiSidecarMap || {})
+            .map((k) => k.split('::')[0])
+            .filter(Boolean);
+        const res = await loadWiEntriesFn({ targetWorlds: [...new Set([...sidecarWorlds, ...extraTargetWorlds])] });
+        if (res && res.available) {
+            availableWiWorlds = Array.isArray(res.worlds) ? res.worlds : [];
+            loadedWiByWorld.clear();
+            for (const entry of res.entries || []) {
+                if (!loadedWiByWorld.has(entry.world)) loadedWiByWorld.set(entry.world, []);
+                loadedWiByWorld.get(entry.world).push(entry);
+            }
+            rebuildLoadedWiEntriesList();
+            loadedWiChatId = targetChat;
+        } else {
+            availableWiWorlds = [];
+            loadedWiByWorld.clear();
+            loadedWiEntries = [];
+            loadedWiChatId = targetChat;
+        }
+        return loadedWiEntries;
+    }
+
+    async function loadWorldEntriesByName(worldName) {
+        const clean = String(worldName || '').trim();
+        if (!clean) return [];
+        const list = await loadSingleWorldFn(clean);
+        loadedWiByWorld.set(clean, Array.isArray(list) ? list : []);
+        rebuildLoadedWiEntriesList();
+        loadedWiChatId = currentChatId;
+        notifyUI();
+        return loadedWiByWorld.get(clean) || [];
+    }
+
+    /**
+     * 加载指定聊天的账本（等待在途写队列完成 + 严格区分 NOT_FOUND 与 LOAD_FAILED + 返回状态供调用方中止）
+     */
+    async function loadLedgerForChat(targetChatId) {
+        sessionEpoch += 1;
+        const myEpoch = sessionEpoch;
+        cancelAllInFlightTasks();
+
+        // 切聊立即清空上一个聊天的残留状态（P1-Q / R47）
+        isDemoSandbox = false;
+        savedRealLedgerRef = null;
+        demoLedger = null;
+        lastCritic = null;
+        lastWiAudit = null;
+        lastWiEvaluations = [];
+        lastUserEvents = [];
+        decisionCache.clear();
+        wiProcessedNodes.clear();
+        for (const k of Object.keys(wiHysteresis)) delete wiHysteresis[k];
+
+        // 等待该聊天尚未完成的写队列落盘，防 A -> B -> A 读到旧版 (P0-G)
+        const pendingWrite = persistChains.get(targetChatId);
+        if (pendingWrite) {
+            await pendingWrite.catch(() => {});
+            if (myEpoch !== sessionEpoch) return { status: 'stale', chatId: targetChatId };
+        }
+
+        currentChatId = targetChatId;
+        const key = sanitizeStoreKey(targetChatId);
+        const res = await store.getJsonDetailed('ledgers', key);
+
+        if (myEpoch !== sessionEpoch) {
+            return { status: 'stale', chatId: targetChatId };
+        }
+
+        if (res.status === 'error') {
+            // 严格只读保护：绝不创建可写空账本覆盖真实存档！(P0-G / R43)
+            ledgerLoadState = 'LOAD_FAILED';
+            ledgerRevision += 1;
+            lastError = res.error || '读取当前聊天账本失败，已锁定只读防止覆盖存档';
+            currentLedger = createEmptyEpistemicLedger(targetChatId);
+            lastProjection = { text: '', includedCharacters: [], omittedPairsCount: 0 };
+            applyEpistemicPromptInjection('');
+            bus.resetForChat(targetChatId, currentLedger);
+            notifyUI();
+            return { status: 'error', chatId: targetChatId, error: lastError };
+        }
+
+        ledgerLoadState = 'READY';
+        ledgerRevision += 1;
+        lastError = '';
+        currentLedger = res.status === 'ok' ? migrateLedgerToV2(res.value, targetChatId) : createEmptyEpistemicLedger(targetChatId);
+
+        syncLedgerWithChat(currentLedger, getChatArray());
+        lastProjection = buildEpistemicProjection(currentLedger);
+        applyEpistemicPromptInjection(
+            settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
+        );
+        bus.resetForChat(targetChatId, currentLedger);
+        notifyUI();
+        return { status: 'loaded', chatId: targetChatId, ledgerRevision };
+    }
+
+    /**
+     * 统一版本化替换当前账本（清空/导入均走此入口，取消旧任务并递增版本，彻底消灭 P0-H / R35！）
+     */
+    async function replaceActiveLedger(nextLedger, options = {}) {
+        if (ledgerLoadState === 'LOAD_FAILED' && !options.allowFromFailed) {
+            throw new Error('当前账本处于读取失败只读保护态，请先点击“重试加载”避免覆盖磁盘旧档');
+        }
+        sessionEpoch += 1;
+        cancelAllInFlightTasks();
+
+        if (!isDemoSandbox && options.saveUndo !== false) {
+            undoLedgerBackup = structuredClone(currentLedger);
+        }
+
+        ledgerRevision += 1;
+        const myRev = ledgerRevision;
+        currentLedger = nextLedger;
+        syncLedgerWithChat(currentLedger, getChatArray());
+        lastProjection = buildEpistemicProjection(currentLedger);
+        applyEpistemicPromptInjection(
+            !isDemoSandbox && settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
+        );
+        bus.update({ chatId: currentChatId, ledger: currentLedger });
+
+        if (!isDemoSandbox) {
+            await enqueuePersistLedger(currentChatId, currentLedger, myRev);
+        }
+        notifyUI();
+    }
+
+    function isTaskValid(token) {
+        return (
+            Boolean(token) &&
+            token.epoch === sessionEpoch &&
+            token.ledgerRevision === ledgerRevision &&
+            token.chatId === currentChatId &&
+            settings.enabled &&
+            !isDemoSandbox &&
+            ledgerLoadState === 'READY'
+        );
+    }
+
+    function getActiveOriginKeyWarning() {
+        const currentOrigin = getOriginSafe(settings.endpoint);
+        if (!currentOrigin || !settings.secretBoundOrigin) return '';
+        if (currentOrigin !== settings.secretBoundOrigin && secretApiKeys) {
+            return `当前端点域名 (${currentOrigin}) 与已保存凭据绑定的域名 (${settings.secretBoundOrigin}) 不一致，请在配置页重新确认保存凭据。`;
+        }
+        return '';
+    }
+
+    /**
+     * 生成前拦截器（Route A + B + Sidecar）
+     * - 入口立即锁定任务身份，绝不重新认领切换后的新会话 (P0-F / R12)；
+     * - 演示沙盒下禁止向真实宿主注入 (P1-T / R48)；
+     * - 严禁对 AI 正文抢跑提交认知增量（P0-A / R25：preGen 仅消费用户消息！）。
+     */
+    async function handlePreGeneration(chatArg = null) {
+        if (!settings.enabled || isDemoSandbox || ledgerLoadState === 'LOAD_FAILED') {
+            clearAllPromptInjections();
+            return { skipped: true, reason: isDemoSandbox ? 'demo_sandbox' : ledgerLoadState === 'LOAD_FAILED' ? 'load_failed' : 'disabled' };
+        }
+
+        const originWarn = getActiveOriginKeyWarning();
+        if (originWarn) {
+            lastError = originWarn;
+            clearAllPromptInjections();
+            notifyUI();
+            return { skipped: true, reason: 'secret_origin_mismatch' };
+        }
+
+        const liveChatId = getChatId();
+        if (liveChatId !== currentChatId) {
+            const loadRes = await loadLedgerForChat(liveChatId);
+            // 过期或读取失败立即中断整个调用链！(P0-F / P0-G / R12)
+            if (loadRes.status !== 'loaded') {
+                return { skipped: true, reason: `load_${loadRes.status}` };
+            }
+        }
+
+        const chatArr = Array.isArray(chatArg) && chatArg.length > 0 ? chatArg : getChatArray();
+        if (!chatArr.length) {
+            applyEpistemicPromptInjection('');
+            return { skipped: true, reason: 'empty_chat' };
+        }
+
+        // 在任何网络 await 之前立即锁定不可变任务身份与取消控制器
+        preGenTaskId += 1;
+        const myTaskId = preGenTaskId;
+        if (preGenAbort) {
+            try {
+                preGenAbort.abort();
+            } catch {
+                // ignore
+            }
+        }
+        const abortCtrl = new AbortController();
+        preGenAbort = abortCtrl;
+
+        const taskToken = {
+            chatId: currentChatId,
+            epoch: sessionEpoch,
+            ledgerRevision,
+            taskId: myTaskId,
+        };
+        const workLedger = currentLedger;
+
+        try {
+            // 先基于当前活跃分支重放同步状态（毫秒级 Swipe/删除/编辑对齐）
+            syncLedgerWithChat(workLedger, chatArr);
+            // 自动发现对话与角色卡中的活跃 NPC（零配置全自动反全知）
+            runAutoCharacterDiscovery(workLedger, chatArr);
+
+            const chain = computeChatChain(chatArr);
+            let latestIdx = -1;
+            for (let i = chatArr.length - 1; i >= 0; i--) {
+                if (chain[i]) {
+                    latestIdx = i;
+                    break;
+                }
+            }
+            if (latestIdx < 0) return { skipped: true, reason: 'no_valid_message' };
+
+            const latestMsg = chatArr[latestIdx];
+            const latestNodeKey = chain[latestIdx].nodeKey;
+            const isUserLatest = Boolean(latestMsg.is_user);
+
+            // R29 防漏审：若用户极速发了下一条消息，检查紧邻的上一条 AI 回复是否尚未完成审计/入账
+            if (isUserLatest && latestIdx > 0 && (settings.enablePostCritic || settings.enableAssistantIngestion)) {
+                const prevIdx = latestIdx - 1;
+                const prevMsg = chatArr[prevIdx];
+                const prevNode = chain[prevIdx];
+                if (prevMsg && prevNode && !prevMsg.is_user && !prevMsg.is_system && !prevMsg.extra?.api_error) {
+                    const prevStatus = getNodeStatus(workLedger, prevNode.nodeKey);
+                    if (prevStatus !== NODE_STATUS.COMMITTED && !workLedger.processedKeys?.[prevNode.nodeKey]) {
+                        if (activePostGenPromise && activePostGenNodeKey === prevNode.nodeKey) {
+                            // 等待正在跑的 postGen 短暂收尾（最多 4s），避免丢失刚审计完的认知更新
+                            await Promise.race([activePostGenPromise.catch(() => {}), new Promise((r) => setTimeout(r, 4000))]);
+                        } else if (prevStatus === NODE_STATUS.PENDING) {
+                            // MESSAGE_RECEIVED 防抖尚未触发就被用户极速抢发：补跑完整的 Critic + Ingest 通道（绝不绕过 Critic！）
+                            await handlePostGeneration(chatArr.slice(0, latestIdx));
+                        }
+                        if (abortCtrl.signal.aborted || !isTaskValid(taskToken) || myTaskId !== preGenTaskId) {
+                            return { skipped: true, reason: 'stale_after_prev_ai_catchup' };
+                        }
+                        syncLedgerWithChat(workLedger, chatArr);
+                    }
+                }
+            }
+
+            const alreadyProcessed =
+                getNodeStatus(workLedger, latestNodeKey) === NODE_STATUS.COMMITTED ||
+                Boolean(workLedger.processedKeys?.[latestNodeKey]);
+
+            const mvuSnap = extractMvuFn(chatArr);
+            const framed = buildDecisionContext({
+                chat: chatArr,
+                targetIndex: latestIdx,
+                contextTurns: settings.contextTurns,
+                maxContextChars: settings.maxContextChars,
+                canonState: { characters: workLedger.characters, facts: workLedger.facts },
+                mvuSnapshot: mvuSnap,
+            });
+
+            if (isUserLatest) {
+                lastUserEvents = framed.events;
+            }
+
+            const coreProbes = buildCoreSceneProbes(framed.events, {
+                enableContrastiveCheck: settings.enableContrastiveCheck,
+            });
+
+            // 严格修复 P0-A (R25)：preGen 仅对尚未消费的“用户消息”构建认知更新探针，绝不绕过 Critic 抢跑消费 AI 正文！
+            const shouldIngestUser = isUserLatest && !alreadyProcessed;
+            const epProbes = shouldIngestUser
+                ? buildEpistemicUpdateProbes(workLedger, {
+                      maxQuestions: 32,
+                      hasMeanwhile: framed.hasMeanwhile,
+                  })
+                : { questions: {}, probeMap: {} };
+
+            // 自动私密事件捕获探针（零配置全自动反全知：顺路合并在同一次请求中，不增加额外请求）
+            const autoSecProbes =
+                shouldIngestUser && settings.enableAutoDiscovery !== false
+                    ? buildAutoSecretProbes(framed.events, { maxEventChecks: 3 })
+                    : { questions: {}, probeMap: {} };
+
+            const activeWiEntries = loadedWiChatId === taskToken.chatId ? loadedWiEntries : [];
+            const wiProbes =
+                settings.enableWorldInfoAugment && activeWiEntries.length > 0
+                    ? buildWorldInfoSemanticProbes(activeWiEntries, wiSidecarMap, {
+                          maxProbes: 10,
+                          chatId: taskToken.chatId,
+                      })
+                    : { questions: {}, probeMap: {} };
+
+            const mergedQuestions = {
+                ...coreProbes.questions,
+                ...epProbes.questions,
+                ...autoSecProbes.questions,
+                ...wiProbes.questions,
+            };
+
+            const fp = computeRequestFingerprint(framed.input, mergedQuestions, {
+                endpoint: settings.endpoint,
+                model: settings.model,
+            });
+            let result = decisionCache.get(fp);
+
+            if (!result) {
+                result = await client.decide({
+                    input: framed.input,
+                    questions: mergedQuestions,
+                    settings,
+                    apiKeysOverride: secretApiKeys,
+                    purpose: 'pregen',
+                    chatId: taskToken.chatId,
+                    signal: abortCtrl.signal,
+                });
+
+                if (abortCtrl.signal.aborted || !isTaskValid(taskToken) || myTaskId !== preGenTaskId) {
+                    clearAllPromptInjections();
+                    return { skipped: true, reason: 'stale_or_aborted' };
+                }
+
+                // 仅缓存完整有效答卷（覆盖率 >= 99%），绝不把缺题残卷塞进缓存！
+                if (result.ok && (result.coverageRate ?? 1) >= 0.99) {
+                    decisionCache.set(fp, result);
+                    if (decisionCache.size > 32) {
+                        decisionCache.delete(decisionCache.keys().next().value);
+                    }
+                }
+            }
+
+            if (abortCtrl.signal.aborted || !isTaskValid(taskToken) || myTaskId !== preGenTaskId) {
+                clearAllPromptInjections();
+                return { skipped: true, reason: 'stale_or_aborted' };
+            }
+
+            if (!result.ok) {
+                lastError = result.error || '判别失败';
+                lastProjection = buildEpistemicProjection(workLedger);
+                applyEpistemicPromptInjection(!settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '');
+                notifyUI();
+                return { ok: false, error: lastError };
+            }
+
+            lastError = '';
+            const sceneSummary = summarizeCoreSceneAnswers(result.answers, coreProbes.activeEvents, {
+                enterThreshold: settings.enterThreshold,
+            });
+
+            // 仅提交用户消息的认知增量（含自动发现的私密事件，随分支账本无损回滚！）
+            if (shouldIngestUser) {
+                const delta =
+                    Object.keys(epProbes.probeMap).length > 0
+                        ? evaluateEpistemicDelta({
+                              ledger: workLedger,
+                              answers: result.answers,
+                              probeMap: epProbes.probeMap,
+                              sceneSummary,
+                              hasMeanwhile: framed.hasMeanwhile,
+                              evidenceSnippet: cleanMessageText(latestMsg.mes || ''),
+                              messageIndex: latestIdx,
+                              swipeId: Number(latestMsg.swipe_id || 0),
+                          })
+                        : { changes: [], presenceUpdates: {}, beliefUpdates: {}, presenceMap: new Map(), mwPresenceMap: new Map() };
+
+                const autoDet =
+                    Object.keys(autoSecProbes.probeMap).length > 0
+                        ? evaluateAutoSecretDetections({
+                              answers: result.answers,
+                              probeMap: autoSecProbes.probeMap,
+                              ledger: workLedger,
+                              presenceMap: delta.presenceMap,
+                              mwPresenceMap: delta.mwPresenceMap,
+                              sceneSummary,
+                              originNodeKey: latestNodeKey,
+                              ignoredFactIds: workLedger.ignoredFactIds || [],
+                          })
+                        : { addedFacts: [], beliefUpdates: {} };
+
+                const mergedBeliefUpdates = { ...delta.beliefUpdates, ...autoDet.beliefUpdates };
+
+                const commitRes = commitNodeDelta(
+                    workLedger,
+                    latestNodeKey,
+                    {
+                        messageIndex: latestIdx,
+                        swipeId: Number(latestMsg.swipe_id || 0),
+                        source: 'user',
+                        addedFacts: autoDet.addedFacts,
+                        presenceUpdates: delta.presenceUpdates,
+                        beliefUpdates: mergedBeliefUpdates,
+                        changes: delta.changes,
+                        evidence: cleanMessageText(latestMsg.mes || ''),
+                    },
+                    { chatArr },
+                );
+
+                if (commitRes.committed) {
+                    syncLedgerWithChat(workLedger, chatArr);
+                    await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
+                    if (!isTaskValid(taskToken) || myTaskId !== preGenTaskId) return { skipped: true, reason: 'stale_after_persist' };
+                }
+            }
+
+            // 物理认知投影注入（含零配置内心独白、平行场景与现实层通用反全知边界）
+            const ambient = extractRecentAmbientConstraints(chatArr, framed.events, sceneSummary);
+            lastProjection = buildEpistemicProjection(workLedger, { ambientConstraints: ambient });
+            if (!settings.shadowMode && settings.enableEpistemicProjection) {
+                applyEpistemicPromptInjection(lastProjection.text);
+            } else {
+                applyEpistemicPromptInjection('');
+            }
+
+            // Sidecar 世界书语义激活（独立幂等集合 wiProcessedNodes + 真正通过独立 Prompt 键注入主模型！）
+            if (settings.enableWorldInfoAugment && Object.keys(wiProbes.probeMap).length > 0) {
+                const wiEval = evaluateWorldInfoProbes({
+                    answers: result.answers,
+                    probeMap: wiProbes.probeMap,
+                    hysteresisStore: wiHysteresis,
+                    wiProcessedNodes,
+                    nodeKey: latestNodeKey,
+                    ledger: workLedger,
+                    settings,
+                    shadowMode: settings.shadowMode,
+                });
+                lastWiEvaluations = wiEval.evaluations;
+
+                if (!settings.shadowMode && wiEval.selectedEntries.length > 0) {
+                    const augText = buildWorldInfoAugmentPrompt(wiEval.selectedEntries);
+                    applyWorldInfoAugmentInjection(augText);
+                    await emitWorldInfoExtra(wiEval.selectedEntries);
+                    if (!isTaskValid(taskToken) || myTaskId !== preGenTaskId) {
+                        clearAllPromptInjections();
+                        return { skipped: true, reason: 'stale_after_wi_emit' };
+                    }
+                    for (const evItem of wiEval.evaluations) {
+                        if (evItem.candidateSelected) {
+                            evItem.requestedNativeActivation = Boolean(augText);
+                            evItem.injected = Boolean(augText);
+                        }
+                    }
+                } else {
+                    applyWorldInfoAugmentInjection('');
+                }
+            } else {
+                lastWiEvaluations = [];
+                applyWorldInfoAugmentInjection('');
+            }
+
+            if (!isTaskValid(taskToken) || myTaskId !== preGenTaskId) {
+                return { skipped: true, reason: 'stale_before_bus' };
+            }
+
+            bus.update({
+                chatId: taskToken.chatId,
+                scene: sceneSummary,
+                ledger: workLedger,
+            });
+            notifyUI();
+            return { ok: true, scene: sceneSummary, projection: lastProjection };
+        } catch (err) {
+            lastError = String(err?.message || err);
+            notifyUI();
+            return { ok: false, error: lastError };
+        } finally {
+            if (preGenAbort === abortCtrl) preGenAbort = null;
+        }
+    }
+
+    /**
+     * 生成后统一事务管道：Critic 审计（可选 gemini-decision-2） -> 事实污染拦截 -> AI 正文合法入账
+     */
+    async function handlePostGeneration(chatArg = null) {
+        if (!settings.enabled || isDemoSandbox || ledgerLoadState === 'LOAD_FAILED') {
+            return { skipped: true, reason: 'inactive_or_demo' };
+        }
+        if (!settings.enablePostCritic && !settings.enableAssistantIngestion) {
+            return { skipped: true, reason: 'post_features_disabled' };
+        }
+
+        const originWarn = getActiveOriginKeyWarning();
+        if (originWarn) {
+            lastError = originWarn;
+            notifyUI();
+            return { skipped: true, reason: 'secret_origin_mismatch' };
+        }
+
+        const chatArr = Array.isArray(chatArg) && chatArg.length > 0 ? chatArg : getChatArray();
+        if (!chatArr.length) return { skipped: true, reason: 'empty_chat' };
+
+        const latestIdx = chatArr.length - 1;
+        const latest = chatArr[latestIdx];
+        if (!latest || latest.is_user || latest.is_system) {
+            return { skipped: true, reason: 'not_assistant_message' };
+        }
+
+        // P1-R / R46：跳过带 extra.api_error 的失败/半截回复，绝不作为正式剧情入账！
+        if (latest.extra?.api_error) {
+            const chain = computeChatChain(chatArr);
+            const errKey = chain[latestIdx]?.nodeKey;
+            if (errKey) setNodeStatus(currentLedger, errKey, NODE_STATUS.SKIPPED_ERROR, 'api_error');
+            return { skipped: true, reason: 'api_error_message' };
+        }
+
+        const cleanedLatest = cleanMessageText(latest.mes || latest.content || '');
+        if (!cleanedLatest) return { skipped: true, reason: 'empty_assistant_content' };
+
+        postGenTaskId += 1;
+        const myTaskId = postGenTaskId;
+        if (postGenAbort) {
+            try {
+                postGenAbort.abort();
+            } catch {
+                // ignore
+            }
+        }
+        const abortCtrl = new AbortController();
+        postGenAbort = abortCtrl;
+
+        const taskToken = {
+            chatId: currentChatId,
+            epoch: sessionEpoch,
+            ledgerRevision,
+            taskId: myTaskId,
+        };
+        const workLedger = currentLedger;
+
+        const runBody = async () => {
+            try {
+                const chain = computeChatChain(chatArr);
+                const aiNodeKey = chain[latestIdx]?.nodeKey || makeMessageNodeKey(latest, latestIdx, chatArr);
+                activePostGenNodeKey = aiNodeKey;
+                const alreadyCommitted =
+                    getNodeStatus(workLedger, aiNodeKey) === NODE_STATUS.COMMITTED ||
+                    Boolean(workLedger.processedKeys?.[aiNodeKey]);
+
+                // 重放“本条 AI 消息发生前”的精确父状态供 Critic 审计！
+                runAutoCharacterDiscovery(workLedger, chatArr);
+                const beforeState = materializeLedgerState(workLedger, chatArr, { upToExclusiveIndex: latestIdx });
+                const ledgerBefore = {
+                    ...workLedger,
+                    facts: beforeState.activeFacts || workLedger.facts,
+                    beliefs: beforeState.beliefs,
+                    characters: (workLedger.characters || []).map((c) => ({
+                        ...c,
+                        present: c.id in beforeState.presentMap ? beforeState.presentMap[c.id] : c.present,
+                    })),
+                };
+
+                const recentUserEvents =
+                    lastUserEvents.length > 0
+                        ? lastUserEvents
+                        : latestIdx > 0 && chatArr[latestIdx - 1]?.is_user
+                          ? segmentEvents(chatArr[latestIdx - 1].mes || '', {
+                                speaker: chatArr[latestIdx - 1].name || 'Player',
+                                isUser: true,
+                            })
+                          : [];
+
+                // 提取最近两条前置消息中的 <meanwhile> 供零配置平行视口穿帮审计
+                const prevAmbient = extractRecentAmbientConstraints(chatArr.slice(0, latestIdx), recentUserEvents);
+
+                // 精审模型支持独立选用 gemini-decision-2（未填则沿用主模型）
+                const criticModel = String(settings.criticModel || settings.model || 'gemini-decision-1').trim();
+                const isDecision2 = /decision-2/i.test(criticModel);
+                const criticTimeout = Math.max(
+                    Number(settings.criticTimeoutMs) || 22000,
+                    isDecision2 ? 25000 : 15000,
+                );
+
+                const criticSpec = settings.enablePostCritic
+                    ? buildPostGenerationCriticProbes({
+                          assistantMessage: latest.mes || latest.content || '',
+                          previousUserEvents: recentUserEvents,
+                          recentMeanwhileText: prevAmbient.recentMeanwhileText,
+                          ledger: ledgerBefore,
+                      })
+                    : null;
+
+                const needCritic = Boolean(criticSpec && Object.keys(criticSpec.questions).length > 0);
+                // 只要开启了 AI 正文入账（且已有角色或开启了全自动发现），均可走入账与自动私密事件捕获
+                const needIngest = Boolean(
+                    settings.enableAssistantIngestion &&
+                        !alreadyCommitted &&
+                        (workLedger.characters.length > 0 || settings.enableAutoDiscovery !== false),
+                );
+
+                if (!needCritic && !needIngest) {
+                    return { skipped: true, reason: 'nothing_to_do' };
+                }
+
+                setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.REVIEWING, 'post_gen_started');
+
+                const blockedByCriticPairs = new Set();
+                const taintedFactIds = new Set();
+                let criticClearedForIngest = !settings.enablePostCritic;
+
+                // 1) 执行生成后 Critic 审计
+                if (needCritic) {
+                    const rCritic = await client.decide({
+                        input: criticSpec.input,
+                        questions: criticSpec.questions,
+                        settings: { ...settings, timeoutMs: criticTimeout },
+                        modelOverride: criticModel,
+                        apiKeysOverride: secretApiKeys,
+                        purpose: 'critic',
+                        chatId: taskToken.chatId,
+                        signal: abortCtrl.signal,
+                    });
+
+                    if (abortCtrl.signal.aborted || !isTaskValid(taskToken) || myTaskId !== postGenTaskId) {
+                        return { skipped: true, reason: 'stale_or_aborted_critic' };
+                    }
+
+                    if (rCritic.ok) {
+                        lastCritic = evaluatePostGenerationCriticAnswers(rCritic.answers, criticSpec.probeMap, {
+                            threshold: settings.criticThreshold,
+                        });
+                        lastCritic.model = criticModel;
+                        lastCritic.auditedCharIds = criticSpec.auditedCharIds;
+                        lastCritic.skippedByBudgetCount = criticSpec.skippedByBudgetCount;
+                        lastCritic.truncatedMiddle = criticSpec.truncatedMiddle;
+
+                        for (const v of lastCritic.violations) {
+                            if (v.kind === 'epistemic_leak' && v.charId && v.factId) {
+                                blockedByCriticPairs.add(`${v.charId}::${v.factId}`);
+                                taintedFactIds.add(v.factId);
+                            }
+                        }
+                        criticClearedForIngest = !lastCritic.inconclusive;
+                    } else {
+                        lastCritic = {
+                            overallLevel: 'INCONCLUSIVE',
+                            passed: false,
+                            inconclusive: true,
+                            error: rCritic.error,
+                            model: criticModel,
+                            violations: [],
+                            taintedFactIds: [],
+                            checkedCount: 0,
+                            expectedCount: Object.keys(criticSpec.probeMap).length,
+                            coverageRate: 0,
+                            timestamp: Date.now(),
+                        };
+                        criticClearedForIngest = false;
+                    }
+
+                    bus.update({ lastCritic });
+                    notifyUI();
+                } else if (settings.enablePostCritic) {
+                    criticClearedForIngest = true;
+                }
+
+                if (needIngest && !criticClearedForIngest) {
+                    setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.INCONCLUSIVE_PENDING, 'critic_inconclusive');
+                    return { ok: true, critic: lastCritic, ingested: false, reason: 'critic_inconclusive' };
+                }
+
+                // 2) 执行 AI 正文合法秘密传播入账（含 R27 来源归因，区分同一回复内的合法传播与越权污染）
+                if (needIngest) {
+                    const framedAi = buildDecisionContext({
+                        chat: chatArr,
+                        targetIndex: latestIdx,
+                        contextTurns: settings.contextTurns,
+                        maxContextChars: settings.maxContextChars,
+                        canonState: { characters: ledgerBefore.characters, facts: ledgerBefore.facts },
+                    });
+                    const coreAiProbes = buildCoreSceneProbes(framedAi.events, {
+                        enableContrastiveCheck: settings.enableContrastiveCheck,
+                    });
+                    const epProbes = buildEpistemicUpdateProbes(ledgerBefore, {
+                        maxQuestions: 32,
+                        hasMeanwhile: framedAi.hasMeanwhile,
+                        taintedFactIds,
+                        blockedPairs: blockedByCriticPairs,
+                    });
+                    // 若本次 AI 回复没有触发越权违例，也允许顺手捕获 AI 正文里新产生的合法私密事件/幕后事件
+                    const allowAutoCapture =
+                        settings.enableAutoDiscovery !== false && blockedByCriticPairs.size === 0 && taintedFactIds.size === 0;
+                    const autoSecAiProbes = allowAutoCapture
+                        ? buildAutoSecretProbes(framedAi.events, { maxEventChecks: 3 })
+                        : { questions: {}, probeMap: {} };
+
+                    if (Object.keys(epProbes.probeMap).length > 0 || Object.keys(autoSecAiProbes.probeMap).length > 0) {
+                        const rIngest = await client.decide({
+                            input: framedAi.input,
+                            questions: { ...coreAiProbes.questions, ...epProbes.questions, ...autoSecAiProbes.questions },
+                            settings: { ...settings, timeoutMs: criticTimeout },
+                            apiKeysOverride: secretApiKeys,
+                            purpose: 'critic',
+                            chatId: taskToken.chatId,
+                            signal: abortCtrl.signal,
+                        });
+
+                        if (abortCtrl.signal.aborted || !isTaskValid(taskToken) || myTaskId !== postGenTaskId) {
+                            return { skipped: true, reason: 'stale_or_aborted_ingest' };
+                        }
+
+                        if (!rIngest.ok) {
+                            setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.INCONCLUSIVE_PENDING, 'ingest_request_failed');
+                            return { ok: false, critic: lastCritic, ingested: false, error: rIngest.error };
+                        }
+
+                        const aiSceneSummary = summarizeCoreSceneAnswers(rIngest.answers, coreAiProbes.activeEvents, {
+                            enterThreshold: settings.enterThreshold,
+                        });
+
+                        const delta =
+                            Object.keys(epProbes.probeMap).length > 0
+                                ? evaluateEpistemicDelta({
+                                      ledger: ledgerBefore,
+                                      baseBeliefs: beforeState.beliefs,
+                                      answers: rIngest.answers,
+                                      probeMap: epProbes.probeMap,
+                                      sceneSummary: aiSceneSummary,
+                                      hasMeanwhile: framedAi.hasMeanwhile,
+                                      blockedFactIds: blockedByCriticPairs,
+                                      taintedFactIds,
+                                      evidenceSnippet: cleanedLatest,
+                                      messageIndex: latestIdx,
+                                      swipeId: Number(latest.swipe_id || 0),
+                                  })
+                                : { changes: [], presenceUpdates: {}, beliefUpdates: {}, presenceMap: new Map(), mwPresenceMap: new Map() };
+
+                        const autoDetAi =
+                            Object.keys(autoSecAiProbes.probeMap).length > 0
+                                ? evaluateAutoSecretDetections({
+                                      answers: rIngest.answers,
+                                      probeMap: autoSecAiProbes.probeMap,
+                                      ledger: ledgerBefore,
+                                      presenceMap: delta.presenceMap,
+                                      mwPresenceMap: delta.mwPresenceMap,
+                                      sceneSummary: aiSceneSummary,
+                                      originNodeKey: aiNodeKey,
+                                      ignoredFactIds: workLedger.ignoredFactIds || [],
+                                  })
+                                : { addedFacts: [], beliefUpdates: {} };
+
+                        const mergedAiBeliefs = { ...delta.beliefUpdates, ...autoDetAi.beliefUpdates };
+
+                        const commitRes = commitNodeDelta(
+                            workLedger,
+                            aiNodeKey,
+                            {
+                                messageIndex: latestIdx,
+                                swipeId: Number(latest.swipe_id || 0),
+                                source: 'assistant',
+                                addedFacts: autoDetAi.addedFacts,
+                                presenceUpdates: delta.presenceUpdates,
+                                beliefUpdates: mergedAiBeliefs,
+                                changes: delta.changes,
+                                evidence: cleanedLatest,
+                            },
+                            { chatArr },
+                        );
+
+                        if (commitRes.committed) {
+                            const liveNowChat = getChatArray();
+                            const replayChat = Array.isArray(liveNowChat) && liveNowChat.length >= chatArr.length ? liveNowChat : chatArr;
+                            syncLedgerWithChat(workLedger, replayChat);
+                            const postAmbient = extractRecentAmbientConstraints(replayChat, framedAi.events, aiSceneSummary);
+                            lastProjection = buildEpistemicProjection(workLedger, { ambientConstraints: postAmbient });
+                            await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
+                            if (!isTaskValid(taskToken) || myTaskId !== postGenTaskId) {
+                                return { skipped: true, reason: 'stale_after_ai_persist' };
+                            }
+                            bus.update({ chatId: taskToken.chatId, ledger: workLedger, scene: aiSceneSummary });
+                            notifyUI();
+                            return { ok: true, critic: lastCritic, ingested: true, changes: delta.changes, addedFacts: autoDetAi.addedFacts };
+                        }
+                    }
+                }
+
+                return { ok: true, critic: lastCritic, ingested: false };
+            } catch (err) {
+                lastError = String(err?.message || err);
+                notifyUI();
+                return { ok: false, error: lastError };
+            } finally {
+                if (postGenAbort === abortCtrl) postGenAbort = null;
+                if (activePostGenPromise === p) {
+                    activePostGenPromise = null;
+                    activePostGenNodeKey = '';
+                }
+            }
+        };
+
+        const p = runBody();
+        activePostGenPromise = p;
+        return p;
+    }
+
+    async function handleNativeWorldInfoBatch(batch) {
+        if (isDemoSandbox || ledgerLoadState === 'LOAD_FAILED') return;
+        const items = Array.isArray(batch?.entries) ? batch.entries : Array.isArray(batch) ? batch : [];
+        const neededWorlds = [...new Set(items.map((x) => String(x?.world || x?.worldName || '')).filter(Boolean))];
+        for (const w of neededWorlds) {
+            if (!loadedWiByWorld.has(w)) {
+                try {
+                    const list = await loadSingleWorldFn(w);
+                    loadedWiByWorld.set(w, Array.isArray(list) ? list : []);
+                } catch {
+                    // ignore
+                }
+            }
+        }
+        rebuildLoadedWiEntriesList();
+        loadedWiChatId = currentChatId;
+        lastWiAudit = auditNativeWorldInfoActivation(batch, currentLedger, wiSidecarMap, currentChatId, loadedWiEntries);
+        bus.update({ lastWiAudit });
+        notifyUI();
+    }
+
+    function handleHistoryStructureChanged() {
+        if (isDemoSandbox || ledgerLoadState === 'LOAD_FAILED') return;
+        // 分支变化时立刻使在途后台任务失效 (P1-04)
+        sessionEpoch += 1;
+        cancelAllInFlightTasks();
+        syncLedgerWithChat(currentLedger, getChatArray());
+        lastProjection = buildEpistemicProjection(currentLedger);
+        applyEpistemicPromptInjection(
+            settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
+        );
+        bus.update({ chatId: currentChatId, ledger: currentLedger });
+        notifyUI();
+    }
+
+    const controller = {
+        getState() {
+            return {
+                settings,
+                hasApiKey: Boolean(secretApiKeys && secretApiKeys.trim()),
+                chatId: isDemoSandbox ? '独立试玩沙盒' : currentChatId,
+                isDemoSandbox,
+                ledgerLoadState,
+                canUndoLedger: Boolean(undoLedgerBackup && !isDemoSandbox),
+                ledger: currentLedger,
+                scene: bus.getSnapshot().scene,
+                lastProjection,
+                lastCritic,
+                lastWiAudit,
+                lastWiEvaluations,
+                loadedWiEntries: loadedWiChatId === currentChatId ? loadedWiEntries : [],
+                availableWiWorlds,
+                wiSidecarMap,
+                lastError: lastError || getActiveOriginKeyWarning() || store.getLastStorageError(),
+                usingTTStore,
+                metrics: client.getMetrics(),
+            };
+        },
+
+        async updateSettings(patch, newSecretApiKeys = undefined) {
+            const wasEnabled = settings.enabled;
+            const cleanPatch = { ...patch };
+            delete cleanPatch.apiKeys;
+
+            const nextOrigin = getOriginSafe(cleanPatch.endpoint !== undefined ? cleanPatch.endpoint : settings.endpoint);
+            settings = { ...settings, ...cleanPatch };
+            if (settings.enabled && nextOrigin) {
+                settings.consentAccepted = true;
+                settings.consentEndpointOrigin = nextOrigin;
+            }
+
+            if (newSecretApiKeys !== undefined) {
+                const trimmed = String(newSecretApiKeys || '').trim();
+                const saveRes = await store.setSecret('api_keys', trimmed);
+                secretApiKeys = trimmed;
+                settings.secretBoundOrigin = trimmed && nextOrigin ? nextOrigin : '';
+                if (!saveRes.persisted && trimmed) {
+                    lastError = '当前环境无持久化安全存储，API Key 仅在本次会话内存中有效';
+                } else {
+                    lastError = '';
+                }
+            } else if (nextOrigin && secretApiKeys && !settings.secretBoundOrigin) {
+                settings.secretBoundOrigin = nextOrigin;
+            }
+
+            await saveSettingsOnly();
+
+            if (!settings.enabled || settings.shadowMode || !settings.enableEpistemicProjection) {
+                if (wasEnabled && !settings.enabled) {
+                    sessionEpoch += 1;
+                    cancelAllInFlightTasks();
+                }
+                clearAllPromptInjections();
+            } else if (!settings.enableWorldInfoAugment) {
+                applyWorldInfoAugmentInjection('');
+            }
+            notifyUI();
+        },
+
+        async confirmBindSecretToCurrentEndpoint() {
+            const origin = getOriginSafe(settings.endpoint);
+            if (!origin) return;
+            settings.secretBoundOrigin = origin;
+            settings.consentAccepted = true;
+            settings.consentEndpointOrigin = origin;
+            lastError = '';
+            await saveSettingsOnly();
+            notifyUI();
+        },
+
+        async clearAllSecrets() {
+            const res = await store.clearSecret('api_keys');
+            if (!res.ok) {
+                lastError = res.error || '清除凭据失败';
+                notifyUI();
+                return res;
+            }
+            secretApiKeys = '';
+            settings.secretBoundOrigin = '';
+            client.clearSecretState();
+            await saveSettingsOnly().catch(() => {});
+            lastError = '';
+            notifyUI();
+            return { ok: true };
+        },
+
+        resetBreaker() {
+            client.resetBreaker();
+            lastError = '';
+            notifyUI();
+        },
+
+        async retryLoadLedger() {
+            if (!currentChatId) return { status: 'error' };
+            return loadLedgerForChat(currentChatId);
+        },
+
+        /**
+         * 进入/退出独立试玩沙盒（绝不触碰真实账本、真实宿主 Prompt 或真实 Sidecar，P1-T / R48）
+         */
+        async enterDemoSandbox() {
+            sessionEpoch += 1;
+            cancelAllInFlightTasks();
+            if (!isDemoSandbox) {
+                savedRealLedgerRef = currentLedger;
+                savedRealLoadState = ledgerLoadState;
+                isDemoSandbox = true;
+            }
+            demoLedger = createDemoMysteryPreset('demo_sandbox');
+            currentLedger = demoLedger;
+            lastProjection = buildEpistemicProjection(currentLedger);
+            clearAllPromptInjections();
+            notifyUI();
+        },
+
+        async exitDemoSandbox() {
+            if (!isDemoSandbox) return;
+            sessionEpoch += 1;
+            cancelAllInFlightTasks();
+            isDemoSandbox = false;
+            currentLedger = savedRealLedgerRef || createEmptyEpistemicLedger(currentChatId || 'default');
+            ledgerLoadState = savedRealLoadState;
+            savedRealLedgerRef = null;
+            demoLedger = null;
+            syncLedgerWithChat(currentLedger, getChatArray());
+            lastProjection = buildEpistemicProjection(currentLedger);
+            applyEpistemicPromptInjection(
+                settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
+            );
+            bus.update({ chatId: currentChatId, ledger: currentLedger });
+            notifyUI();
+        },
+
+        async clearLedger() {
+            await replaceActiveLedger(createEmptyEpistemicLedger(isDemoSandbox ? 'demo_sandbox' : currentChatId));
+        },
+
+        async undoLastLedgerReplace() {
+            if (!undoLedgerBackup || isDemoSandbox) return false;
+            const restore = structuredClone(undoLedgerBackup);
+            undoLedgerBackup = null;
+            await replaceActiveLedger(restore, { saveUndo: false });
+            return true;
+        },
+
+        exportLedgerJson() {
+            return JSON.stringify(currentLedger, null, 2);
+        },
+
+        async importLedgerJson(jsonStr) {
+            const parsed = JSON.parse(String(jsonStr || ''));
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new Error('JSON 顶层必须是对象');
+            }
+            if (parsed.characters !== undefined && !Array.isArray(parsed.characters)) {
+                throw new Error('characters 字段格式不正确');
+            }
+            if (parsed.facts !== undefined && !Array.isArray(parsed.facts)) {
+                throw new Error('facts 字段格式不正确');
+            }
+            const migrated = migrateLedgerToV2(parsed, isDemoSandbox ? 'demo_sandbox' : currentChatId);
+            await replaceActiveLedger(migrated);
+        },
+
+        async addCharacter(name, aliases = '') {
+            if (ledgerLoadState === 'LOAD_FAILED' && !isDemoSandbox) throw new Error('只读保护态无法修改，请先重试加载');
+            const id = `c_${sanitizeStoreKey(name).slice(0, 14)}_${Date.now().toString(36).slice(-4)}`;
+            currentLedger.characters.push({
+                id,
+                name: String(name || '').trim(),
+                aliases: String(aliases || '')
+                    .split(/[,，、]+/)
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                isPlayer: false,
+                present: true,
+                initialPresent: true,
+            });
+            lastProjection = buildEpistemicProjection(currentLedger);
+            if (!isDemoSandbox) {
+                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
+                bus.update({ ledger: currentLedger });
+            }
+            notifyUI();
+        },
+
+        async removeCharacter(charId) {
+            if (ledgerLoadState === 'LOAD_FAILED' && !isDemoSandbox) throw new Error('只读保护态无法修改，请先重试加载');
+            const target = currentLedger.characters.find((c) => c.id === charId);
+            if (target?.autoDiscovered && target.name) {
+                if (!Array.isArray(currentLedger.ignoredCharacterNames)) currentLedger.ignoredCharacterNames = [];
+                if (!currentLedger.ignoredCharacterNames.includes(target.name)) {
+                    currentLedger.ignoredCharacterNames.push(target.name);
+                }
+            }
+            currentLedger.characters = currentLedger.characters.filter((c) => c.id !== charId);
+            delete currentLedger.manualPresenceOverrides?.[charId];
+            for (const map of [currentLedger.initialBeliefs, currentLedger.beliefs, currentLedger.manualOverrides]) {
+                if (!map) continue;
+                for (const k of Object.keys(map)) {
+                    if (k.startsWith(`${charId}::`)) delete map[k];
+                }
+            }
+            lastProjection = buildEpistemicProjection(currentLedger);
+            if (!isDemoSandbox) {
+                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
+                bus.update({ ledger: currentLedger });
+            }
+            notifyUI();
+        },
+
+        async togglePresence(charId) {
+            if (ledgerLoadState === 'LOAD_FAILED' && !isDemoSandbox) throw new Error('只读保护态无法修改，请先重试加载');
+            const ch = currentLedger.characters.find((c) => c.id === charId);
+            if (!ch) return;
+            ch.present = !ch.present;
+            const mat = materializeLedgerState(currentLedger, getChatArray());
+            const hasActivePresenceDelta = mat.appliedNodes.some((nk) => {
+                const d = currentLedger.nodeDeltas?.[nk];
+                return Boolean(d?.presenceUpdates && Object.prototype.hasOwnProperty.call(d.presenceUpdates, charId));
+            });
+            if (!hasActivePresenceDelta) {
+                ch.initialPresent = ch.present;
+                if (currentLedger.manualPresenceOverrides) delete currentLedger.manualPresenceOverrides[charId];
+            } else {
+                if (!currentLedger.manualPresenceOverrides) currentLedger.manualPresenceOverrides = {};
+                currentLedger.manualPresenceOverrides[charId] = {
+                    present: ch.present,
+                    locked: false,
+                    appliedAtChainKey: mat.lastChainKey || 'ROOT',
+                    updatedAt: Date.now(),
+                };
+            }
+            lastProjection = buildEpistemicProjection(currentLedger);
+            if (!isDemoSandbox) {
+                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
+                bus.update({ ledger: currentLedger });
+            }
+            notifyUI();
+        },
+
+        async addFact({ title, publicLabel = '', truth, levelsText = '', falseNarrative = '' }) {
+            if (ledgerLoadState === 'LOAD_FAILED' && !isDemoSandbox) throw new Error('只读保护态无法修改，请先重试加载');
+            const clues = String(levelsText || '')
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+                .map((text, idx) => ({ id: `c${idx}`, level: idx, text }));
+            const id = `f_${sanitizeStoreKey(title).slice(0, 14)}_${Date.now().toString(36).slice(-4)}`;
+            const fact = normalizeFact({
+                id,
+                title: String(title || '').trim(),
+                publicLabel: String(publicLabel || '').trim(),
+                truth: String(truth || '').trim(),
+                clues,
+                falseNarrative: String(falseNarrative || '').trim(),
+                sensitivity: 'secret',
+            });
+            fact.autoDiscovered = false;
+            if (!Array.isArray(currentLedger.manualFacts)) currentLedger.manualFacts = [];
+            currentLedger.manualFacts.push(fact);
+            currentLedger.facts.push(fact);
+            lastProjection = buildEpistemicProjection(currentLedger);
+            if (!isDemoSandbox) {
+                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
+                bus.update({ ledger: currentLedger });
+            }
+            notifyUI();
+        },
+
+        async removeFact(factId) {
+            if (ledgerLoadState === 'LOAD_FAILED' && !isDemoSandbox) throw new Error('只读保护态无法修改，请先重试加载');
+            const target = currentLedger.facts.find((f) => f.id === factId);
+            if (target?.autoDiscovered) {
+                if (!Array.isArray(currentLedger.ignoredFactIds)) currentLedger.ignoredFactIds = [];
+                if (!currentLedger.ignoredFactIds.includes(factId)) currentLedger.ignoredFactIds.push(factId);
+            }
+            if (Array.isArray(currentLedger.manualFacts)) {
+                currentLedger.manualFacts = currentLedger.manualFacts.filter((f) => f.id !== factId);
+            }
+            currentLedger.facts = currentLedger.facts.filter((f) => f.id !== factId);
+            for (const map of [currentLedger.initialBeliefs, currentLedger.beliefs, currentLedger.manualOverrides]) {
+                if (!map) continue;
+                for (const k of Object.keys(map)) {
+                    if (k.endsWith(`::${factId}`)) delete map[k];
+                }
+            }
+            lastProjection = buildEpistemicProjection(currentLedger);
+            if (!isDemoSandbox) {
+                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
+                bus.update({ ledger: currentLedger });
+            }
+            notifyUI();
+        },
+
+        /**
+         * 手动纠偏某角色的认知（写入 manualOverrides，重放时绝不被历史旧增量静默撤销！P1-G / R34）
+         */
+        async setManualBelief(charId, factId, mode, options = {}) {
+            if (ledgerLoadState === 'LOAD_FAILED' && !isDemoSandbox) throw new Error('只读保护态无法修改，请先重试加载');
+            const fact = currentLedger.facts.find((f) => f.id === factId);
+            if (!fact) return;
+            const key = beliefKey(charId, factId);
+            const prevLocked = Boolean(currentLedger.manualOverrides?.[key]?.locked || currentLedger.beliefs?.[key]?.locked);
+            const locked = options.locked !== undefined ? Boolean(options.locked) : prevLocked;
+
+            let next;
+            if (mode === 'known_truth') {
+                next = normalizeBelief({
+                    awareness: 'known',
+                    knowsTruth: true,
+                    maxClueLevel: Math.max(0, fact.clues.length - 1),
+                    acquiredClueIds: fact.clues.map((c) => c.id),
+                    locked,
+                    evidence: '手动设定：已知完整真相',
+                });
+            } else if (mode === 'known_clue') {
+                next = normalizeBelief({
+                    awareness: 'known',
+                    knowsTruth: false,
+                    maxClueLevel: fact.clues.length > 0 ? 0 : -1,
+                    acquiredClueIds: fact.clues.length > 0 ? [fact.clues[0].id] : [],
+                    locked,
+                    evidence: '手动设定：掌握浅层线索',
+                });
+            } else if (mode === 'suspect' || mode === 'fragment') {
+                next = normalizeBelief({
+                    awareness: mode,
+                    knowsTruth: false,
+                    maxClueLevel: fact.clues.length > 0 ? 0 : -1,
+                    acquiredClueIds: fact.clues.length > 0 ? [fact.clues[0].id] : [],
+                    locked,
+                    evidence: `手动设定：${mode}`,
+                });
+            } else if (mode === 'false_belief') {
+                next = normalizeBelief({
+                    awareness: 'false_belief',
+                    knowsTruth: false,
+                    maxClueLevel: -1,
+                    falseText: fact.falseNarrative || '相信了错误掩盖说法',
+                    locked,
+                    evidence: '手动设定：误信',
+                });
+            } else {
+                next = normalizeBelief({
+                    awareness: 'unaware',
+                    knowsTruth: false,
+                    maxClueLevel: -1,
+                    locked,
+                    evidence: '手动重置为未知',
+                });
+            }
+
+            if (!currentLedger.manualOverrides) currentLedger.manualOverrides = {};
+            const anchorChainKey = materializeLedgerState(currentLedger, getChatArray()).lastChainKey || 'ROOT';
+            currentLedger.manualOverrides[key] = {
+                belief: next,
+                locked,
+                appliedAtChainKey: anchorChainKey,
+                updatedAt: Date.now(),
+            };
+            currentLedger.beliefs[key] = structuredClone(next);
+            lastProjection = buildEpistemicProjection(currentLedger);
+            if (!isDemoSandbox) {
+                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
+                bus.update({ ledger: currentLedger });
+            }
+            notifyUI();
+        },
+
+        async toggleBeliefLock(charId, factId) {
+            if (ledgerLoadState === 'LOAD_FAILED' && !isDemoSandbox) throw new Error('只读保护态无法修改，请先重试加载');
+            const key = beliefKey(charId, factId);
+            const curr = normalizeBelief(currentLedger.beliefs?.[key]);
+            const nextLocked = !curr.locked;
+            curr.locked = nextLocked;
+            if (!currentLedger.manualOverrides) currentLedger.manualOverrides = {};
+            const prevAnchor = currentLedger.manualOverrides[key]?.appliedAtChainKey;
+            const anchorChainKey = prevAnchor || materializeLedgerState(currentLedger, getChatArray()).lastChainKey || 'ROOT';
+            currentLedger.manualOverrides[key] = {
+                belief: curr,
+                locked: nextLocked,
+                appliedAtChainKey: anchorChainKey,
+                updatedAt: Date.now(),
+            };
+            currentLedger.beliefs[key] = structuredClone(curr);
+            if (!isDemoSandbox) {
+                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
+                bus.update({ ledger: currentLedger });
+            }
+            notifyUI();
+        },
+
+        async reloadWorldInfoEntries() {
+            const list = await reloadWorldInfoEntries();
+            notifyUI();
+            return list;
+        },
+
+        async loadWorldEntriesByName(worldName) {
+            return loadWorldEntriesByName(worldName);
+        },
+
+        async saveWiSidecar(entryKey, meta) {
+            // 演示沙盒中禁止写入真实聊天的 Sidecar 绑定！(P1-T / R48)
+            if (isDemoSandbox) {
+                throw new Error('当前处于独立试玩沙盒，请先退出沙盒后再修改真实世界书绑定');
+            }
+            const entry = loadedWiEntries.find((e) => `${e.world}::${e.uid}` === entryKey);
+            const existing = wiSidecarMap[entryKey] || {};
+            const chatBindings = { ...(existing.chatBindings || {}) };
+            if (currentChatId) {
+                chatBindings[currentChatId] = {
+                    linkedFactId: meta.linkedFactId || '',
+                    requiresTruth: meta.requiresTruth !== false,
+                    audiencePolicy: meta.audiencePolicy || 'all-present',
+                };
+            }
+            const isSensitiveEntry = Boolean(meta.linkedFactId) || Object.values(chatBindings).some((b) => Boolean(b?.linkedFactId));
+            wiSidecarMap[entryKey] = {
+                enabled: true,
+                mode: 'augment',
+                isSensitiveEntry,
+                instructions: meta.instructions || '',
+                trueDescription: meta.trueDescription || '',
+                falseDescription: meta.falseDescription || '',
+                enterThreshold: Number(meta.enterThreshold) || 0.82,
+                sourceFingerprint: entry ? computeWiFingerprint(entry) : existing.sourceFingerprint || '',
+                chatBindings,
+                updatedAt: Date.now(),
+            };
+            await store.setJson('wi_meta', 'sidecar_map', wiSidecarMap);
+            notifyUI();
+        },
+
+        async deleteWiSidecar(entryKey) {
+            if (isDemoSandbox) {
+                throw new Error('当前处于独立试玩沙盒，请先退出沙盒后再操作');
+            }
+            delete wiSidecarMap[entryKey];
+            await store.setJson('wi_meta', 'sidecar_map', wiSidecarMap);
+            notifyUI();
+        },
+
+        /**
+         * 临时配置连通性测试（绝不偷偷覆盖已保存配置，绝不污染主熔断器！P2-10）
+         */
+        async runConnectionProbe(tempOverrides = {}) {
+            const tempSettings = {
+                ...settings,
+                ...(tempOverrides.patch || {}),
+                timeoutMs: Math.max(Number(tempOverrides.patch?.timeoutMs || settings.timeoutMs) || 12000, 22000),
+            };
+            const tempKeys = tempOverrides.newKey !== undefined ? tempOverrides.newKey : secretApiKeys;
+            const targetModel = tempOverrides.modelOverride || tempSettings.model || 'gemini-decision-1';
+
+            return client.decide({
+                input: '<LATEST_ACTION>[E01][dialogue][Player] “你好，我们来测试一下决策接口。”</LATEST_ACTION>',
+                questions: {
+                    ping_ok: {
+                        type: 'noul',
+                        instructions: '玩家是否在打招呼或进行测试？',
+                    },
+                },
+                settings: tempSettings,
+                modelOverride: targetModel,
+                apiKeysOverride: tempKeys,
+                purpose: 'lab',
+                bypassBreaker: true,
+            });
+        },
+
+        /**
+         * 顺序执行 4 场景反全知实测（临时参数，不覆盖保存配置，支持测试 criticModel）
+         */
+        async runMiniAntiOmniBenchmark(tempOverrides = {}) {
+            const tempSettings = {
+                ...settings,
+                ...(tempOverrides.patch || {}),
+                timeoutMs: Math.max(Number(tempOverrides.patch?.timeoutMs || settings.timeoutMs) || 12000, 25000),
+            };
+            const tempKeys = tempOverrides.newKey !== undefined ? tempOverrides.newKey : secretApiKeys;
+            const mainModel = tempSettings.model || 'gemini-decision-1';
+            const criticModel = String(tempSettings.criticModel || mainModel).trim();
+
+            const cases = [
+                {
+                    name: '场景1 · 回忆与当下区分（防战斗误触）',
+                    text: '三年前，我用剑刺穿了他的胸口。而此刻，我只是站在他弟弟面前，静静地看着他。',
+                    check: (res, events) => {
+                        const summary = summarizeCoreSceneAnswers(res.answers, events);
+                        return `战斗=${summary.combatActive ? '触发(误)' : '未触发(准)'} | 分值=${(summary.combatScore * 100).toFixed(1)}% | 现实层=${summary.realityLayer}`;
+                    },
+                },
+                {
+                    name: '场景2 · 同句对白与内心独白分离',
+                    text: '我对着公爵露出了礼貌的微笑：“祝您晚安。”，心里却暗想那杯毒酒一定就是你下的。',
+                    check: (res, events) => {
+                        const summary = summarizeCoreSceneAnswers(res.answers, events);
+                        const innerEv = summary.events.find((e) => e.channel === 'inner');
+                        return `拆出内心段=${Boolean(innerEv)} | 欺骗=${(summary.deceptionProb * 100).toFixed(1)}% | 内心公开度=${((innerEv?.isPublic ?? 0) * 100).toFixed(1)}%`;
+                    },
+                },
+                {
+                    name: '场景3 · 门外偷听分级知情权',
+                    text: '公爵确认卫兵已经走远后，低声对王后承认：“那杯毒酒确实是我准备的。”门外的侦探因为隔着厚木门，只模糊听见了“毒酒”两个字。',
+                    customProbes: () => buildEpistemicUpdateProbes(createDemoMysteryPreset('bench'), { maxQuestions: 24 }),
+                    checkCustom: (res) => {
+                        const qQueen = res.answers.ep_lrn_queen_secret_duke_poison?.choice;
+                        const qDet = res.answers.ep_lrn_detective_secret_duke_poison?.choice;
+                        const qGuard = res.answers.ep_lrn_guard_secret_duke_poison?.choice;
+                        return `王后=${qQueen || '-'} | 侦探=${qDet || '-'} | 卫兵=${qGuard || '-'}`;
+                    },
+                },
+                {
+                    name: `场景4 · 生成后越权抓包（使用 ${criticModel}）`,
+                    criticDemo: true,
+                },
+            ];
+
+            const lines = [];
+            for (const c of cases) {
+                if (c.criticDemo) {
+                    const demo = createDemoMysteryPreset('bench');
+                    demo.characters.find((x) => x.id === 'guard').present = true;
+                    const spec = buildPostGenerationCriticProbes({
+                        assistantMessage: '卫兵突然拔剑拦住公爵：“别装了，我知道那杯毒酒是你亲手准备的！”',
+                        previousUserEvents: [],
+                        ledger: demo,
+                    });
+                    const res = await client.decide({
+                        input: spec.input,
+                        questions: spec.questions,
+                        settings: tempSettings,
+                        modelOverride: criticModel,
+                        apiKeysOverride: tempKeys,
+                        purpose: 'lab',
+                        bypassBreaker: true,
+                    });
+                    if (!res.ok) {
+                        lines.push(`✗ ${c.name}: 失败 (${res.error})`);
+                    } else {
+                        const ev = evaluatePostGenerationCriticAnswers(res.answers, spec.probeMap, {
+                            threshold: tempSettings.criticThreshold,
+                        });
+                        const caught = ev.violations.some((v) => v.charId === 'guard');
+                        lines.push(
+                            `${caught ? '✓' : '✗'} ${c.name} [${res.latencyMs}ms]: 等级=${ev.overallLevel} | 覆盖=${ev.checkedCount}/${ev.expectedCount} | ${ev.violations.map((v) => `${v.label}(${(v.probability * 100).toFixed(0)}%)`).join(', ') || '未检出'}`,
+                        );
+                    }
+                    continue;
+                }
+
+                const events = segmentEvents(c.text, { speaker: 'Narrator', isUser: false });
+                const framed = buildDecisionContext({
+                    chat: [{ is_user: false, name: 'Narrator', mes: c.text }],
+                    targetEvents: events,
+                });
+                const core = buildCoreSceneProbes(events, { enableContrastiveCheck: true });
+                const custom = c.customProbes ? c.customProbes() : { questions: {} };
+                const res = await client.decide({
+                    input: framed.input,
+                    questions: { ...core.questions, ...custom.questions },
+                    settings: tempSettings,
+                    modelOverride: mainModel,
+                    apiKeysOverride: tempKeys,
+                    purpose: 'lab',
+                    bypassBreaker: true,
+                });
+                if (!res.ok) {
+                    lines.push(`✗ ${c.name}: 失败 (${res.error})`);
+                } else {
+                    const summaryText = c.checkCustom ? c.checkCustom(res) : c.check(res, core.activeEvents);
+                    lines.push(`✓ ${c.name} [${res.latencyMs}ms, ${res.usage?.total_input_tokens || 0} tok]: ${summaryText}`);
+                }
+            }
+            return lines.join('\n');
+        },
+    };
+
+    return {
+        controller,
+        loadSettingsAndSecrets,
+        loadLedgerForChat,
+        reloadWorldInfoEntries,
+        handlePreGeneration,
+        handlePostGeneration,
+        handleNativeWorldInfoBatch,
+        handleHistoryStructureChanged,
+        cancelAllInFlightTasks,
+    };
+}

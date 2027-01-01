@@ -1,0 +1,655 @@
+/**
+ * Veil-TT Multi-Scene Context Framer & Event Parser (v0.2.1)
+ *
+ * 根因修复：
+ *  - P1-C：先剥离 <thinking>/<erii_draft>/<UpdateVariable> 等噪声祖先块，再抽取合法正文里的 <meanwhile>；
+ *  - P1-A (R36)：修复 limit===1 除零 NaN 蒸发两句 <meanwhile>；hasMeanwhile 从原文独立透传；
+ *  - P1-D (R22)：带引号栈的状态机拆分同句混合对白与内心独白，不切引号内部，支持 dialogue->inner->dialogue；
+ *  - P1-P：MVU 白名单改为精确键名 + 敏感路径黑名单，绝不做子串匹配；
+ *  - P2-12：显式判断 targetIndex == null，避免 Number(null)===0 错取首条。
+ */
+
+const STRIP_BLOCKS_RE = [
+    /<UpdateVariable>[\s\S]*?<\/UpdateVariable>/gi,
+    /<JSONPatch>[\s\S]*?<\/JSONPatch>/gi,
+    /<StatusPlaceHolderImpl\s*\/?>/gi,
+    /<([a-z0-9_-]*(?:thinking|thought|cot|reasoning|analysis|draft|theater|whisper|options|disclaimer|scene_card|summary|memory|status_block|stat_bar))\b[^>]*>[\s\S]*?<\/\1>/gi,
+    /<details\b[^>]*>[\s\S]*?<\/details>/gi,
+    /<style[\s\S]*?<\/style>/gi,
+    /<script[\s\S]*?<\/script>/gi,
+    /<!--[\s\S]*?-->/g,
+];
+
+const CONTENT_CONTAINER_RE = /<(?:content|maintext|narrative)\b[^>]*>([\s\S]*?)<\/(?:content|maintext|narrative)>/gi;
+const STORY_EXTRACT_RE = /<(?:story)\b[^>]*>([\s\S]*?)<\/(?:story)>/gi;
+const MEANWHILE_EXTRACT_RE = /<meanwhile\b[^>]*>([\s\S]*?)<\/meanwhile>/gi;
+const OOC_LINE_RE = /^\s*(?:\(\s*OOC|\[\s*OOC|（\s*OOC|\/\/\s*OOC|OOC\s*[:：])/i;
+const HEADER_LINE_RE = /^\s*(?:[#*=\-—·◆●✿★【\[]*\s*)?(?:公元?\d{4}年|第[一二三四五六七八九十百0-9]+[卷章幕节回]|时间[:：]|地点[:：]|场景[:：]|Chapter\s+\d+)/i;
+const INNER_HINT_RE = /(?:心中暗想|心想|心里想|暗自思忖|内心独白|暗暗想到|心里暗暗|心里却|心里暗想|心道|腹诽|心里默念|thought to (?:himself|herself|themselves)|mentally)/i;
+const SPEECH_RESUME_RE = /(?:随后|接着|然后|随即|又|转头|抬头|开口|连忙|故意|大声|低声|冷笑|微笑)?(?:说道|说|喊道|喊|道|问道|问|答道|回道|叫道|低语|笑说|冷声说|开口说|喊了一句)\s*[:：]?\s*(?=[“"「『])/;
+const QUOTE_RE = /[“"「『]([^”"」』]{2,})[”"」』]/;
+
+const ESCAPE_CONTAINER_TAGS_RE = /<\/?(?:DECISION_CONTEXT|TASK_POLICY|CANON_STATE|ACTIVE_SCENE|RECENT_TURNS|LATEST_ACTION|PARALLEL_MEANWHILE_SCENE|EXTRA_REFERENCE|CRITIC_REVIEW_CONTEXT|ASSISTANT_REPLY|PREVIOUS_USER_INNER_THOUGHTS)\b[^>]*>/gi;
+
+// 严格精确键名白名单 + 敏感路径黑名单（杜绝 P1-P 子串误匹配）
+const MVU_ALLOWED_EXACT_KEYS = new Set([
+    'location', 'place', 'area', 'room', 'scene', 'current_location', 'current_scene',
+    'time', 'date', 'day', 'clock', 'weather', 'season', 'chapter',
+    'hp', 'mp', 'sp', 'stamina', 'energy', 'mood', 'status', 'condition', 'pose', 'outfit',
+    '地点', '场景', '位置', '时间', '日期', '天气', '章节', '状态', '心情', '体力', '生命', '魔力', '服装',
+]);
+
+const MVU_FORBIDDEN_SEGMENTS = new Set([
+    'secret', 'secrets', 'hidden', 'truth', 'spoiler', 'spoilers', 'private', 'internal',
+    'gm', 'plot', 'mystery', 'killer', 'culprit', 'clue', 'clues', 'belief', 'beliefs',
+    '秘密', '隐藏', '真相', '剧透', '幕后', '凶手', '线索', '内情',
+]);
+
+export function sanitizeForXmlContainer(text) {
+    return String(text || '').replace(ESCAPE_CONTAINER_TAGS_RE, '[tag_escaped]');
+}
+
+function stripNoiseBlocks(text) {
+    let out = String(text || '');
+    for (const re of STRIP_BLOCKS_RE) {
+        out = out.replace(re, '\n');
+    }
+    return out;
+}
+
+function stripHtmlTagsOnly(text) {
+    return String(text || '')
+        .replace(/<\/?(?:div|span|details|summary|table|tr|td|th|p|br|font|b|i|em|strong|content|story|maintext|narrative|meanwhile|skill|气运)[^>]*>/gi, '\n')
+        .replace(/\r\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
+/**
+ * 分离提取主叙事正文与 <meanwhile> 平行场景正文
+ * 顺序：先剥离 <thinking>/<*_draft>/<UpdateVariable> 等噪声祖先块（修复 P1-C），再从合法正文抽 <meanwhile>！
+ * 容器提取守卫：仅当 <content>/<maintext>/<story> 真正承载了大部分正文时才采纳，防止 30 字 <story> 章节小标题吞掉 3000 字正文！
+ */
+export function extractNarrativeChannels(rawText) {
+    const withoutNoise = stripNoiseBlocks(rawText);
+
+    const meanwhileParts = [];
+    const withoutMeanwhile = withoutNoise.replace(MEANWHILE_EXTRACT_RE, (_m, inner) => {
+        const cleanedInner = stripHtmlTagsOnly(inner);
+        if (cleanedInner) meanwhileParts.push(cleanedInner);
+        return '\n';
+    });
+
+    const fallbackFull = stripHtmlTagsOnly(withoutMeanwhile);
+
+    const pickContainerIfSubstantial = (re) => {
+        const parts = [...withoutMeanwhile.matchAll(re)]
+            .map((m) => stripHtmlTagsOnly(m[1]))
+            .filter(Boolean);
+        if (parts.length === 0) return '';
+        const joined = parts.join('\n\n');
+        // 只有当容器内容占剩余总正文的合理比例时才作为主正文，避免短标题标签丢弃外部正文
+        if (fallbackFull.length <= 120) {
+            return joined.length >= fallbackFull.length * 0.5 ? joined : '';
+        }
+        return joined.length >= 80 && joined.length >= fallbackFull.length * 0.45 ? joined : '';
+    };
+
+    const mainText =
+        pickContainerIfSubstantial(CONTENT_CONTAINER_RE) ||
+        pickContainerIfSubstantial(STORY_EXTRACT_RE) ||
+        fallbackFull;
+    const meanwhileText = meanwhileParts.join('\n\n');
+
+    return {
+        mainText: sanitizeForXmlContainer(mainText),
+        meanwhileText: sanitizeForXmlContainer(meanwhileText),
+        hasMeanwhile: Boolean(meanwhileText),
+    };
+}
+
+export function cleanMessageText(rawText) {
+    const { mainText, meanwhileText } = extractNarrativeChannels(rawText);
+    if (!meanwhileText) return mainText;
+    return `${mainText}\n\n[平行幕后场景]\n${meanwhileText}`.trim();
+}
+
+function chunkLongParagraph(para, chunkMaxLen = 360) {
+    if (para.length <= chunkMaxLen) return [para];
+    const sentences = splitSentencesPreservingQuotes(para);
+    const chunks = [];
+    let buf = '';
+    for (const s of sentences) {
+        const piece = s.trim();
+        if (!piece) continue;
+        if (!buf) {
+            buf = piece;
+        } else if (buf.length + piece.length + 1 <= chunkMaxLen) {
+            buf += piece;
+        } else {
+            chunks.push(buf);
+            buf = piece;
+        }
+    }
+    if (buf) chunks.push(buf);
+
+    const finalChunks = [];
+    for (const c of chunks) {
+        if (c.length <= chunkMaxLen) {
+            finalChunks.push(c);
+        } else {
+            finalChunks.push(c.slice(0, Math.floor(chunkMaxLen * 0.55)));
+            finalChunks.push(c.slice(-Math.floor(chunkMaxLen * 0.45)));
+        }
+    }
+    return finalChunks;
+}
+
+/**
+ * 在引号栈外部查找首次出现的正则匹配，绝不切分引号内部！（修复 P1-D）
+ */
+function findOutsideQuotes(text, regex, startFrom = 0) {
+    const openToClose = { '“': '”', '「': '」', '『': '』' };
+    const closeSet = new Set(['”', '」', '』']);
+    const stack = [];
+    let asciiQuoteOpen = false;
+
+    const flags = regex.flags.includes('g') ? regex.flags : `${regex.flags}g`;
+    const gRe = new RegExp(regex.source, flags);
+
+    // 预先构建每个索引是否处于引号外的布尔表
+    const outside = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        const inQ = stack.length > 0 || asciiQuoteOpen;
+        outside[i] = inQ ? 0 : 1;
+
+        if (ch === '"') {
+            asciiQuoteOpen = !asciiQuoteOpen;
+        } else if (openToClose[ch]) {
+            stack.push(openToClose[ch]);
+        } else if (closeSet.has(ch) && stack.length > 0 && stack[stack.length - 1] === ch) {
+            stack.pop();
+        }
+    }
+
+    gRe.lastIndex = Math.max(0, startFrom);
+    let m;
+    while ((m = gRe.exec(text)) !== null) {
+        if (outside[m.index] === 1) {
+            return m;
+        }
+        if (m.index === gRe.lastIndex) gRe.lastIndex += 1;
+    }
+    return null;
+}
+
+/**
+ * 跳过从某位置开始的紧邻成对引号段，返回闭合引号之后的索引
+ */
+function skipImmediateQuoteSpan(text, startIdx) {
+    const openToClose = { '“': '”', '「': '」', '『': '』' };
+    let i = startIdx;
+    while (i < text.length && /[\s:：]/.test(text[i])) i += 1;
+    const ch = text[i];
+    if (!ch) return startIdx;
+
+    if (ch === '"') {
+        const end = text.indexOf('"', i + 1);
+        return end >= 0 ? end + 1 : text.length;
+    }
+    if (openToClose[ch]) {
+        const closeCh = openToClose[ch];
+        let depth = 1;
+        for (let k = i + 1; k < text.length; k++) {
+            if (text[k] === ch) depth += 1;
+            else if (text[k] === closeCh) {
+                depth -= 1;
+                if (depth === 0) return k + 1;
+            }
+        }
+        return text.length;
+    }
+    return startIdx;
+}
+
+/**
+ * 状态机拆分单句中的混合通道：支持 inner->dialogue、dialogue->inner、dialogue->inner->dialogue，且绝不切引号内部！(P1-D / R22)
+ */
+function splitMixedDialogueAndInner(sentence) {
+    const s = String(sentence || '').trim();
+    if (!s) return [];
+
+    const firstInner = findOutsideQuotes(s, INNER_HINT_RE, 0);
+    if (!firstInner) {
+        const isDial = QUOTE_RE.test(s);
+        return [{ text: s, forcedChannel: isDial ? 'dialogue' : null }];
+    }
+
+    const segments = [];
+    let cursor = 0;
+
+    // 1. 内心触发词之前如果有公开对白/动作，先切出前段
+    if (firstInner.index > 0) {
+        // 向前寻找到前一个逗号/分号/句号/破折号作为自然切点
+        let cutAt = firstInner.index;
+        const prefix = s.slice(0, firstInner.index);
+        const punctMatch = prefix.match(/.*[，,；;。！？!?—]/);
+        if (punctMatch && punctMatch[0].length > 0 && prefix.length - punctMatch[0].length <= 8) {
+            cutAt = punctMatch[0].length;
+        }
+        const before = s.slice(0, cutAt).trim();
+        if (before) {
+            segments.push({ text: before, forcedChannel: QUOTE_RE.test(before) ? 'dialogue' : 'narration' });
+            cursor = cutAt;
+        }
+    }
+
+    // 2. 内心段起始于 cursor；跳过内心提示词本身及其紧邻内心引号，检查后方是否重新转回公开对白
+    const afterHintIdx = firstInner.index + firstInner[0].length;
+    const afterInnerQuoteIdx = skipImmediateQuoteSpan(s, afterHintIdx);
+    const searchResumeFrom = Math.max(afterHintIdx, afterInnerQuoteIdx);
+
+    const resumeMatch = findOutsideQuotes(s, SPEECH_RESUME_RE, searchResumeFrom);
+    if (resumeMatch && resumeMatch.index > cursor) {
+        let resumeCut = resumeMatch.index;
+        const between = s.slice(cursor, resumeMatch.index);
+        const pMatch = between.match(/.*[，,；;。！？!?]/);
+        if (pMatch && between.length - pMatch[0].length <= 6) {
+            resumeCut = cursor + pMatch[0].length;
+        }
+        const innerPart = s.slice(cursor, resumeCut).trim();
+        const trailingPart = s.slice(resumeCut).trim();
+        if (innerPart) segments.push({ text: innerPart, forcedChannel: 'inner' });
+        if (trailingPart) {
+            segments.push({ text: trailingPart, forcedChannel: QUOTE_RE.test(trailingPart) ? 'dialogue' : 'narration' });
+        }
+    } else {
+        const innerPart = s.slice(cursor).trim();
+        if (innerPart) segments.push({ text: innerPart, forcedChannel: 'inner' });
+    }
+
+    return segments.length > 0 ? segments : [{ text: s, forcedChannel: null }];
+}
+
+function classifyChannel(text, forcedChannel = null) {
+    if (forcedChannel) return forcedChannel;
+    const t = text.trim();
+    if (!t) return 'narration';
+    if (OOC_LINE_RE.test(t)) return 'ooc';
+    if (findOutsideQuotes(t, INNER_HINT_RE, 0)) return 'inner';
+    if (QUOTE_RE.test(t)) return 'dialogue';
+    if (/^\s*[*_（(].+[*_）)]\s*$/.test(t) && INNER_HINT_RE.test(t)) return 'inner';
+    return 'narration';
+}
+
+function splitSentencesPreservingQuotes(paragraph) {
+    const out = [];
+    let buf = '';
+    let quoteDepth = 0;
+    let parenDepth = 0;
+    const openQuotes = new Set(['“', '「', '『']);
+    const closeQuotes = new Set(['”', '」', '』']);
+    const openParens = new Set(['（', '(']);
+    const closeParens = new Set(['）', ')']);
+    const trailingClosers = new Set(['”', '」', '』', '"', '）', ')']);
+
+    for (let i = 0; i < paragraph.length; i++) {
+        const ch = paragraph[i];
+        buf += ch;
+        if (openQuotes.has(ch)) quoteDepth += 1;
+        else if (closeQuotes.has(ch)) quoteDepth = Math.max(0, quoteDepth - 1);
+        else if (ch === '"') quoteDepth = quoteDepth > 0 ? 0 : 1;
+        else if (openParens.has(ch)) parenDepth += 1;
+        else if (closeParens.has(ch)) parenDepth = Math.max(0, parenDepth - 1);
+
+        if (quoteDepth === 0 && parenDepth === 0 && /[。！？!?]/.test(ch)) {
+            while (i + 1 < paragraph.length && trailingClosers.has(paragraph[i + 1])) {
+                i += 1;
+                buf += paragraph[i];
+            }
+            if (buf.trim()) out.push(buf.trim());
+            buf = '';
+        }
+    }
+    if (buf.trim()) out.push(buf.trim());
+    return out;
+}
+
+/**
+ * 信息密度优先 + 首尾保底的均衡抽样：
+ *  - 显式处理 limit <= 0 与 limit === 1（彻底修复 P1-A / R36 除零变 NaN！）
+ *  - 长篇小说超过 limit 时，死保首尾，同时优先保留含对白/内心独白/说话人标签的高剧情密度片段，不再把中段关键对话抽丢！
+ */
+function sampleBalanced(arr, limit) {
+    if (!Array.isArray(arr) || arr.length === 0 || limit <= 0) return [];
+    if (arr.length <= limit) return arr;
+    if (limit === 1) return [arr[0]];
+
+    const pickedIdx = new Set([0, arr.length - 1]);
+    const dialogueQuota = Math.max(0, Math.floor((limit - 2) / 2));
+    if (dialogueQuota > 0) {
+        const denseIndices = [];
+        for (let i = 1; i < arr.length - 1; i++) {
+            const ev = arr[i];
+            const txt = String(ev?.text || '');
+            if (ev?.channel === 'dialogue' || ev?.channel === 'inner' || /[「『“"]/.test(txt)) {
+                denseIndices.push(i);
+            }
+        }
+        if (denseIndices.length <= dialogueQuota) {
+            for (const di of denseIndices) pickedIdx.add(di);
+        } else {
+            for (let k = 0; k < dialogueQuota; k++) {
+                const pickPos = Math.round((k * (denseIndices.length - 1)) / Math.max(1, dialogueQuota - 1));
+                pickedIdx.add(denseIndices[pickPos]);
+            }
+        }
+    }
+
+    for (let i = 0; i < limit && pickedIdx.size < limit; i++) {
+        const idx = Math.round((i * (arr.length - 1)) / (limit - 1));
+        pickedIdx.add(idx);
+    }
+    for (let idx = 1; idx < arr.length - 1 && pickedIdx.size < limit; idx++) {
+        pickedIdx.add(idx);
+    }
+
+    return [...pickedIdx].sort((a, b) => a - b).map((idx) => arr[idx]);
+}
+
+function buildRawEventsFromText(cleanText, sceneName, speaker, isUser) {
+    const out = [];
+    const paragraphs = cleanText
+        .split(/\n+/)
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0 && !HEADER_LINE_RE.test(p));
+
+    for (const para of paragraphs) {
+        if (OOC_LINE_RE.test(para)) {
+            out.push({ scene: sceneName, speaker, isUser, channel: 'ooc', text: para.slice(0, 320) });
+            continue;
+        }
+        const chunks = chunkLongParagraph(para, 360);
+        for (const chunk of chunks) {
+            const sentences = splitSentencesPreservingQuotes(chunk);
+            if (sentences.length <= 2) {
+                for (const s of sentences) {
+                    for (const part of splitMixedDialogueAndInner(s)) {
+                        const channel = classifyChannel(part.text, part.forcedChannel);
+                        out.push({ scene: sceneName, speaker, isUser, channel, text: part.text });
+                    }
+                }
+            } else {
+                // 长块中分别检查是否含混合独白；无混合时保持紧凑块，有混合时细拆
+                let buf = '';
+                for (const s of sentences) {
+                    const hasInner = Boolean(findOutsideQuotes(s, INNER_HINT_RE, 0));
+                    if (hasInner) {
+                        if (buf.trim()) {
+                            out.push({ scene: sceneName, speaker, isUser, channel: classifyChannel(buf), text: buf.trim() });
+                            buf = '';
+                        }
+                        for (const part of splitMixedDialogueAndInner(s)) {
+                            out.push({ scene: sceneName, speaker, isUser, channel: classifyChannel(part.text, part.forcedChannel), text: part.text });
+                        }
+                    } else if (buf.length + s.length <= 260) {
+                        buf = buf ? `${buf}${s}` : s;
+                    } else {
+                        if (buf.trim()) out.push({ scene: sceneName, speaker, isUser, channel: classifyChannel(buf), text: buf.trim() });
+                        buf = s;
+                    }
+                }
+                if (buf.trim()) out.push({ scene: sceneName, speaker, isUser, channel: classifyChannel(buf), text: buf.trim() });
+            }
+        }
+    }
+    return out;
+}
+
+/**
+ * 将一条消息切成带锚点、通道与场景归属 (main / meanwhile) 的事件片段
+ */
+export function segmentEvents(rawText, options = {}) {
+    const speaker = options.speaker || 'Unknown';
+    const isUser = Boolean(options.isUser);
+    const maxEvents = Math.max(2, Number(options.maxEvents) || 8);
+
+    const { mainText, meanwhileText } = extractNarrativeChannels(rawText);
+    const mainRaw = mainText ? buildRawEventsFromText(mainText, 'main', speaker, isUser) : [];
+    const mwRaw = meanwhileText ? buildRawEventsFromText(meanwhileText, 'meanwhile', speaker, isUser) : [];
+
+    // 有平行场景时至少给平行场景保留 2 个槽位（绝不出现 budget=1 丢句）
+    const mwBudget = mwRaw.length > 0 ? Math.min(mwRaw.length, Math.max(2, Math.floor(maxEvents / 3))) : 0;
+    const mainBudget = Math.max(1, maxEvents - mwBudget);
+
+    const selectedMain = sampleBalanced(mainRaw, mainBudget);
+    const selectedMw = sampleBalanced(mwRaw, mwBudget);
+    const combined = [...selectedMain, ...selectedMw];
+
+    return combined.map((ev, idx) => ({
+        id: `E${String(idx + 1).padStart(2, '0')}`,
+        ...ev,
+    }));
+}
+
+/**
+ * 安全白名单读取 MVU 变量（精确键名匹配 + 敏感路径段黑名单，绝不子串误收！）(P1-P)
+ */
+export function extractMvuSnapshot(win = globalThis, chat = []) {
+    try {
+        let rawData = null;
+
+        // 优先从当前目标消息自带的 variables 读取（避免历史重算读到未来最新状态）
+        const lastMsg = Array.isArray(chat) && chat.length > 0 ? chat[chat.length - 1] : null;
+        if (lastMsg?.variables && typeof lastMsg.variables === 'object') {
+            const sid = Number(lastMsg.swipe_id || 0);
+            const swipeVars = Array.isArray(lastMsg.variables) ? lastMsg.variables[sid] || lastMsg.variables[0] : lastMsg.variables;
+            rawData = swipeVars?.stat_data ?? swipeVars;
+        }
+
+        if (!rawData && win?.Mvu && typeof win.Mvu.getMvuData === 'function') {
+            const data = win.Mvu.getMvuData({ type: 'message', message_id: 'latest' });
+            rawData = data?.stat_data ?? data;
+        }
+
+        if (!rawData || typeof rawData !== 'object') return null;
+
+        const out = {};
+        const visit = (obj, pathSegments = [], depth = 0) => {
+            if (!obj || typeof obj !== 'object' || depth > 2) return;
+            for (const [k, v] of Object.entries(obj)) {
+                if (k.startsWith('$') || k.startsWith('_')) continue;
+                const lowerKey = k.toLowerCase();
+                if (MVU_FORBIDDEN_SEGMENTS.has(lowerKey)) continue;
+
+                const nextSegs = [...pathSegments, k];
+                const fullPath = nextSegs.join('.');
+
+                if (v === null || v === undefined) continue;
+                if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+                    // 严格精确匹配末段键名，且路径中不能有任何敏感段
+                    const hasForbiddenAncestor = nextSegs.some((seg) => MVU_FORBIDDEN_SEGMENTS.has(seg.toLowerCase()));
+                    if (!hasForbiddenAncestor && MVU_ALLOWED_EXACT_KEYS.has(lowerKey)) {
+                        out[fullPath] = sanitizeForXmlContainer(String(v).slice(0, 80));
+                    }
+                } else if (typeof v === 'object' && !Array.isArray(v)) {
+                    visit(v, nextSegs, depth + 1);
+                }
+            }
+        };
+
+        visit(rawData, [], 0);
+        return Object.keys(out).length > 0 ? out : null;
+    } catch {
+        return null;
+    }
+}
+
+export function buildDecisionContext({
+    chat = [],
+    targetIndex = null,
+    targetEvents = null,
+    contextTurns = 4,
+    maxContextChars = 6000,
+    canonState = null,
+    mvuSnapshot = null,
+    extraReference = '',
+}) {
+    const nonSystem = [];
+    for (let i = 0; i < chat.length; i++) {
+        const m = chat[i];
+        if (!m || m.is_system) continue;
+        const raw = m.mes ?? m.content ?? '';
+        const channels = extractNarrativeChannels(raw);
+        if (!channels.mainText && !channels.meanwhileText) continue;
+        nonSystem.push({
+            index: i,
+            isUser: Boolean(m.is_user),
+            speaker: m.name || (m.is_user ? 'Player' : 'Character'),
+            raw,
+            mainText: channels.mainText,
+            meanwhileText: channels.meanwhileText,
+            hasMeanwhile: channels.hasMeanwhile,
+        });
+    }
+
+    // 显式判断 targetIndex == null，防止 Number(null) === 0 错取首条！(P2-12)
+    let targetItem = nonSystem[nonSystem.length - 1] || null;
+    if (targetIndex !== null && targetIndex !== undefined && Number.isFinite(Number(targetIndex))) {
+        const idxNum = Number(targetIndex);
+        const found = nonSystem.find((item) => item.index === idxNum);
+        if (found) targetItem = found;
+    }
+
+    const recentSlice = nonSystem
+        .filter((item) => !targetItem || item.index < targetItem.index)
+        .slice(-Math.max(1, contextTurns - 1));
+
+    const events =
+        targetEvents ||
+        (targetItem
+            ? segmentEvents(targetItem.raw, {
+                  speaker: targetItem.speaker,
+                  isUser: targetItem.isUser,
+                  maxEvents: 14,
+              })
+            : []);
+
+    const mainEvents = events.filter((e) => e.scene !== 'meanwhile');
+    const mwEvents = events.filter((e) => e.scene === 'meanwhile');
+    // hasMeanwhile 严格以原文通道为准，绝不因抽样退化为 false！(P1-A)
+    const hasMeanwhile = Boolean(targetItem?.hasMeanwhile || mwEvents.length > 0);
+
+    const blocks = [];
+    blocks.push('<DECISION_CONTEXT>');
+    blocks.push(
+        '<TASK_POLICY>你正在评估角色扮演剧情状态。严格区分：1) 当前真实发生 vs 回忆/梦境/假设/OOC；2) 公开可见言行 vs 内心独白；3) 主场景 <LATEST_ACTION> 与平行幕后场景 <PARALLEL_MEANWHILE_SCENE> 物理隔绝，主场景角色绝不可能听见或看见平行幕后场景。</TASK_POLICY>',
+    );
+
+    if (canonState && typeof canonState === 'object') {
+        const lines = [];
+        if (Array.isArray(canonState.characters) && canonState.characters.length > 0) {
+            lines.push(
+                '已追踪角色: ' +
+                    canonState.characters
+                        .map((c) => `${sanitizeForXmlContainer(c.name)}(${c.present ? '在场' : '离场'})`)
+                        .join(', '),
+            );
+        }
+        if (Array.isArray(canonState.facts) && canonState.facts.length > 0) {
+            lines.push('待追踪秘密清单:');
+            for (const f of canonState.facts) {
+                lines.push(`- [${sanitizeForXmlContainer(f.id)}] ${sanitizeForXmlContainer(f.title)}: ${sanitizeForXmlContainer(f.truth)}`);
+            }
+        }
+        if (lines.length > 0) {
+            blocks.push(`<CANON_STATE>\n${lines.join('\n')}\n</CANON_STATE>`);
+        }
+    }
+
+    if (mvuSnapshot && Object.keys(mvuSnapshot).length > 0) {
+        const pairs = Object.entries(mvuSnapshot)
+            .slice(0, 12)
+            .map(([k, v]) => `${sanitizeForXmlContainer(k)}=${sanitizeForXmlContainer(v)}`)
+            .join('; ');
+        blocks.push(`<ACTIVE_SCENE>${pairs}</ACTIVE_SCENE>`);
+    }
+
+    if (recentSlice.length > 0) {
+        const historyLines = recentSlice.map((t) => {
+            const roleTag = t.isUser ? 'USER' : 'CHAR';
+            const snippet = t.mainText.length > 420 ? `${t.mainText.slice(0, 210)} ... ${t.mainText.slice(-190)}` : t.mainText;
+            return `[${roleTag}:${sanitizeForXmlContainer(t.speaker)}] ${snippet}`;
+        });
+        blocks.push(`<RECENT_TURNS>\n${historyLines.join('\n')}\n</RECENT_TURNS>`);
+    }
+
+    if (mainEvents.length > 0) {
+        const evLines = mainEvents.map((ev) => `[${ev.id}][${ev.channel}][${sanitizeForXmlContainer(ev.speaker)}] ${sanitizeForXmlContainer(ev.text)}`);
+        blocks.push(`<LATEST_ACTION>\n${evLines.join('\n')}\n</LATEST_ACTION>`);
+    } else if (targetItem?.mainText) {
+        blocks.push(`<LATEST_ACTION>[E01][narration][${sanitizeForXmlContainer(targetItem.speaker)}] ${targetItem.mainText.slice(0, 900)}</LATEST_ACTION>`);
+    }
+
+    if (hasMeanwhile) {
+        const mwLines =
+            mwEvents.length > 0
+                ? mwEvents.map((ev) => `[${ev.id}][meanwhile][${sanitizeForXmlContainer(ev.speaker)}] ${sanitizeForXmlContainer(ev.text)}`)
+                : [`[MW01][meanwhile] ${targetItem.meanwhileText.slice(0, 900)}`];
+        blocks.push(`<PARALLEL_MEANWHILE_SCENE>\n${mwLines.join('\n')}\n</PARALLEL_MEANWHILE_SCENE>`);
+    }
+
+    if (extraReference) {
+        blocks.push(`<EXTRA_REFERENCE>\n${sanitizeForXmlContainer(extraReference).slice(0, 1200)}\n</EXTRA_REFERENCE>`);
+    }
+
+    blocks.push('</DECISION_CONTEXT>');
+
+    // 分层预算压缩：优先压缩 EXTRA_REFERENCE 与 RECENT_TURNS，再压缩 CANON_STATE，死保 LATEST_ACTION 与 PARALLEL_MEANWHILE_SCENE 完整！(P2-14)
+    let input = blocks.join('\n');
+    if (input.length > maxContextChars) {
+        let cur = [...blocks];
+        const shrinkBlock = (prefix, closingTag, maxLen) => {
+            cur = cur.map((b) => {
+                if (!b.startsWith(prefix) || b.length <= maxLen) return b;
+                const keep = Math.max(80, maxLen - closingTag.length - 16);
+                return `${b.slice(0, keep)}\n...(已压缩)...\n${closingTag}`;
+            });
+        };
+
+        shrinkBlock('<EXTRA_REFERENCE>', '</EXTRA_REFERENCE>', Math.floor(maxContextChars * 0.12));
+        input = cur.join('\n');
+        if (input.length > maxContextChars) {
+            shrinkBlock('<RECENT_TURNS>', '</RECENT_TURNS>', Math.floor(maxContextChars * 0.18));
+            input = cur.join('\n');
+        }
+        if (input.length > maxContextChars) {
+            // 直接移除 RECENT_TURNS 与 EXTRA_REFERENCE，把预算留给当前动作与平行场景
+            cur = cur.filter((b) => !b.startsWith('<RECENT_TURNS>') && !b.startsWith('<EXTRA_REFERENCE>'));
+            input = cur.join('\n');
+        }
+        if (input.length > maxContextChars) {
+            shrinkBlock('<CANON_STATE>', '</CANON_STATE>', Math.floor(maxContextChars * 0.28));
+            input = cur.join('\n');
+        }
+        if (input.length > maxContextChars) {
+            // 最后兜底：保留头尾，不丢结尾标签
+            const tailKeep = Math.min(900, Math.floor(maxContextChars * 0.35));
+            const headKeep = Math.max(200, maxContextChars - tailKeep - 36);
+            input = `${input.slice(0, headKeep)}\n...(超长截断)...\n${input.slice(-tailKeep)}`;
+            if (!input.endsWith('</DECISION_CONTEXT>')) {
+                input = `${input.slice(0, maxContextChars - 22)}\n</DECISION_CONTEXT>`;
+            }
+        }
+    }
+
+    return {
+        input,
+        events,
+        mainEvents,
+        meanwhileEvents: mwEvents,
+        hasMeanwhile,
+        targetItem,
+    };
+}

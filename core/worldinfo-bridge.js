@@ -1,0 +1,436 @@
+/**
+ * Veil-TT Native World Info Bridge & Sidecar (v0.2.1)
+ *
+ * 根因修复：
+ *  - P0-I (R42)：敏感词条曾在聊天 A 绑定秘密，切到聊天 B 未绑定时标为 sensitive_unbound 并默认拒绝；
+ *  - P1-L (R17/R41)：独立维护 wiProcessedNodeKeys，即使无认知人物也不在重生成时重复推进滞回；
+ *  - P1-M (R15/R16)：严守用户预算（不再 Math.max(100) 篡改，支持 maxEntries=0）；指纹覆盖全文并阻断变更后自动放行；
+ *                    区分 candidateSelected / requestedNativeActivation / confirmedByHost。
+ */
+
+import { shortHash } from './store.js';
+import { clampProb, updateHysteresisState } from './probe-engine.js';
+import { canActivateSecretWorldInfo, getAllowedProjectionForCharacter, needsCriticAudit } from './knowledge-policy.js';
+import { getBelief } from './epistemic-engine.js';
+
+/**
+ * 计算完整世界书词条指纹（覆盖完整正文与关键触发配置，修复 P1-M 500 字截断漏检）
+ */
+export function computeWiFingerprint(entry) {
+    if (!entry || typeof entry !== 'object') return '';
+    const keys = Array.isArray(entry.key) ? entry.key.join(',') : String(entry.key || '');
+    const secKeys = Array.isArray(entry.keysecondary) ? entry.keysecondary.join(',') : String(entry.keysecondary || '');
+    const comment = String(entry.comment || entry.name || '');
+    const content = String(entry.content || '');
+    const flags = `${entry.constant ? 1 : 0}|${entry.selective ? 1 : 0}|${entry.disable ? 1 : 0}`;
+    return shortHash(`${comment}|${keys}|${secKeys}|${flags}|${content.length}|${content}`);
+}
+
+/**
+ * 解析某词条在当前聊天下的 Sidecar 配置
+ * 若该词条在其他聊天绑定过敏感秘密但当前聊天未绑定，显式返回 bindingState: 'sensitive_unbound' (P0-I / R42)
+ */
+export function resolveSidecarMetaForChat(rawMeta, chatId = 'default') {
+    if (!rawMeta || typeof rawMeta !== 'object') return null;
+
+    const bindings = rawMeta.chatBindings && typeof rawMeta.chatBindings === 'object' ? rawMeta.chatBindings : {};
+    const hasExplicitChatBindingRecord = Object.prototype.hasOwnProperty.call(bindings, chatId);
+    const chatBinding = hasExplicitChatBindingRecord ? bindings[chatId] : null;
+    const anyOtherChatHasSecretBinding = Object.entries(bindings).some(
+        ([cid, b]) => cid !== chatId && b && typeof b.linkedFactId === 'string' && b.linkedFactId.trim().length > 0,
+    );
+
+    const explicitLinkedFactId = hasExplicitChatBindingRecord
+        ? String(chatBinding?.linkedFactId || '')
+        : anyOtherChatHasSecretBinding
+          ? ''
+          : String(rawMeta.linkedFactId || '');
+
+    let bindingState = 'public';
+    if (explicitLinkedFactId) {
+        bindingState = 'bound';
+    } else if (!hasExplicitChatBindingRecord && (anyOtherChatHasSecretBinding || rawMeta.isSensitiveEntry)) {
+        // 仅当当前聊天从未做过绑定决策且该词条曾在其他聊天标为敏感时，默认拦截；
+        // 若用户已在当前聊天明确保存为“不绑定秘密（公开词条）”，尊重用户明确决定！
+        bindingState = 'sensitive_unbound';
+    }
+
+    return {
+        ...rawMeta,
+        bindingState,
+        linkedFactId: explicitLinkedFactId,
+        requiresTruth: chatBinding?.requiresTruth ?? rawMeta.requiresTruth ?? true,
+        audiencePolicy: chatBinding?.audiencePolicy ?? rawMeta.audiencePolicy ?? 'all-present',
+    };
+}
+
+function getSTFetchHeaders(win = globalThis) {
+    try {
+        const ctx = win?.SillyTavern?.getContext?.();
+        const h = ctx?.getRequestHeaders?.() || {};
+        return { 'Content-Type': 'application/json', ...h };
+    } catch {
+        return { 'Content-Type': 'application/json' };
+    }
+}
+
+/**
+ * 轻量列出 TauriTavern 所有世界书名称（不拉取大文件正文，毫秒级）
+ * 兼容 TT 原生返回的对象数组 [{ file_id, name, extensions }] 与字符串数组
+ */
+export async function listNativeWorldNames(win = globalThis, options = {}) {
+    const fetchImpl = options.fetch ?? win?.fetch?.bind(win);
+    const ctx = win?.SillyTavern?.getContext?.() || null;
+    const headers = getSTFetchHeaders(win);
+
+    let rawList = [];
+    if (typeof fetchImpl === 'function') {
+        try {
+            const listRes = await fetchImpl('/api/worldinfo/list', { method: 'POST', headers, body: '{}' });
+            if (listRes.ok) {
+                const parsed = await listRes.json();
+                if (Array.isArray(parsed)) rawList = parsed;
+                else if (Array.isArray(parsed?.worlds)) rawList = parsed.worlds;
+                else if (Array.isArray(parsed?.names)) rawList = parsed.names;
+            }
+        } catch {
+            // fallback below
+        }
+    }
+
+    if (rawList.length === 0 && typeof ctx?.getWorldInfoNames === 'function') {
+        try {
+            const names = await ctx.getWorldInfoNames();
+            if (Array.isArray(names)) rawList = names;
+        } catch {
+            // ignore
+        }
+    }
+    if (rawList.length === 0 && Array.isArray(ctx?.world_names)) {
+        rawList = ctx.world_names;
+    }
+
+    const names = rawList
+        .map((item) => {
+            if (typeof item === 'string') return item.trim();
+            if (item && typeof item === 'object') return String(item.name || item.file_id || '').trim();
+            return '';
+        })
+        .filter(Boolean);
+
+    return [...new Set(names)];
+}
+
+/**
+ * 按需加载单本世界书的启用的词条（避免一次性读取 20MB+ 未启用世界书拖慢酒馆）
+ */
+export async function loadSingleWorldEntries(worldName, win = globalThis, options = {}) {
+    const cleanName = String(worldName || '').trim();
+    if (!cleanName) return [];
+    const fetchImpl = options.fetch ?? win?.fetch?.bind(win);
+    const ctx = win?.SillyTavern?.getContext?.() || null;
+    const headers = getSTFetchHeaders(win);
+
+    let book = null;
+    if (typeof fetchImpl === 'function') {
+        try {
+            const res = await fetchImpl('/api/worldinfo/get', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ name: cleanName }),
+            });
+            if (res.ok) book = await res.json();
+        } catch {
+            // fallback below
+        }
+    }
+    if (!book && typeof ctx?.loadWorldInfo === 'function') {
+        try {
+            book = await ctx.loadWorldInfo(cleanName);
+        } catch {
+            // ignore
+        }
+    }
+
+    if (!book || typeof book !== 'object') return [];
+    const rawEntries = book.entries || {};
+    const list = Array.isArray(rawEntries) ? rawEntries : Object.values(rawEntries);
+    const out = [];
+    for (const item of list) {
+        if (!item) continue;
+        // 保留原生 disable=true 的词条并显式标注 disabled，方便玩家关闭原生关键词触发、交由 Veil 语义条件接管！
+        out.push({
+            world: cleanName,
+            uid: String(item.uid ?? item.id ?? ''),
+            comment: String(item.comment || item.name || `Entry #${item.uid}`),
+            key: Array.isArray(item.key) ? item.key : [],
+            keysecondary: Array.isArray(item.keysecondary) ? item.keysecondary : [],
+            constant: Boolean(item.constant),
+            selective: Boolean(item.selective),
+            disabled: Boolean(item.disable),
+            content: String(item.content || ''),
+            fingerprint: computeWiFingerprint(item),
+        });
+    }
+    return out;
+}
+
+/**
+ * 获取当前角色卡绑定与已配置 Sidecar 需要的世界书（按需加载，不扫无关大书！）
+ */
+export async function loadNativeWorldInfoEntries(win = globalThis, options = {}) {
+    const allWorlds = await listNativeWorldNames(win, options);
+    if (allWorlds.length === 0) {
+        return { available: false, entries: [], worlds: [], loadedWorlds: [] };
+    }
+
+    const ctx = win?.SillyTavern?.getContext?.() || null;
+    const targetWorlds = new Set();
+
+    // 1. 显式指定的世界书（例如用户选中的、或已配置 Sidecar 的、或原生激活批次涉及的）
+    for (const w of options.targetWorlds || []) {
+        if (w && allWorlds.includes(w)) targetWorlds.add(w);
+    }
+
+    // 2. 当前角色绑定的主世界书
+    try {
+        const ch = ctx?.characters?.[ctx?.characterId];
+        const charWorld = ch?.data?.extensions?.world || ch?.extensions?.world;
+        if (charWorld && allWorlds.includes(charWorld)) targetWorlds.add(charWorld);
+    } catch {
+        // ignore
+    }
+
+    const entries = [];
+    const loadedWorlds = [];
+    for (const worldName of [...targetWorlds].slice(0, 8)) {
+        const list = await loadSingleWorldEntries(worldName, win, options);
+        entries.push(...list);
+        loadedWorlds.push(worldName);
+    }
+
+    return { available: true, entries, worlds: allWorlds, loadedWorlds };
+}
+
+/**
+ * 将通过认知门控与预算的语义补充世界书词条拼装为干净注入块
+ */
+export function buildWorldInfoAugmentPrompt(selectedEntries = []) {
+    if (!Array.isArray(selectedEntries) || selectedEntries.length === 0) return '';
+    const parts = selectedEntries
+        .filter((e) => e && String(e.content || '').trim())
+        .map((e) => `【${String(e.comment || e.uid || '设定')}】\n${String(e.content).trim()}`);
+    if (parts.length === 0) return '';
+    return ['<VEIL_WORLD_INFO_AUGMENT>', ...parts, '</VEIL_WORLD_INFO_AUGMENT>'].join('\n');
+}
+
+export function buildWorldInfoSemanticProbes(entries = [], sidecarMap = {}, options = {}) {
+    const questions = {};
+    const probeMap = {};
+    const maxProbes = Number(options.maxProbes) || 12;
+    const chatId = options.chatId || 'default';
+    let count = 0;
+
+    for (const entry of entries) {
+        if (count >= maxProbes) break;
+        const entryKey = `${entry.world}::${entry.uid}`;
+        const meta = resolveSidecarMetaForChat(sidecarMap[entryKey], chatId);
+        if (!meta || !meta.enabled || !meta.instructions) continue;
+
+        const qId = `wi_${shortHash(entryKey)}`;
+        questions[qId] = {
+            type: 'noul',
+            instructions: `判断当前场景是否应该激活世界书词条「${entry.comment}」：${meta.instructions}`,
+            criteria: {
+                true_description: meta.trueDescription || `当前对话真实涉及「${entry.comment}」所描述的场景或条件。`,
+                false_description: meta.falseDescription || `当前仅是无关提及、回忆或尚未满足「${entry.comment}」的触发条件。`,
+            },
+        };
+        probeMap[qId] = {
+            entryKey,
+            entry,
+            meta,
+            staleFingerprint: Boolean(meta.sourceFingerprint && entry.fingerprint && meta.sourceFingerprint !== entry.fingerprint),
+        };
+        count += 1;
+    }
+
+    return { questions, probeMap };
+}
+
+/**
+ * 评估 Sidecar 世界书激活：
+ * - 独立滞回幂等集合 (wiProcessedNodes) 不依赖认知账本是否生成探针 (P1-L / R17 / R41)；
+ * - 严守预算与 maxEntries=0 (P1-M / R15)；
+ * - 敏感词条跨聊天未绑定或指纹过期默认阻断 (P0-I / P1-M / R42)。
+ */
+export function evaluateWorldInfoProbes({
+    answers = {},
+    probeMap = {},
+    hysteresisStore = {},
+    wiProcessedNodes = null,
+    nodeKey = '',
+    ledger = null,
+    settings = {},
+    shadowMode = false,
+}) {
+    const alreadyProcessed = Boolean(nodeKey && wiProcessedNodes && wiProcessedNodes.has(nodeKey));
+    const evaluations = [];
+    const candidates = [];
+
+    for (const [qId, info] of Object.entries(probeMap)) {
+        const rawP = answers?.[qId]?.noul;
+        const p = typeof rawP === 'number' && Number.isFinite(rawP) ? clampProb(rawP) : 0;
+
+        let nextHys = hysteresisStore[info.entryKey] || { active: false, belowCount: 0, lastProb: p, transition: 'idempotent_cached' };
+        if (!alreadyProcessed) {
+            nextHys = updateHysteresisState(hysteresisStore[info.entryKey], p, {
+                enterThreshold: info.meta.enterThreshold ?? settings.enterThreshold ?? 0.80,
+                exitThreshold: info.meta.exitThreshold ?? settings.exitThreshold ?? 0.45,
+                exitConsecutiveTurns: settings.exitConsecutiveTurns ?? 2,
+            });
+            hysteresisStore[info.entryKey] = nextHys;
+        }
+
+        const effectiveMeta = { ...info.meta, staleFingerprint: info.staleFingerprint };
+        const gate = canActivateSecretWorldInfo(effectiveMeta, ledger);
+
+        const active = nextHys.active && gate.allowed;
+        const blockedByEpistemic = nextHys.active && !gate.allowed;
+
+        const evalItem = {
+            entryKey: info.entryKey,
+            world: info.entry.world,
+            uid: info.entry.uid,
+            comment: info.entry.comment,
+            probability: Number(p.toFixed(4)),
+            active,
+            shadowMatch: shadowMode && active,
+            candidateSelected: false,
+            requestedNativeActivation: false,
+            confirmedByHost: false,
+            injected: false,
+            transition: alreadyProcessed ? 'idempotent_cached' : nextHys.transition,
+            blockedByEpistemic,
+            gateReason: gate.reason,
+            staleFingerprint: info.staleFingerprint,
+            contentLen: info.entry.content.length,
+        };
+        evaluations.push(evalItem);
+
+        if (active) {
+            candidates.push({ entry: info.entry, evalItem, probability: p });
+        }
+    }
+
+    if (nodeKey && wiProcessedNodes && Object.keys(probeMap).length > 0) {
+        wiProcessedNodes.add(nodeKey);
+        if (wiProcessedNodes.size > 500) {
+            const first = wiProcessedNodes.values().next().value;
+            wiProcessedNodes.delete(first);
+        }
+    }
+
+    // 严格遵守用户预算（支持 0 表示禁止注入，不再用 Math.max(100) 覆盖用户设置！）(P1-M / R15)
+    const rawMaxEntries = settings.maxWiInjectEntries;
+    const maxEntries = rawMaxEntries === 0 || rawMaxEntries === '0' ? 0 : Math.max(0, Number(rawMaxEntries) || 3);
+    const rawMaxChars = settings.maxWiInjectChars;
+    const maxChars = rawMaxChars === 0 || rawMaxChars === '0' ? 0 : Math.max(0, Number(rawMaxChars) || 2400);
+
+    candidates.sort((a, b) => b.probability - a.probability);
+    const selectedEntries = [];
+    let usedChars = 0;
+
+    for (const c of candidates) {
+        if (selectedEntries.length >= maxEntries) {
+            c.evalItem.gateReason = 'budget_entries_exceeded';
+            continue;
+        }
+        const len = c.entry.content.length;
+        if (usedChars + len > maxChars) {
+            c.evalItem.gateReason = 'budget_chars_exceeded';
+            continue;
+        }
+        usedChars += len;
+        c.evalItem.candidateSelected = true;
+        if (!shadowMode) {
+            selectedEntries.push(c.entry);
+        }
+    }
+
+    return {
+        evaluations,
+        selectedEntries,
+        usedChars,
+        shadowMode,
+    };
+}
+
+/**
+ * 审计 TT 原生世界书实际激活批次是否存在泄密风险
+ * （TT 推送的 WorldInfoActivationEntry 仅含 world/uid/displayName 不含 content，自动从 loadedEntries 补齐正文！）
+ */
+export function auditNativeWorldInfoActivation(activationBatch, ledger, sidecarMap = {}, chatId = 'default', loadedEntries = []) {
+    const warnings = [];
+    const entries = Array.isArray(activationBatch?.entries)
+        ? activationBatch.entries
+        : Array.isArray(activationBatch)
+          ? activationBatch
+          : [];
+
+    const facts = ledger?.facts || [];
+    const presentChars = (ledger?.characters || []).filter((c) => !c.isPlayer && c.present);
+    if (entries.length === 0 || facts.length === 0 || presentChars.length === 0) {
+        return { warnings, checkedEntries: entries.length, timestamp: Date.now() };
+    }
+
+    const loadedMap = new Map();
+    for (const le of loadedEntries || []) {
+        if (le) loadedMap.set(`${le.world}::${le.uid}`, le);
+    }
+
+    for (const item of entries) {
+        const worldName = String(item.world || item.worldName || '');
+        const uid = String(item.uid ?? item.id ?? '');
+        const entryKey = `${worldName}::${uid}`;
+        const loaded = loadedMap.get(entryKey);
+        const content = String(item.content || loaded?.content || '');
+        const displayTitle = String(item.displayName || item.comment || item.name || loaded?.comment || `UID ${uid}`);
+        const meta = resolveSidecarMetaForChat(sidecarMap[entryKey], chatId);
+
+        for (const fact of facts) {
+            const linked = meta?.linkedFactId && meta.linkedFactId === fact.id;
+            const truthHit = fact.truth && fact.truth.length >= 4 && content.includes(fact.truth.slice(0, Math.min(10, fact.truth.length)));
+            if (!linked && !truthHit) continue;
+
+            const unauthorized = presentChars.filter((c) => needsCriticAudit(fact, getBelief(ledger, c.id, fact.id)));
+            if (unauthorized.length > 0) {
+                const blockedDetails = unauthorized.map((u) => {
+                    const b = getBelief(ledger, u.id, fact.id);
+                    const proj = getAllowedProjectionForCharacter(fact, b);
+                    return `${u.name}(${b.awareness}${proj.revealsTruth ? '' : ',未获真相'})`;
+                });
+                warnings.push({
+                    world: worldName,
+                    uid,
+                    comment: displayTitle,
+                    factId: fact.id,
+                    factTitle: fact.title,
+                    unauthorizedNames: unauthorized.map((c) => c.name),
+                    reason: `词条包含秘密「${fact.title}」，但当前在场的 ${blockedDetails.join('、')} 尚未掌握完整真相。`,
+                });
+            }
+        }
+    }
+
+    return { warnings, checkedEntries: entries.length, timestamp: Date.now() };
+}
+
+export async function openWorldInfoEntryInTT(world, uid, win = globalThis) {
+    const wiApi = win?.__TAURITAVERN__?.api?.worldInfo;
+    if (wiApi && typeof wiApi.openEntry === 'function') {
+        await wiApi.openEntry({ world, uid });
+        return true;
+    }
+    return false;
+}

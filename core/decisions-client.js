@@ -1,0 +1,580 @@
+/**
+ * Veil-TT Decisions API Client (v0.2.1)
+ *
+ * 根因修复：
+ *  - P1-I (R39)：严格字段类型与范围校验，杜绝 Number(null)===0 伪造有效答卷；
+ *  - P1-S (R45)：不吞响应体读取阶段的 AbortError，主动取消不污染熔断器；延迟在读完 body 后计算；
+ *                normalizeDecisionsEndpoint 正确保留 query 参数；熔断器按 endpointOrigin + purpose 隔离；
+ *  - 适配 gemini-decision-1 / gemini-decision-2（及带通道前缀的模型名）。
+ */
+
+import { shortHash, getOriginSafe } from './store.js';
+
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+export const RECOMMENDED_DECISION_MODELS = [
+    { id: 'gemini-decision-1', label: 'gemini-decision-1（快速 · 适合生成前热路径）' },
+    { id: 'gemini-decision-2', label: 'gemini-decision-2（高精度 · 适合生成后精审）' },
+];
+
+export function isLocalEndpoint(urlStr) {
+    try {
+        const u = new URL(urlStr);
+        return LOCAL_HOSTS.has(u.hostname);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * 规范化 Decisions 端点 URL：仅修正 pathname，完整保留原有 query 参数，
+ * 并智能兼容新手直接从主聊天配置复制的 /v1/chat/completions、/v1/models 等后缀。
+ */
+export function normalizeDecisionsEndpoint(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    try {
+        const u = new URL(trimmed);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+        let p = u.pathname.replace(/\/+$/, '');
+        if (!/\/v1beta\/decisions$/i.test(p)) {
+            if (/\/v1\/chat\/completions$/i.test(p)) p = p.replace(/\/v1\/chat\/completions$/i, '/v1beta/decisions');
+            else if (/\/v1\/models$/i.test(p)) p = p.replace(/\/v1\/models$/i, '/v1beta/decisions');
+            else if (/\/v1beta\/models$/i.test(p)) p = p.replace(/\/v1beta\/models$/i, '/v1beta/decisions');
+            else if (/\/v1beta$/i.test(p)) p = `${p}/decisions`;
+            else if (/\/v1$/i.test(p)) p = p.replace(/\/v1$/i, '/v1beta/decisions');
+            else p = `${p}/v1beta/decisions`;
+        }
+        u.pathname = p;
+        return u.toString();
+    } catch {
+        return '';
+    }
+}
+
+export function isOfficialGoogleEndpoint(urlStr) {
+    try {
+        const h = new URL(String(urlStr || '').trim()).hostname.toLowerCase();
+        return h === 'generativelanguage.googleapis.com' || h.endsWith('.googleapis.com');
+    } catch {
+        return false;
+    }
+}
+
+export function parseApiKeys(raw) {
+    return String(raw || '')
+        .split(/[\r\n,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+}
+
+export function parseCustomHeaders(rawJson) {
+    const text = String(rawJson || '').trim();
+    if (!text) return {};
+    try {
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+        const safe = {};
+        for (const [k, v] of Object.entries(parsed)) {
+            const key = String(k).trim();
+            if (!key || /[\r\n]/.test(key)) continue;
+            safe[key] = String(v ?? '').replace(/[\r\n]/g, ' ');
+        }
+        return safe;
+    } catch {
+        return {};
+    }
+}
+
+function isStrictFiniteNumber(v) {
+    return typeof v === 'number' && Number.isFinite(v);
+}
+
+/**
+ * 严格校验并规范化单题回答：
+ * - 拒绝 null / "" / NaN / 越界值，杜绝 Number(null) === 0 (P1-I / R39)
+ */
+export function validateAndNormalizeAnswers(rawAnswers, requestedQuestions = {}) {
+    const validAnswers = {};
+    const expectedIds = Object.keys(requestedQuestions);
+    const missingIds = [];
+    const invalidIds = [];
+
+    if (!rawAnswers || typeof rawAnswers !== 'object' || Array.isArray(rawAnswers)) {
+        return {
+            ok: false,
+            answers: {},
+            expectedCount: expectedIds.length,
+            validCount: 0,
+            coverageRate: 0,
+            missingIds: expectedIds,
+            invalidIds: [],
+        };
+    }
+
+    for (const qId of expectedIds) {
+        const spec = requestedQuestions[qId];
+        const ans = rawAnswers[qId];
+        if (!ans || typeof ans !== 'object') {
+            missingIds.push(qId);
+            continue;
+        }
+
+        if (spec?.type === 'noul') {
+            if (!isStrictFiniteNumber(ans.noul) || ans.noul < 0 || ans.noul > 1) {
+                invalidIds.push(qId);
+                continue;
+            }
+            const conf = isStrictFiniteNumber(ans.confidence)
+                ? Math.min(1, Math.max(0, ans.confidence))
+                : Number(Math.abs(ans.noul * 2 - 1).toFixed(4));
+            validAnswers[qId] = { ...ans, noul: ans.noul, confidence: conf };
+        } else if (spec?.type === 'choice') {
+            const criteriaMap = spec.criteria && typeof spec.criteria === 'object' ? spec.criteria : spec.choices;
+            const allowedChoices = criteriaMap && typeof criteriaMap === 'object' ? Object.keys(criteriaMap) : [];
+            if (typeof ans.choice !== 'string' || !ans.choice || (allowedChoices.length > 0 && !allowedChoices.includes(ans.choice))) {
+                invalidIds.push(qId);
+                continue;
+            }
+
+            let derivedConf = null;
+            if (isStrictFiniteNumber(ans.confidence) && ans.confidence >= 0 && ans.confidence <= 1) {
+                derivedConf = ans.confidence;
+            } else if (ans.probabilities && typeof ans.probabilities === 'object') {
+                const p = ans.probabilities[ans.choice];
+                if (isStrictFiniteNumber(p) && p >= 0 && p <= 1) {
+                    derivedConf = p;
+                }
+            }
+            if (derivedConf === null) {
+                invalidIds.push(qId);
+                continue;
+            }
+
+            validAnswers[qId] = { ...ans, choice: ans.choice, confidence: derivedConf };
+        } else if (spec?.type === 'score') {
+            const maxLevel = Array.isArray(spec.criteria) && spec.criteria.length > 0 ? spec.criteria.length - 1 : 254;
+            if (!isStrictFiniteNumber(ans.score) || ans.score < 0 || ans.score > maxLevel) {
+                invalidIds.push(qId);
+                continue;
+            }
+            let probs = undefined;
+            if (Array.isArray(ans.probabilities)) {
+                const allValid = ans.probabilities.every((p) => isStrictFiniteNumber(p) && p >= 0 && p <= 1);
+                if (allValid) probs = ans.probabilities;
+            }
+            const conf = isStrictFiniteNumber(ans.confidence) ? Math.min(1, Math.max(0, ans.confidence)) : 0.7;
+            validAnswers[qId] = { ...ans, score: ans.score, probabilities: probs, confidence: conf };
+        } else {
+            validAnswers[qId] = ans;
+        }
+    }
+
+    const validCount = Object.keys(validAnswers).length;
+    const expectedCount = expectedIds.length;
+    const coverageRate = expectedCount > 0 ? validCount / expectedCount : 1;
+
+    return {
+        ok: expectedCount === 0 || validCount > 0,
+        answers: validAnswers,
+        expectedCount,
+        validCount,
+        coverageRate,
+        missingIds,
+        invalidIds,
+    };
+}
+
+export function createDecisionsClient(options = {}) {
+    const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
+    const getHostHeaders = options.getHostHeaders ?? (() => {
+        try {
+            const ctx = globalThis.SillyTavern?.getContext?.();
+            if (ctx && typeof ctx.getRequestHeaders === 'function') {
+                return ctx.getRequestHeaders() || {};
+            }
+        } catch {
+            // ignore
+        }
+        return {};
+    });
+
+    const keyCooldownUntil = new Map();
+    const safetyBlockedUntil = new Map();
+    // 按 endpointOrigin + purpose 隔离熔断器（实验室测试绝不污染主聊天健康状态）
+    const breakers = new Map();
+    let rrCursor = 0;
+
+    const metrics = {
+        totalCalls: 0,
+        successCalls: 0,
+        failedCalls: 0,
+        abortedCalls: 0,
+        timeoutCalls: 0,
+        blockedCalls: 0,
+        lastLatencyMs: 0,
+        lastInputTokens: 0,
+        lastCoverageRate: 1,
+        lastError: '',
+        lastErrorType: '',
+        lastRoute: '',
+        lastModel: '',
+    };
+
+    function getBreaker(bucketKey) {
+        if (!breakers.has(bucketKey)) {
+            breakers.set(bucketKey, { consecutiveErrors: 0, openUntil: 0 });
+        }
+        return breakers.get(bucketKey);
+    }
+
+    function pruneCooldowns(now = Date.now()) {
+        for (const [k, until] of keyCooldownUntil.entries()) {
+            if (until <= now) keyCooldownUntil.delete(k);
+        }
+        for (const [k, until] of safetyBlockedUntil.entries()) {
+            if (until <= now) safetyBlockedUntil.delete(k);
+        }
+    }
+
+    function pickKey(keys) {
+        if (!keys.length) return '';
+        const now = Date.now();
+        pruneCooldowns(now);
+        for (let i = 0; i < keys.length; i++) {
+            const idx = (rrCursor + i) % keys.length;
+            const k = keys[idx];
+            const kHash = shortHash(k);
+            const until = keyCooldownUntil.get(kHash) || 0;
+            if (until <= now) {
+                rrCursor = (idx + 1) % keys.length;
+                return k;
+            }
+        }
+        return keys[0];
+    }
+
+    function markKeyCooldown(key, ms) {
+        if (!key) return;
+        keyCooldownUntil.set(shortHash(key), Date.now() + ms);
+    }
+
+    function buildAttemptPlan(endpoint, proxyMode, apiKey, customHeaders) {
+        const remoteHeaders = {
+            'Content-Type': 'application/json',
+            ...customHeaders,
+        };
+        if (apiKey) {
+            remoteHeaders['x-goog-api-key'] = apiKey;
+            // Google 官方接口收到 Authorization: Bearer AIza... 会误判为 OAuth2 Token 并直接 401；
+            // 仅在非 Google 官方域（自定义反代/中转网关）才附带 Bearer 头以兼容网关鉴权。
+            const officialGoogle = isOfficialGoogleEndpoint(endpoint);
+            if (!officialGoogle && !remoteHeaders.Authorization && !remoteHeaders.authorization) {
+                remoteHeaders.Authorization = `Bearer ${apiKey}`;
+            }
+        }
+
+        const directAttempt = { route: 'direct', url: endpoint, headers: remoteHeaders };
+
+        // 走 TT 原生 /proxy/ 时，仅提取必要的宿主 CSRF 头，不把杂项头全量塞给远端 (P1-11)
+        const hostRaw = getHostHeaders();
+        const proxyHostHeaders = {};
+        for (const [hk, hv] of Object.entries(hostRaw)) {
+            if (/^(x-csrf-token|csrf-token)$/i.test(hk)) {
+                proxyHostHeaders[hk] = hv;
+            }
+        }
+        const proxyHeaders = { ...proxyHostHeaders, ...remoteHeaders };
+        const proxyAttempt = {
+            route: 'tt-proxy',
+            url: `/proxy/${encodeURIComponent(endpoint)}`,
+            headers: proxyHeaders,
+        };
+
+        if (proxyMode === 'direct') return [directAttempt];
+        if (proxyMode === 'proxy') return [proxyAttempt];
+        return [proxyAttempt, directAttempt];
+    }
+
+    function parseRetryAfterMs(res) {
+        try {
+            const ra = res.headers?.get?.('retry-after');
+            if (!ra) return 0;
+            const secs = Number(ra);
+            if (Number.isFinite(secs) && secs > 0) return Math.min(secs * 1000, 120000);
+            const dateMs = Date.parse(ra) - Date.now();
+            if (Number.isFinite(dateMs) && dateMs > 0) return Math.min(dateMs, 120000);
+        } catch {
+            // ignore
+        }
+        return 0;
+    }
+
+    function isLikelySafetyBlock(status, rawText) {
+        if (status !== 400 && status !== 403 && status !== 422) return false;
+        return /SAFETY|PROHIBITED_CONTENT|BLOCKED|HARM_CATEGORY|CONTENT_FILTER|POLICY/i.test(String(rawText || ''));
+    }
+
+    function resetBreaker(bucketKey = null) {
+        if (bucketKey) {
+            breakers.delete(bucketKey);
+        } else {
+            breakers.clear();
+        }
+        safetyBlockedUntil.clear();
+        metrics.lastError = '';
+        metrics.lastErrorType = '';
+    }
+
+    function clearSecretState() {
+        keyCooldownUntil.clear();
+    }
+
+    async function decide({
+        input,
+        questions,
+        settings,
+        apiKeysOverride = undefined,
+        modelOverride = '',
+        purpose = 'pregen',
+        chatId = 'global',
+        signal = null,
+        bypassBreaker = false,
+    }) {
+        const endpoint = normalizeDecisionsEndpoint(settings?.endpoint);
+        if (!endpoint) {
+            return { ok: false, errorType: 'invalid_endpoint', error: '未配置有效的 Decisions 端点地址' };
+        }
+
+        const keys = parseApiKeys(apiKeysOverride !== undefined ? apiKeysOverride : settings?.apiKeys);
+        if (keys.length === 0 && !isLocalEndpoint(endpoint)) {
+            return { ok: false, errorType: 'missing_api_key', error: '未配置 API Key，已阻止向公网端点发送请求' };
+        }
+
+        const now = Date.now();
+        pruneCooldowns(now);
+
+        const origin = getOriginSafe(endpoint) || 'unknown';
+        const bucketKey = `${origin}::${purpose}`;
+        const br = getBreaker(bucketKey);
+
+        if (!bypassBreaker && purpose !== 'lab' && br.openUntil > now) {
+            return {
+                ok: false,
+                errorType: 'breaker_open',
+                error: `服务熔断保护中（剩余 ${Math.ceil((br.openUntil - now) / 1000)}s）`,
+            };
+        }
+
+        const chatCooldown = safetyBlockedUntil.get(chatId) || 0;
+        if (!bypassBreaker && purpose !== 'lab' && chatCooldown > now) {
+            return {
+                ok: false,
+                errorType: 'safety_cooldown',
+                error: `当前对话处于内容过滤冷却期（剩余 ${Math.ceil((chatCooldown - now) / 1000)}s）`,
+            };
+        }
+
+        if (signal?.aborted) {
+            metrics.abortedCalls += 1;
+            return { ok: false, errorType: 'aborted', error: '请求在发送前已取消' };
+        }
+
+        const selectedModel = String(modelOverride || settings?.model || 'gemini-decision-1').trim() || 'gemini-decision-1';
+        const customHeaders = parseCustomHeaders(settings?.customHeadersJson);
+        const timeoutMs = Math.max(1500, Number(settings?.timeoutMs) || 12000);
+        // 反代/中转网关偶发慢节点超时时自动换次重试（仅在长超时 >= 6000ms 且未主动取消时触发）
+        const maxTimeoutRetries = timeoutMs >= 6000 ? 1 : 0;
+
+        const payload = {
+            model: selectedModel,
+            input: String(input || ''),
+            questions,
+        };
+
+        metrics.totalCalls += 1;
+        metrics.lastModel = selectedModel;
+        const t0 = Date.now();
+        let lastErrMsg = '未知错误';
+        let lastErrType = 'network_error';
+
+        for (let retryRound = 0; retryRound <= maxTimeoutRetries; retryRound++) {
+            const apiKey = pickKey(keys);
+            const attempts = buildAttemptPlan(endpoint, settings?.proxyMode || 'auto', apiKey, customHeaders);
+            // preGen 热路径第二次重试封顶 8s，避免最坏等待过久卡住玩家发消息
+            const roundTimeoutMs = retryRound > 0 && purpose === 'pregen' ? Math.min(timeoutMs, 8000) : timeoutMs;
+            let shouldRetryTimeout = false;
+
+            for (const attempt of attempts) {
+                const localAbort = new AbortController();
+                let timedOut = false;
+                let callerAborted = false;
+
+                const onExternalAbort = () => {
+                    callerAborted = true;
+                    localAbort.abort();
+                };
+                if (signal) {
+                    if (signal.aborted) {
+                        metrics.abortedCalls += 1;
+                        return { ok: false, errorType: 'aborted', error: '请求已取消' };
+                    }
+                    signal.addEventListener('abort', onExternalAbort, { once: true });
+                }
+
+                const timer = setTimeout(() => {
+                    timedOut = true;
+                    localAbort.abort();
+                }, roundTimeoutMs);
+
+                try {
+                    const res = await fetchImpl(attempt.url, {
+                        method: 'POST',
+                        headers: attempt.headers,
+                        body: JSON.stringify(payload),
+                        signal: localAbort.signal,
+                    });
+
+                    // 绝不吞掉读取响应体时的 AbortError / 超时异常！(修复 P1-S / R45)
+                    const rawText = await res.text();
+                    const latencyMs = Date.now() - t0;
+
+                    if (res.ok) {
+                        let data = null;
+                        try {
+                            data = JSON.parse(rawText);
+                        } catch {
+                            data = null;
+                        }
+
+                        const validated = validateAndNormalizeAnswers(data?.answers, questions);
+                        if (!validated.ok) {
+                            lastErrType = 'invalid_response';
+                            lastErrMsg = `响应缺少有效答卷（${validated.validCount}/${validated.expectedCount}）`;
+                            break;
+                        }
+
+                        if (purpose !== 'lab') {
+                            br.consecutiveErrors = 0;
+                            br.openUntil = 0;
+                        }
+                        metrics.successCalls += 1;
+                        metrics.lastLatencyMs = latencyMs;
+                        metrics.lastInputTokens = Number(data?.usage?.total_input_tokens || 0);
+                        metrics.lastCoverageRate = validated.coverageRate;
+                        metrics.lastRoute = attempt.route;
+                        metrics.lastError = '';
+                        metrics.lastErrorType = '';
+
+                        return {
+                            ok: true,
+                            route: attempt.route,
+                            model: selectedModel,
+                            latencyMs,
+                            answers: validated.answers,
+                            coverageRate: validated.coverageRate,
+                            validCount: validated.validCount,
+                            expectedCount: validated.expectedCount,
+                            missingIds: validated.missingIds,
+                            invalidIds: validated.invalidIds,
+                            usage: data.usage || { total_input_tokens: 0 },
+                            raw: data,
+                        };
+                    }
+
+                    if (res.status === 429) {
+                        const raMs = parseRetryAfterMs(res) || 60000;
+                        markKeyCooldown(apiKey, raMs);
+                        lastErrType = 'rate_limited';
+                        lastErrMsg = `429 限流（冷却 ${Math.ceil(raMs / 1000)}s）`;
+                        break;
+                    }
+
+                    if (res.status === 401 || res.status === 403) {
+                        if (isLikelySafetyBlock(res.status, rawText)) {
+                            if (purpose !== 'lab') safetyBlockedUntil.set(chatId, Date.now() + 30000);
+                            metrics.blockedCalls += 1;
+                            metrics.lastError = '内容被上游安全策略拦截';
+                            metrics.lastErrorType = 'safety_blocked';
+                            return { ok: false, errorType: 'safety_blocked', error: '内容被上游安全策略拦截，本轮已自动跳过' };
+                        }
+                        markKeyCooldown(apiKey, 60000);
+                        lastErrType = 'auth_error';
+                        lastErrMsg = `HTTP ${res.status} 认证失败，请检查 API Key 或网关权限`;
+                        break;
+                    }
+
+                    if (isLikelySafetyBlock(res.status, rawText)) {
+                        if (purpose !== 'lab') safetyBlockedUntil.set(chatId, Date.now() + 30000);
+                        metrics.blockedCalls += 1;
+                        metrics.lastError = '内容触发安全过滤，本轮跳过';
+                        metrics.lastErrorType = 'safety_blocked';
+                        return { ok: false, errorType: 'safety_blocked', error: '内容触发安全过滤，本轮已自动跳过' };
+                    }
+
+                    if (attempt.route === 'tt-proxy' && (res.status === 404 || res.status === 405) && attempts.length > 1) {
+                        lastErrMsg = `TT /proxy/ 不可用 (HTTP ${res.status})，尝试直连回退`;
+                        continue;
+                    }
+
+                    lastErrType = 'http_error';
+                    lastErrMsg = `HTTP ${res.status}: ${rawText.slice(0, 180)}`;
+                    break;
+                } catch (err) {
+                    if (callerAborted || signal?.aborted) {
+                        metrics.abortedCalls += 1;
+                        metrics.lastErrorType = 'aborted';
+                        return { ok: false, errorType: 'aborted', error: '请求已主动取消' };
+                    }
+                    if (timedOut) {
+                        lastErrType = 'timeout';
+                        lastErrMsg = `请求超时 (>${timeoutMs}ms)`;
+                        if (retryRound < maxTimeoutRetries) {
+                            shouldRetryTimeout = true;
+                        } else {
+                            metrics.timeoutCalls += 1;
+                        }
+                        break;
+                    }
+                    lastErrType = 'network_error';
+                    lastErrMsg = String(err?.message || err);
+                    if (attempt.route === 'tt-proxy' && attempts.length > 1) {
+                        continue;
+                    }
+                    break;
+                } finally {
+                    clearTimeout(timer);
+                    if (signal) signal.removeEventListener('abort', onExternalAbort);
+                }
+            }
+
+            if (!shouldRetryTimeout) break;
+        }
+
+        if (purpose !== 'lab') {
+            br.consecutiveErrors += 1;
+            if (br.consecutiveErrors >= 3) {
+                br.openUntil = Date.now() + 60000;
+            }
+        }
+        metrics.failedCalls += 1;
+        metrics.lastError = lastErrMsg;
+        metrics.lastErrorType = lastErrType;
+        return { ok: false, errorType: lastErrType, error: lastErrMsg };
+    }
+
+    return {
+        decide,
+        resetBreaker,
+        clearSecretState,
+        getMetrics: () => {
+            const anyOpen = [...breakers.values()].some((b) => b.openUntil > Date.now());
+            const maxConsec = [...breakers.values()].reduce((m, b) => Math.max(m, b.consecutiveErrors), 0);
+            return {
+                ...metrics,
+                breakerOpen: anyOpen,
+                consecutiveErrors: maxConsec,
+            };
+        },
+    };
+}

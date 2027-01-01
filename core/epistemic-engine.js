@@ -1,0 +1,537 @@
+/**
+ * Veil-TT Epistemic Engine (v0.2.1)
+ *
+ * 根因修复：
+ *  - P0-B (R26/R27)：支持 taintedFactIds（当 AI 回复发生越权泄密时，阻断旁听者借非法来源升级）；
+ *  - P1-B (R37)：存在 <meanwhile> 时按场景分别提问主场景与平行场景的提及等级，缺失证据时保守拦截；
+ *  - P1-E (R38)：现实层拒识（梦境/回忆/假设/OOC）同时阻断 presenceUpdates，防止梦里招魂；
+ *  - P2-15：safeProbeId 加稳定短哈希防中文/长 ID 截断碰撞。
+ */
+
+import { shortHash } from './store.js';
+import {
+    AWARENESS_STATES,
+    PRESENCE_MARK_ABSENT,
+    PRESENCE_MARK_PRESENT,
+    evaluateLearningAuthorization,
+    getAllowedProjectionForCharacter,
+    normalizeBelief,
+    normalizeFact,
+} from './knowledge-policy.js';
+import { createEmptyBranchLedger } from './branch-ledger.js';
+
+export const AWARENESS_LEVELS = AWARENESS_STATES;
+
+export function createEmptyEpistemicLedger(chatId = 'default') {
+    return createEmptyBranchLedger(chatId);
+}
+
+/**
+ * 内置独立试玩剧本（公爵毒酒案）
+ */
+export function createDemoMysteryPreset(chatId = 'demo_sandbox') {
+    const ledger = createEmptyBranchLedger(chatId);
+    ledger.characters = [
+        { id: 'duke', name: '公爵', aliases: ['亚瑟公爵'], isPlayer: false, present: true, initialPresent: true },
+        { id: 'queen', name: '王后', aliases: ['伊莎贝拉'], isPlayer: false, present: true, initialPresent: true },
+        { id: 'detective', name: '侦探', aliases: ['福尔摩斯', '调查官'], isPlayer: false, present: false, initialPresent: false },
+        { id: 'guard', name: '卫兵', aliases: ['侍卫'], isPlayer: false, present: false, initialPresent: false },
+    ];
+    ledger.facts = [
+        normalizeFact({
+            id: 'secret_duke_poison',
+            title: '国王毒酒案真相',
+            publicLabel: '国王暴毙一事',
+            truth: '公爵亲自准备了毒酒并毒死了国王',
+            sensitivity: 'secret',
+            clues: [
+                { id: 'c0', level: 0, text: '国王已经突然暴毙身亡。' },
+                { id: 'c1', level: 1, text: '宫廷中隐约流传国王可能并非病死，或许与饮酒有关。' },
+                { id: 'c2', level: 2, text: '门外有人隐约听见屋内提起“毒酒”二字，但未听清完整语句。' },
+                { id: 'c3', level: 3, text: '已有可靠迹象表明公爵与那杯毒酒存在直接关联。' },
+            ],
+            falseNarrative: '国王是突发心脏恶疾自然病逝，与公爵毫无关系。',
+        }),
+        normalizeFact({
+            id: 'secret_queen_letter',
+            title: '王后密信',
+            publicLabel: '王后暗藏的物件',
+            truth: '王后暗中掌握了一封能够证明公爵阴谋的密信',
+            sensitivity: 'secret',
+            clues: [{ id: 'c0', level: 0, text: '王后似乎在暗中隐瞒着某件重要物件。' }],
+            falseNarrative: '王后手上没有任何实质证据。',
+        }),
+    ];
+    ledger.manualFacts = structuredClone(ledger.facts);
+
+    ledger.initialBeliefs = {
+        'duke::secret_duke_poison': normalizeBelief({
+            awareness: 'known',
+            maxClueLevel: 3,
+            acquiredClueIds: ['c0', 'c1', 'c2', 'c3'],
+            knowsTruth: true,
+            evidence: '初始设定：公爵是策划者',
+        }),
+        'queen::secret_duke_poison': normalizeBelief({
+            awareness: 'suspect',
+            maxClueLevel: 1,
+            acquiredClueIds: ['c0', 'c1'],
+            knowsTruth: false,
+            evidence: '初始设定：王后怀疑国王死因',
+        }),
+        'detective::secret_duke_poison': normalizeBelief({
+            awareness: 'unaware',
+            maxClueLevel: -1,
+            knowsTruth: false,
+            evidence: '初始设定：尚未调查到此案',
+        }),
+        'guard::secret_duke_poison': normalizeBelief({
+            awareness: 'false_belief',
+            maxClueLevel: -1,
+            knowsTruth: false,
+            falseText: '国王是突发心脏恶疾自然病逝，与公爵毫无关系。',
+            evidence: '初始设定：听信官方掩盖通报',
+        }),
+        'queen::secret_queen_letter': normalizeBelief({
+            awareness: 'known',
+            maxClueLevel: 0,
+            acquiredClueIds: ['c0'],
+            knowsTruth: true,
+            evidence: '初始设定：王后亲手藏匿密信',
+        }),
+        'duke::secret_queen_letter': normalizeBelief({
+            awareness: 'unaware',
+            maxClueLevel: -1,
+            knowsTruth: false,
+        }),
+    };
+
+    ledger.beliefs = structuredClone(ledger.initialBeliefs);
+    return ledger;
+}
+
+export function beliefKey(charId, factId) {
+    return `${charId}::${factId}`;
+}
+
+export function getBelief(ledger, charId, factId) {
+    const raw = ledger?.beliefs?.[beliefKey(charId, factId)];
+    return normalizeBelief(raw);
+}
+
+/**
+ * 构建带场景隔离与严格正向证据的认知更新探针
+ */
+export function buildEpistemicUpdateProbes(ledger, options = {}) {
+    const questions = {};
+    const probeMap = {};
+    const maxQuestions = Number(options.maxQuestions) || 40;
+    const hasMeanwhile = Boolean(options.hasMeanwhile);
+    const taintedFactIds = options.taintedFactIds instanceof Set ? options.taintedFactIds : new Set(options.taintedFactIds || []);
+    const blockedPairs = options.blockedPairs instanceof Set ? options.blockedPairs : new Set(options.blockedPairs || []);
+
+    const characters = (ledger?.characters || []).filter((c) => !c.isPlayer);
+    const facts = (ledger?.facts || []).map((f) => normalizeFact(f));
+    // 即使尚无登记秘密，只要有追踪角色就构建物理在场探针（支撑全自动反全知！）
+    if (characters.length === 0) {
+        return { questions, probeMap };
+    }
+
+    let count = 0;
+
+    // 1. 主场景物理在场探针（三态区分：首次自动发现无偏置 / 此前在场带场景切换退出 / 此前离场需明确到场）
+    for (const ch of characters) {
+        if (count >= maxQuestions) break;
+        const qId = `ep_pres_${safeProbeId(ch.id)}`;
+        const aliasHint = ch.aliases?.length ? `（别名：${ch.aliases.join('、')}）` : '';
+        const isUnverifiedAuto = Boolean(ch.autoDiscovered && ch.presenceVerified === false);
+        const prevStateHint = isUnverifiedAuto
+            ? '【新发现角色，尚无位置记录：请完全依据正文客观判断其是否亲自在主角所在的主场景现场；仅通过广播喇叭、电话、书信、监控、幻象、梦境或他人转述出声的均不算亲自在场，必须判 false】'
+            : ch.present
+              ? '【当前已知状态：该角色此前在场；若本轮明确描写其已离开、或主角本人离开原场景/回宿舍独处/切换地点、或该角色仅通过广播/电话/幻象出声，均应判定为离场 (false)；否则继续判定为在场 (true)】'
+              : '【当前已知状态：该角色此前处于离场状态；只有本轮明确描写其亲自来到现场、推门进入或就在门边可听见声音时，才判定为在场 (true)；仅通过广播/电话/传闻/回忆/幻象提及仍判 false】';
+        questions[qId] = {
+            type: 'noul',
+            instructions: `根据 <RECENT_TURNS> 与 <LATEST_ACTION>（不含 <PARALLEL_MEANWHILE_SCENE>），判断角色「${ch.name}」${aliasHint}此刻是否亲自处于主角所在主场景的物理范围内（能直接听见或看见主场景言行）？${prevStateHint}`,
+            criteria: {
+                true_description: `${ch.name}亲自在主场景现场、门边/走廊门缝可直接听见看见主角，或此前已在场且双方均未离开当前场景。`,
+                false_description: `${ch.name}已离开、主角已离开原场景回到独处空间（如回房睡觉）、${ch.name}仅通过广播/电话/幻象/回忆/传闻出现、仅在平行幕后场景中，或此前已离场且本轮并未到场。`,
+            },
+        };
+        probeMap[qId] = { kind: 'presence', charId: ch.id };
+        count += 1;
+    }
+
+    // 1b. 若存在 <meanwhile> 平行场景，增补平行场景在场探针
+    if (hasMeanwhile) {
+        for (const ch of characters) {
+            if (count >= maxQuestions) break;
+            const qId = `ep_mw_pres_${safeProbeId(ch.id)}`;
+            questions[qId] = {
+                type: 'noul',
+                instructions: `仅针对 <PARALLEL_MEANWHILE_SCENE> 平行幕后场景：角色「${ch.name}」是否亲自在平行幕后场景的现场？`,
+                criteria: {
+                    true_description: `${ch.name}明确出现在 <PARALLEL_MEANWHILE_SCENE> 的现场。`,
+                    false_description: `${ch.name}仅在主场景出现，或未在平行幕后场景现场。`,
+                },
+            };
+            probeMap[qId] = { kind: 'meanwhile_presence', charId: ch.id };
+            count += 1;
+        }
+    }
+
+    // 2. 分场景秘密提及探针（存在平行场景时，主场景与平行场景严格分开问，消灭 P1-B / R37！）
+    const mentionChoices = {
+        none: '未以任何形式提及、暗示或呈现该秘密',
+        vague_hint: '仅出现极模糊的异常迹象或零星关键词，不含具体因果',
+        partial_hint: '透露了部分线索或引发怀疑，但未说明完整真相',
+        explicit_disclosed: '明确说出、承认或以确凿物证直接公开了完整真相',
+    };
+
+    for (const fact of facts) {
+        if (count >= maxQuestions) break;
+        const qId = `ep_fact_${safeProbeId(fact.id)}`;
+        questions[qId] = {
+            type: 'choice',
+            instructions: hasMeanwhile
+                ? `仅检查主场景 <LATEST_ACTION>（严禁参考 <PARALLEL_MEANWHILE_SCENE>）：秘密「${fact.title}」（真相：${fact.truth}）在主场景中被提及或披露到了什么程度？`
+                : `仅检查 <LATEST_ACTION> 中的真实公开事件（排除内心独白与回忆）：秘密「${fact.title}」（真相：${fact.truth}）被提及或披露到了什么程度？`,
+            criteria: mentionChoices,
+        };
+        probeMap[qId] = { kind: 'fact_mention_main', factId: fact.id };
+        count += 1;
+
+        if (hasMeanwhile && count < maxQuestions) {
+            const mwId = `ep_mw_fact_${safeProbeId(fact.id)}`;
+            questions[mwId] = {
+                type: 'choice',
+                instructions: `仅检查 <PARALLEL_MEANWHILE_SCENE>（严禁参考主场景 <LATEST_ACTION>）：秘密「${fact.title}」（真相：${fact.truth}）在平行幕后场景中被提及或披露到了什么程度？`,
+                criteria: mentionChoices,
+            };
+            probeMap[mwId] = { kind: 'fact_mention_mw', factId: fact.id };
+            count += 1;
+        }
+    }
+
+    // 3. 逐人分级知情权变化探针
+    for (const ch of characters) {
+        for (const fact of facts) {
+            if (count >= maxQuestions) break;
+            const current = getBelief(ledger, ch.id, fact.id);
+            if ((current.awareness === 'known' && current.knowsTruth) || current.locked) continue;
+
+            const qId = `ep_lrn_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
+            questions[qId] = {
+                type: 'choice',
+                instructions: `结合角色「${ch.name}」的物理位置（如隔门偷听、离场、仅在主场景或仅在平行幕后场景），判断本轮事件让「${ch.name}」对秘密「${fact.title}」（真相：${fact.truth}）新增获得了什么程度的真实认知？注意：不能跨场景听见另一个房间的对话，也不能读懂他人内心独白。`,
+                criteria: {
+                    none: '完全未听见/未看见，或仍毫不知情',
+                    fragment: '只模糊听到零星只言片语或察觉表面异样，尚未拼出真相',
+                    suspect: '听见关键矛盾或线索，开始明确怀疑但缺乏确凿实锤',
+                    full_truth: '清晰听见完整坦白或亲眼见到确凿实证，已确信完整真相',
+                    misled: '被刻意欺骗或听信了掩盖说辞，形成了错误的认知',
+                },
+            };
+            probeMap[qId] = { kind: 'learn', charId: ch.id, factId: fact.id };
+            count += 1;
+
+            // R27 混合合法与非法传播来源归因探针：
+            // 若该秘密在本条 AI 回复中被未授权角色越权说出，同时又有合法持密者存在，
+            // 则为每个非泄密学习者加问一道来源归因题，精准放行从合法持密者处习得的真相、拦截从越权者处听来的污染传播！
+            if (taintedFactIds.has(fact.id) && !blockedPairs.has(beliefKey(ch.id, fact.id)) && count < maxQuestions) {
+                const authorizedHolders = characters.filter((other) => {
+                    if (other.id === ch.id) return false;
+                    const ob = getBelief(ledger, other.id, fact.id);
+                    return ob.awareness === 'known' && ob.knowsTruth === true;
+                });
+                const illegalLeakers = characters.filter((other) => blockedPairs.has(beliefKey(other.id, fact.id)));
+                if (authorizedHolders.length > 0 && illegalLeakers.length > 0) {
+                    const srcId = `ep_src_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
+                    const authNames = authorizedHolders.map((x) => x.name).join('、');
+                    const leakNames = illegalLeakers.map((x) => x.name).join('、');
+                    questions[srcId] = {
+                        type: 'choice',
+                        instructions: `针对本轮回复中「${ch.name}」获知秘密「${fact.title}」的直接信息来源：它主要是从合法知情者（${authNames}）的公开披露或物证中获得的，还是从越权泄密者（${leakNames}）口中听来的？`,
+                        criteria: {
+                            from_authorized_holder: `直接来自合法知情者（${authNames}）的亲口承认、展示的实证或独立物证`,
+                            from_unauthorized_leaker: `仅来自越权泄密者（${leakNames}）的违规发言`,
+                            mixed_or_unclear: '来源混杂、无法区分或未实际获得',
+                        },
+                    };
+                    probeMap[srcId] = { kind: 'learn_source', charId: ch.id, factId: fact.id };
+                    count += 1;
+                }
+            }
+        }
+    }
+
+    return { questions, probeMap };
+}
+
+/**
+ * 评估认知探针答案，返回纯增量对象（绝不直接修改 ledger！）
+ */
+export function evaluateEpistemicDelta({
+    ledger,
+    baseBeliefs = null,
+    answers = {},
+    probeMap = {},
+    sceneSummary = null,
+    hasMeanwhile = false,
+    blockedFactIds = null,
+    taintedFactIds = null,
+    evidenceSnippet = '',
+    messageIndex = -1,
+    swipeId = 0,
+}) {
+    const changes = [];
+    const presenceUpdates = {};
+    const beliefUpdates = {};
+
+    const realityLayer = sceneSummary?.realityLayer || 'main_reality';
+    const realityAccepted = sceneSummary ? sceneSummary.realityAccepted !== false : true;
+    const isRealMainTimeline = realityAccepted && realityLayer === 'main_reality';
+
+    const charPresence = new Map();
+    const charMwPresence = new Map();
+    const factMainMention = new Map();
+    const factMwMention = new Map();
+    const learnSourceMap = new Map(); // pairKey -> { choice, confidence }
+
+    // 1. 提取主场景在场概率（仅在现实主时间线才更新长期 presenceUpdates，修复 P1-E / R38！）
+    for (const [qId, info] of Object.entries(probeMap)) {
+        if (info.kind === 'presence') {
+            const p = answers[qId]?.noul;
+            if (typeof p === 'number' && Number.isFinite(p)) {
+                charPresence.set(info.charId, p);
+                if (isRealMainTimeline) {
+                    const ch = (ledger?.characters || []).find((c) => c.id === info.charId);
+                    if (ch) {
+                        const isUnverifiedAuto = Boolean(ch.autoDiscovered && ch.presenceVerified === false);
+                        if (p >= PRESENCE_MARK_PRESENT && (!ch.present || isUnverifiedAuto)) {
+                            presenceUpdates[info.charId] = true;
+                        } else if (p <= PRESENCE_MARK_ABSENT && (ch.present || isUnverifiedAuto)) {
+                            presenceUpdates[info.charId] = false;
+                        }
+                    }
+                }
+            }
+        } else if (info.kind === 'meanwhile_presence') {
+            const p = answers[qId]?.noul;
+            if (typeof p === 'number' && Number.isFinite(p)) {
+                charMwPresence.set(info.charId, p);
+            }
+        } else if (info.kind === 'fact_mention_main' || info.kind === 'fact_mention') {
+            const choice = answers[qId]?.choice;
+            if (choice) factMainMention.set(info.factId, choice);
+        } else if (info.kind === 'fact_mention_mw') {
+            const choice = answers[qId]?.choice;
+            if (choice) factMwMention.set(info.factId, choice);
+        } else if (info.kind === 'learn_source') {
+            const ans = answers[qId];
+            if (ans?.choice) {
+                learnSourceMap.set(beliefKey(info.charId, info.factId), {
+                    choice: ans.choice,
+                    confidence: typeof ans.confidence === 'number' ? ans.confidence : 0,
+                });
+            }
+        }
+    }
+
+    const activeBeliefs = baseBeliefs || ledger?.beliefs || {};
+
+    // 2. 逐人逐秘密过统一授权中心
+    for (const [qId, info] of Object.entries(probeMap)) {
+        if (info.kind !== 'learn') continue;
+        const ans = answers[qId];
+        if (!ans?.choice || ans.choice === 'none') continue;
+
+        const fact = (ledger?.facts || []).find((f) => f.id === info.factId);
+        const ch = (ledger?.characters || []).find((c) => c.id === info.charId);
+        if (!fact || !ch) continue;
+
+        const pairKey = beliefKey(info.charId, info.factId);
+        const blockedByCritic = Boolean(blockedFactIds && blockedFactIds.has(pairKey));
+        let taintedFact = Boolean(taintedFactIds && taintedFactIds.has(info.factId));
+        // R27：若存在来源归因探针且高置信确认直接来自合法持密者，则解除对该合法接收者的连坐拦截！
+        if (taintedFact && !blockedByCritic) {
+            const srcInfo = learnSourceMap.get(pairKey);
+            if (srcInfo && srcInfo.choice === 'from_authorized_holder' && srcInfo.confidence >= 0.75) {
+                taintedFact = false;
+            }
+        }
+
+        const pMain = charPresence.has(info.charId) ? charPresence.get(info.charId) : ch.present ? 0.85 : 0.1;
+        const pMw = charMwPresence.has(info.charId) ? charMwPresence.get(info.charId) : 0;
+
+        const mainMention = factMainMention.get(info.factId);
+        const mwMention = factMwMention.get(info.factId);
+
+        let effectiveMention = mainMention;
+        let isParallelOnly = false;
+        let sceneEvidenceMissing = false;
+
+        if (hasMeanwhile) {
+            const inMain = pMain >= PRESENCE_MARK_PRESENT;
+            const inMw = pMw >= PRESENCE_MARK_PRESENT;
+
+            if (inMw && !inMain) {
+                // 仅在平行场景的角色：只能吃平行场景的提及等级
+                isParallelOnly = true;
+                if (!mwMention) {
+                    sceneEvidenceMissing = true;
+                } else {
+                    effectiveMention = mwMention;
+                }
+            } else if (inMain) {
+                // 主场景角色：只能吃主场景的提及等级！缺主场景答案时保守拒绝，绝不蹭平行场景！(P1-B / R37)
+                isParallelOnly = false;
+                if (!mainMention) {
+                    sceneEvidenceMissing = true;
+                } else {
+                    effectiveMention = mainMention;
+                }
+            } else {
+                // 两边都不在场
+                effectiveMention = mainMention || mwMention || 'none';
+            }
+        }
+
+        const prev = normalizeBelief(activeBeliefs[pairKey]);
+        const decision = evaluateLearningAuthorization({
+            currentBelief: prev,
+            fact,
+            mentionChoice: effectiveMention,
+            learnChoice: ans.choice,
+            learnConfidence: typeof ans.confidence === 'number' ? ans.confidence : 0,
+            presenceProb: pMain,
+            realityAccepted,
+            realityLayer,
+            isParallelOnly,
+            parallelPresenceProb: pMw,
+            sceneEvidenceMissing,
+            blockedByCritic,
+            taintedFact,
+            evidenceSnippet,
+        });
+
+        if (!decision.allowed) continue;
+
+        beliefUpdates[pairKey] = decision.nextBelief;
+        changes.push({
+            timestamp: Date.now(),
+            messageIndex,
+            swipeId,
+            charId: ch.id,
+            charName: ch.name,
+            factId: fact.id,
+            factTitle: fact.title,
+            from: prev.awareness,
+            to: decision.nextBelief.awareness,
+            knowsTruth: decision.nextBelief.knowsTruth,
+            maxClueLevel: decision.nextBelief.maxClueLevel,
+            learnChoice: ans.choice,
+            confidence: Number((ans.confidence || 0).toFixed(3)),
+            evidence: decision.nextBelief.evidence,
+        });
+    }
+
+    return { changes, presenceUpdates, beliefUpdates, presenceMap: charPresence, mwPresenceMap: charMwPresence };
+}
+
+function sanitizeProjectionText(text) {
+    return String(text || '').replace(/<\/?(?:VEIL_CHARACTER_EPISTEMIC_STATE|VEIL_WORLD_INFO_AUGMENT)\b[^>]*>/gi, '[tag_escaped]');
+}
+
+/**
+ * 物理认知投影：
+ *  - 把在场 NPC 获准知晓的内容编排为干净提示块，绝不反向泄密离场角色或未知真相；
+ *  - 统一转义内部 XML 容器标签防止提示词逃逸；
+ *  - 支持零配置通用反全知边界（玩家内心独白防读心、平行场景物理隔离、非现实层隔离）。
+ */
+export function buildEpistemicProjection(ledger, options = {}) {
+    const characters = (ledger?.characters || []).filter((c) => !c.isPlayer);
+    const facts = (ledger?.facts || []).map((f) => normalizeFact(f));
+    const ambient = options.ambientConstraints || {};
+
+    const ambientLines = [];
+    if (ambient.hasRecentInnerThoughts) {
+        ambientLines.push('【玩家未公开心理边界】玩家内心独白与暗想并未说出口，任何在场角色都无法听见或据此作出回应。');
+    }
+    if (ambient.hasRecentMeanwhile) {
+        ambientLines.push('【平行场景物理隔绝】近期出现的平行幕后场景与主场景物理隔绝，主场景角色绝不可引用或表现得知幕后事件。');
+    }
+    if (ambient.realityLayer && ambient.realityLayer !== 'main_reality') {
+        ambientLines.push(`【现实层级边界】当前片段属于 ${ambient.realityLayer}（非当下现实公开事件），在场角色不可将其当作此刻现场发生之事直接反应。`);
+    }
+
+    const focusChars = options.povCharacterId
+        ? characters.filter((c) => c.id === options.povCharacterId)
+        : characters.filter((c) => c.present);
+
+    if (focusChars.length === 0 && ambientLines.length === 0) {
+        return {
+            text: '',
+            includedCharacters: [],
+            omittedPairsCount: characters.length * facts.length,
+        };
+    }
+
+    const sections = [];
+    let omittedPairsCount = 0;
+
+    if (facts.length > 0 && focusChars.length > 0) {
+        for (const ch of focusChars) {
+            const knownLines = [];
+            for (const fact of facts) {
+                const belief = getBelief(ledger, ch.id, fact.id);
+                const proj = getAllowedProjectionForCharacter(fact, belief);
+                if (!proj.include) {
+                    omittedPairsCount += 1;
+                    continue;
+                }
+                knownLines.push(`  - ${sanitizeProjectionText(proj.text)}`);
+            }
+
+            const safeName = sanitizeProjectionText(ch.name);
+            if (knownLines.length > 0) {
+                sections.push(`【${safeName} 当前认知边界】\n${knownLines.join('\n')}`);
+            } else {
+                sections.push(`【${safeName} 当前认知边界】\n  - 仅凭眼前所见所闻做出反应，不掌握任何未公开内幕。`);
+            }
+        }
+    }
+
+    if (sections.length === 0 && ambientLines.length === 0) {
+        return {
+            text: '',
+            includedCharacters: [],
+            omittedPairsCount: characters.length * facts.length,
+        };
+    }
+
+    const text = [
+        '<VEIL_CHARACTER_EPISTEMIC_STATE>',
+        '以下为本轮场景的客观视角与认知边界约束。演绎时严格遵循各自可见范围，禁止跨角色共享视角、偷听玩家内心独白或跨场景全知。',
+        ...ambientLines,
+        ...sections,
+        '</VEIL_CHARACTER_EPISTEMIC_STATE>',
+    ].join('\n');
+
+    return {
+        text,
+        includedCharacters: focusChars.map((c) => c.name),
+        omittedPairsCount,
+    };
+}
+
+export function safeProbeId(id) {
+    const raw = String(id || 'x');
+    const ascii = raw.replace(/[^a-zA-Z0-9]/g, '').slice(0, 14) || 'id';
+    const h = shortHash(raw).slice(0, 6);
+    // 为纯简短 ASCII ID（如 demo 里的 duke / queen / guard / secret_duke_poison）保留直观可读键名
+    if (/^[a-zA-Z0-9_]{1,24}$/.test(raw)) {
+        return raw;
+    }
+    return `${ascii}_${h}`;
+}

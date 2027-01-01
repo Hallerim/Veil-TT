@@ -1,0 +1,1345 @@
+/**
+ * Veil-TT 工作台界面 (v0.2.1)
+ * 严禁向 #chat 注入任何 DOM，仅挂在右侧扩展抽屉与独立浮层弹窗。
+ */
+
+import { getBelief } from '../core/epistemic-engine.js';
+import { openWorldInfoEntryInTT, resolveSidecarMetaForChat } from '../core/worldinfo-bridge.js';
+import { RECOMMENDED_DECISION_MODELS } from '../core/decisions-client.js';
+
+const STYLE_ID = 'veil_tt_styles_v21';
+const DRAWER_ID = 'veil_tt_drawer_card';
+const MODAL_ID = 'veil_tt_workbench_modal';
+
+const BELIEF_CYCLE = ['unaware', 'fragment', 'suspect', 'known_clue', 'known_truth', 'false_belief'];
+
+const BELIEF_META = {
+    unaware: { label: '未知', cls: 'veil-b-unaware' },
+    fragment: { label: '碎片', cls: 'veil-b-fragment' },
+    suspect: { label: '怀疑', cls: 'veil-b-suspect' },
+    known_clue: { label: '浅层已知', cls: 'veil-b-known-clue' },
+    known_truth: { label: '已知真相', cls: 'veil-b-known' },
+    false_belief: { label: '误信', cls: 'veil-b-false' },
+};
+
+const CHANNEL_PRESETS = {
+    official: {
+        label: 'Google 官方 API',
+        endpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+        proxyMode: 'auto',
+        model: 'gemini-decision-1',
+        criticModel: 'gemini-decision-2',
+        timeoutMs: 10000,
+        criticTimeoutMs: 18000,
+    },
+    proxy_gw: {
+        label: '自定义反代 / 中转网关',
+        endpointPlaceholder: 'https://你的反代域名/v1beta/decisions',
+        proxyMode: 'auto',
+        model: 'gemini-decision-1',
+        criticModel: 'gemini-decision-2',
+        timeoutMs: 12000,
+        criticTimeoutMs: 25000,
+    },
+};
+
+function escHtml(s) {
+    return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function getBeliefModeKey(b) {
+    if (!b || b.awareness === 'unaware') return 'unaware';
+    if (b.awareness === 'known') return b.knowsTruth ? 'known_truth' : 'known_clue';
+    return b.awareness;
+}
+
+function injectStyles() {
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = `
+        #${DRAWER_ID} {
+            border: 1px solid rgba(130, 156, 220, 0.25);
+            border-radius: 10px;
+            padding: 10px 12px;
+            margin: 8px 0;
+            background: linear-gradient(145deg, rgba(22, 26, 40, 0.9), rgba(16, 20, 32, 0.92));
+            color: #e6ecfa;
+            font-size: 13px;
+        }
+        #${DRAWER_ID} .veil-drawer-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: 8px;
+        }
+        #${DRAWER_ID} .veil-badge {
+            font-size: 11px;
+            padding: 2px 7px;
+            border-radius: 999px;
+            background: rgba(110, 142, 251, 0.18);
+            color: #b7ccff;
+            border: 1px solid rgba(110, 142, 251, 0.35);
+        }
+        #${DRAWER_ID} .veil-badge.ok { background: rgba(46, 204, 113, 0.16); color: #9ff0bf; border-color: rgba(46, 204, 113, 0.35); }
+        #${DRAWER_ID} .veil-badge.warn { background: rgba(243, 156, 18, 0.18); color: #ffd08a; border-color: rgba(243, 156, 18, 0.4); }
+        #${DRAWER_ID} .veil-badge.err { background: rgba(231, 76, 60, 0.2); color: #ffb1a8; border-color: rgba(231, 76, 60, 0.45); }
+        #${DRAWER_ID} .veil-mini-row, #${MODAL_ID} .veil-mini-row {
+            display: flex;
+            gap: 6px;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+        .veil-btn {
+            cursor: pointer;
+            border: 1px solid rgba(155, 178, 235, 0.3);
+            background: rgba(44, 54, 82, 0.78);
+            color: #eef3ff;
+            border-radius: 7px;
+            padding: 5px 10px;
+            font-size: 12px;
+            transition: background 0.15s ease;
+        }
+        .veil-btn:hover { background: rgba(65, 82, 128, 0.9); }
+        .veil-btn.primary { background: #4a6cf7; border-color: #6f8dff; color: #fff; }
+        .veil-btn.primary:hover { background: #5a7aff; }
+        .veil-btn.danger { background: rgba(185, 52, 52, 0.78); border-color: rgba(240, 100, 100, 0.45); }
+        .veil-btn.active { background: #3b5bdb; border-color: #82a0ff; color: #fff; }
+        #${MODAL_ID} {
+            position: fixed;
+            inset: 0;
+            z-index: 99990;
+            background: rgba(8, 10, 18, 0.72);
+            backdrop-filter: blur(5px);
+            display: none;
+            align-items: center;
+            justify-content: center;
+            padding: 18px;
+        }
+        #${MODAL_ID}.open { display: flex; }
+        #${MODAL_ID} .veil-dialog {
+            width: min(1040px, 96vw);
+            height: min(760px, 92vh);
+            background: #141824;
+            color: #e9eefb;
+            border: 1px solid rgba(130, 156, 220, 0.32);
+            border-radius: 14px;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+            font-size: 13px;
+        }
+        #${MODAL_ID} .veil-header {
+            padding: 12px 16px;
+            background: #1b2133;
+            border-bottom: 1px solid rgba(130, 156, 220, 0.2);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+        }
+        #${MODAL_ID} .veil-tabs {
+            display: flex;
+            gap: 6px;
+            padding: 8px 14px;
+            background: #161b2a;
+            border-bottom: 1px solid rgba(130, 156, 220, 0.16);
+            flex-wrap: wrap;
+        }
+        #${MODAL_ID} .veil-tab {
+            padding: 6px 12px;
+            border-radius: 8px;
+            cursor: pointer;
+            background: transparent;
+            color: #9eb0d8;
+            border: 1px solid transparent;
+            font-size: 12.5px;
+        }
+        #${MODAL_ID} .veil-tab.active {
+            background: rgba(74, 108, 247, 0.22);
+            color: #ffffff;
+            border-color: rgba(110, 146, 255, 0.45);
+        }
+        #${MODAL_ID} .veil-body {
+            flex: 1;
+            overflow-y: auto;
+            padding: 14px 16px;
+        }
+        #${MODAL_ID} .veil-grid-2 {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            gap: 12px;
+        }
+        #${MODAL_ID} .veil-box {
+            background: #1a2030;
+            border: 1px solid rgba(130, 156, 220, 0.18);
+            border-radius: 10px;
+            padding: 12px;
+            margin-bottom: 12px;
+        }
+        #${MODAL_ID} .veil-box h4 {
+            margin: 0 0 8px 0;
+            font-size: 13.5px;
+            color: #c8d8ff;
+        }
+        #${MODAL_ID} .veil-field {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            margin-bottom: 8px;
+        }
+        #${MODAL_ID} .veil-field label {
+            font-size: 12px;
+            color: #a9b9de;
+        }
+        #${MODAL_ID} .veil-input, #${MODAL_ID} .veil-textarea, #${MODAL_ID} .veil-select {
+            background: #0f131d;
+            color: #eef3ff;
+            border: 1px solid rgba(130, 156, 220, 0.28);
+            border-radius: 7px;
+            padding: 6px 9px;
+            font-size: 12.5px;
+            width: 100%;
+            box-sizing: border-box;
+        }
+        #${MODAL_ID} .veil-textarea { min-height: 64px; resize: vertical; font-family: inherit; }
+        #${MODAL_ID} .veil-meter {
+            height: 7px;
+            background: #0d1018;
+            border-radius: 999px;
+            overflow: hidden;
+            margin-top: 4px;
+        }
+        #${MODAL_ID} .veil-meter > div { height: 100%; background: linear-gradient(90deg, #4a6cf7, #6ad0ff); }
+        #${MODAL_ID} .veil-meter.hot > div { background: linear-gradient(90deg, #f39c12, #e74c3c); }
+        #${MODAL_ID} table.veil-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+        #${MODAL_ID} table.veil-table th, #${MODAL_ID} table.veil-table td {
+            border: 1px solid rgba(130, 156, 220, 0.18);
+            padding: 6px 8px;
+            text-align: left;
+            vertical-align: middle;
+        }
+        #${MODAL_ID} table.veil-table th { background: #141927; color: #bfd0f5; }
+        .veil-cell-group { display: inline-flex; gap: 4px; align-items: center; }
+        .veil-pill {
+            display: inline-block;
+            padding: 3px 8px;
+            border-radius: 999px;
+            font-size: 11.5px;
+            cursor: pointer;
+            border: 1px solid transparent;
+            user-select: none;
+        }
+        .veil-lock-btn {
+            cursor: pointer;
+            border: 1px solid rgba(130, 156, 220, 0.25);
+            background: transparent;
+            color: #96a8cf;
+            border-radius: 6px;
+            padding: 2px 5px;
+            font-size: 11px;
+        }
+        .veil-lock-btn.locked { background: rgba(243, 156, 18, 0.2); color: #ffd48f; border-color: rgba(243, 156, 18, 0.45); }
+        .veil-b-unaware { background: rgba(130, 140, 165, 0.18); color: #a7b2cc; border-color: rgba(130, 140, 165, 0.35); }
+        .veil-b-fragment { background: rgba(52, 152, 219, 0.2); color: #8ed1ff; border-color: rgba(52, 152, 219, 0.4); }
+        .veil-b-suspect { background: rgba(241, 196, 15, 0.2); color: #ffe07d; border-color: rgba(241, 196, 15, 0.4); }
+        .veil-b-known-clue { background: rgba(26, 188, 156, 0.22); color: #7ef5dd; border-color: rgba(26, 188, 156, 0.42); }
+        .veil-b-known { background: rgba(46, 204, 113, 0.22); color: #95f5bc; border-color: rgba(46, 204, 113, 0.42); }
+        .veil-b-false { background: rgba(231, 76, 60, 0.22); color: #ffaaa0; border-color: rgba(231, 76, 60, 0.45); }
+        #${MODAL_ID} pre.veil-pre {
+            background: #0d111b;
+            border: 1px solid rgba(130, 156, 220, 0.2);
+            border-radius: 8px;
+            padding: 10px;
+            white-space: pre-wrap;
+            word-break: break-word;
+            max-height: 220px;
+            overflow-y: auto;
+            font-size: 12px;
+            color: #d6e2ff;
+            margin: 0;
+        }
+        .veil-alert-item {
+            padding: 8px 10px;
+            border-radius: 8px;
+            background: rgba(231, 76, 60, 0.14);
+            border: 1px solid rgba(231, 76, 60, 0.35);
+            margin-bottom: 8px;
+        }
+        .veil-alert-item.warn { background: rgba(243, 156, 18, 0.14); border-color: rgba(243, 156, 18, 0.38); }
+        .veil-alert-item.ok { background: rgba(46, 204, 113, 0.13); border-color: rgba(46, 204, 113, 0.32); }
+    `;
+    document.head.appendChild(style);
+}
+
+export function createVeilUI(controller) {
+    let activeTab = 'overview';
+    let modalEl = null;
+    let drawerEl = null;
+    let lastLabOutput = '点击下方按钮，使用当前表单配置直接测试接口连通性与反全知判别（不会覆盖已保存设置）。';
+    let pendingConfirmAction = '';
+    let settingsFormDirty = false;
+    let lastPickedWorld = '';
+
+    function isUserEditingInsideModal() {
+        if (!modalEl || !modalEl.classList.contains('open')) return false;
+        const active = document.activeElement;
+        if (!active || !modalEl.contains(active)) return false;
+        return ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName);
+    }
+
+    function mount() {
+        injectStyles();
+        mountDrawer();
+        mountModal();
+        refresh();
+    }
+
+    function mountDrawer() {
+        const container =
+            document.getElementById('extensions_settings2') ||
+            document.getElementById('extensions_settings') ||
+            document.body;
+
+        let el = document.getElementById(DRAWER_ID);
+        if (!el) {
+            el = document.createElement('div');
+            el.id = DRAWER_ID;
+            container.prepend(el);
+        }
+        drawerEl = el;
+    }
+
+    function mountModal() {
+        let el = document.getElementById(MODAL_ID);
+        if (!el) {
+            el = document.createElement('div');
+            el.id = MODAL_ID;
+            el.innerHTML = `
+                <div class="veil-dialog" role="dialog" aria-label="Veil 工作台">
+                    <div class="veil-header">
+                        <div style="display:flex;align-items:center;gap:10px;">
+                            <strong style="font-size:15px;">Veil 帷幕</strong>
+                            <span id="veil_modal_status_line" style="font-size:12px;color:#9eb3e0;"></span>
+                        </div>
+                        <button type="button" class="veil-btn" id="veil_wb_close">关闭</button>
+                    </div>
+                    <div class="veil-tabs" id="veil_tabs_bar">
+                        <button type="button" class="veil-tab" data-tab="overview">状态总览</button>
+                        <button type="button" class="veil-tab" data-tab="epistemic">角色与秘密</button>
+                        <button type="button" class="veil-tab" data-tab="critic">泄密审计</button>
+                        <button type="button" class="veil-tab" data-tab="worldinfo">世界书</button>
+                        <button type="button" class="veil-tab" data-tab="settings">接口配置</button>
+                    </div>
+                    <div class="veil-body" id="veil_tab_content"></div>
+                </div>
+            `;
+            document.body.appendChild(el);
+            el.querySelector('#veil_wb_close').addEventListener('click', closeModal);
+            el.addEventListener('click', (ev) => {
+                if (ev.target === el) closeModal();
+            });
+            el.querySelectorAll('.veil-tab').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    activeTab = btn.dataset.tab;
+                    pendingConfirmAction = '';
+                    settingsFormDirty = false;
+                    renderModalBody();
+                });
+            });
+        }
+        modalEl = el;
+    }
+
+    function openModal(tab) {
+        if (tab) activeTab = tab;
+        if (!modalEl) mountModal();
+        modalEl.classList.add('open');
+        pendingConfirmAction = '';
+        renderModalBody();
+    }
+
+    function closeModal() {
+        const keyInput = modalEl?.querySelector('#veil_set_keys');
+        if (keyInput) keyInput.value = '';
+        pendingConfirmAction = '';
+        settingsFormDirty = false;
+        modalEl?.classList.remove('open');
+    }
+
+    function renderDrawer() {
+        if (!drawerEl) return;
+        const state = controller.getState();
+        const s = state.settings;
+        const m = state.metrics;
+
+        let badgeText = '未启用';
+        let badgeCls = '';
+        if (state.ledgerLoadState === 'LOAD_FAILED') {
+            badgeText = '读取失败(只读)';
+            badgeCls = 'err';
+        } else if (state.isDemoSandbox) {
+            badgeText = '试玩沙盒';
+            badgeCls = 'warn';
+        } else if (s.enabled) {
+            if (m.breakerOpen) {
+                badgeText = '熔断保护';
+                badgeCls = 'err';
+            } else if (!state.hasApiKey) {
+                badgeText = '待填 Key';
+                badgeCls = 'warn';
+            } else if (s.shadowMode) {
+                badgeText = '仅预览模式';
+                badgeCls = 'warn';
+            } else {
+                badgeText = '运行中';
+                badgeCls = 'ok';
+            }
+        }
+
+        const criticBadge = state.lastCritic
+            ? state.lastCritic.inconclusive
+                ? '<span class="veil-badge warn">审计未完成</span>'
+                : state.lastCritic.overallLevel === 'L0'
+                  ? '<span class="veil-badge ok">审计正常</span>'
+                  : `<span class="veil-badge err">越权 ${escHtml(state.lastCritic.overallLevel)}</span>`
+            : '';
+
+        drawerEl.innerHTML = `
+            <div class="veil-drawer-head">
+                <strong>Veil 帷幕</strong>
+                <div class="veil-mini-row">
+                    <span class="veil-badge ${badgeCls}">${badgeText}</span>
+                    ${criticBadge}
+                </div>
+            </div>
+            <div style="font-size:12px;color:#a9b8db;margin-bottom:8px;line-height:1.5;">
+                人物 ${state.ledger?.characters?.length || 0} · 秘密 ${state.ledger?.facts?.length || 0} · 延迟 ${m.lastLatencyMs || 0}ms
+            </div>
+            <div class="veil-mini-row">
+                <button type="button" class="veil-btn primary" id="veil_open_wb">打开工作台</button>
+                <button type="button" class="veil-btn" id="veil_quick_toggle">${s.enabled ? '暂停' : '启用'}</button>
+                <button type="button" class="veil-btn" id="veil_open_settings">接口配置</button>
+            </div>
+        `;
+
+        drawerEl.querySelector('#veil_open_wb')?.addEventListener('click', () => openModal('overview'));
+        drawerEl.querySelector('#veil_open_settings')?.addEventListener('click', () => openModal('settings'));
+        drawerEl.querySelector('#veil_quick_toggle')?.addEventListener('click', async () => {
+            await controller.updateSettings({ enabled: !s.enabled });
+            refresh(true);
+        });
+    }
+
+    function renderOverviewTab(container) {
+        const state = controller.getState();
+        const sc = state.scene;
+        const m = state.metrics;
+        const proj = state.lastProjection;
+        const isPreviewOnly = !state.settings.enabled || state.settings.shadowMode || !state.settings.enableEpistemicProjection || state.isDemoSandbox;
+
+        const meter = (label, ratio, valText, hot = false) => `
+            <div style="margin-bottom:8px;">
+                <div style="display:flex;justify-content:space-between;font-size:12px;">
+                    <span>${label}</span><strong>${valText}</strong>
+                </div>
+                <div class="veil-meter ${hot ? 'hot' : ''}"><div style="width:${Math.round(Math.min(1, Math.max(0, ratio)) * 100)}%"></div></div>
+            </div>
+        `;
+
+        const eventRows = (sc.events || [])
+            .map(
+                (ev) => `
+                <tr>
+                    <td>${escHtml(ev.id)}</td>
+                    <td>${escHtml(ev.scene === 'meanwhile' ? '平行场景' : '主场景')} / ${escHtml(ev.channel)}</td>
+                    <td>${(ev.nowReal * 100).toFixed(0)}%</td>
+                    <td>${(ev.isPublic * 100).toFixed(0)}%</td>
+                    <td>${(ev.combatScore * 100).toFixed(0)}%</td>
+                </tr>`,
+            )
+            .join('');
+
+        container.innerHTML = `
+            ${
+                state.ledgerLoadState === 'LOAD_FAILED'
+                    ? `<div class="veil-alert-item" style="display:flex;justify-content:space-between;align-items:center;">
+                        <span>读取当前聊天账本失败，已锁定只读以防覆盖存档。</span>
+                        <button type="button" class="veil-btn primary" id="veil_retry_load_ov">重试加载</button>
+                       </div>`
+                    : ''
+            }
+            <div class="veil-grid-2">
+                <div class="veil-box">
+                    <h4>当前场景判别</h4>
+                    <div style="font-size:12px;color:#9eb3e0;margin-bottom:8px;">
+                        现实层: <b>${escHtml(sc.realityLayer || 'main_reality')}</b> (${((sc.realityConfidence || 0) * 100).toFixed(0)}%)
+                        · 战斗: <b>${sc.combatActive ? '进行中' : '未开始'}</b>
+                    </div>
+                    ${meter('战斗分值', sc.combatScore || 0, `${((sc.combatScore || 0) * 100).toFixed(0)}%`, (sc.combatScore || 0) >= 0.7)}
+                    ${meter('紧张程度', (sc.tensionScore || 0) / 4, `${(sc.tensionScore || 0).toFixed(2)} / 4`, (sc.tensionScore || 0) >= 2.5)}
+                    ${meter('敌意强度', (sc.hostilityScore || 0) / 4, `${(sc.hostilityScore || 0).toFixed(2)} / 4`, (sc.hostilityScore || 0) >= 2.5)}
+                    ${meter('隐瞒 / 撒谎', sc.deceptionProb || 0, `${((sc.deceptionProb || 0) * 100).toFixed(0)}%`, (sc.deceptionProb || 0) >= 0.7)}
+                </div>
+
+                <div class="veil-box">
+                    <h4>运行状态</h4>
+                    <div style="line-height:1.8;font-size:12.5px;">
+                        主模型 / 精审模型: <code>${escHtml(state.settings.model)}</code> / <code>${escHtml(state.settings.criticModel || '跟随主模型')}</code><br/>
+                        成功 / 超时 / 过滤 / 取消: <b>${m.successCalls || 0}</b> / <b>${m.timeoutCalls || 0}</b> / <b>${m.blockedCalls || 0}</b> / <b>${m.abortedCalls || 0}</b><br/>
+                        最近延迟 / 输入 Token: <b>${m.lastLatencyMs || 0} ms</b> / <b>${m.lastInputTokens || 0}</b><br/>
+                        最近异常: <span style="color:#ff9aa8;">${escHtml(state.lastError || '无')}</span>
+                    </div>
+                    <div class="veil-mini-row" style="margin-top:10px;">
+                        <button type="button" class="veil-btn" id="veil_btn_reset_breaker">重置熔断</button>
+                    </div>
+                </div>
+            </div>
+
+            ${
+                eventRows
+                    ? `<div class="veil-box">
+                        <h4>事件分片评估</h4>
+                        <table class="veil-table">
+                            <thead><tr><th>编号</th><th>场景 / 通道</th><th>现实发生</th><th>公开可见</th><th>攻击分值</th></tr></thead>
+                            <tbody>${eventRows}</tbody>
+                        </table>
+                       </div>`
+                    : ''
+            }
+
+            <div class="veil-box">
+                <h4>${isPreviewOnly ? '认知边界预览（当前未发送给主模型）' : '本轮发送给主模型的认知边界'}</h4>
+                <pre class="veil-pre">${escHtml(proj.text || '（无内容：当前没有在场追踪角色或尚未添加秘密）')}</pre>
+            </div>
+        `;
+
+        container.querySelector('#veil_btn_reset_breaker')?.addEventListener('click', () => {
+            controller.resetBreaker();
+            refresh(true);
+        });
+        container.querySelector('#veil_retry_load_ov')?.addEventListener('click', async () => {
+            await controller.retryLoadLedger();
+            refresh(true);
+        });
+    }
+
+    function renderEpistemicTab(container) {
+        const state = controller.getState();
+        const ledger = state.ledger;
+        const chars = ledger?.characters || [];
+        const facts = ledger?.facts || [];
+        const readOnly = state.ledgerLoadState === 'LOAD_FAILED' && !state.isDemoSandbox;
+
+        const readOnlyBanner = readOnly
+            ? `<div class="veil-alert-item" style="display:flex;justify-content:space-between;align-items:center;">
+                <span>读取存档失败，当前处于只读保护，请重试加载避免覆盖原数据。</span>
+                <button type="button" class="veil-btn primary" id="veil_retry_load_ep">重试加载</button>
+               </div>`
+            : '';
+
+        const sandboxBanner = state.isDemoSandbox
+            ? `<div class="veil-alert-item ok" style="display:flex;justify-content:space-between;align-items:center;">
+                <span>当前处于独立试玩沙盒，不会影响你的真实聊天记录与设定。</span>
+                <button type="button" class="veil-btn primary" id="veil_exit_demo">退出试玩</button>
+               </div>`
+            : ledger?.checkpointBroken
+              ? `<div class="veil-alert-item warn">
+                    <span>检测到早期历史消息已被删除或改动（早于检查点），请核对上方角色知情权是否需要手动调整。</span>
+                 </div>`
+              : '';
+
+        const headerCells = chars
+            .map(
+                (c) => `
+                <th>
+                    <div>${escHtml(c.name)}${c.autoDiscovered ? ' <span style="font-size:10px;color:#8ec5ff;">自动</span>' : ''}</div>
+                    <div style="margin-top:4px;display:flex;gap:4px;align-items:center;">
+                        <button type="button" class="veil-btn" style="padding:2px 6px;font-size:11px;" data-toggle-pres="${escHtml(c.id)}" ${readOnly ? 'disabled' : ''}>
+                            ${c.present ? '在场' : '离场'}
+                        </button>
+                        <button type="button" class="veil-btn danger" style="padding:2px 5px;font-size:11px;" data-del-char="${escHtml(c.id)}" ${readOnly ? 'disabled' : ''}>×</button>
+                    </div>
+                </th>`,
+            )
+            .join('');
+
+        const rowsHtml = facts
+            .map((f) => {
+                const cells = chars
+                    .map((c) => {
+                        const b = getBelief(ledger, c.id, f.id);
+                        const modeKey = getBeliefModeKey(b);
+                        const meta = BELIEF_META[modeKey] || BELIEF_META.unaware;
+                        return `
+                            <td>
+                                <div class="veil-cell-group">
+                                    <span class="veil-pill ${meta.cls}" data-cycle-char="${escHtml(c.id)}" data-cycle-fact="${escHtml(f.id)}" title="点击切换认知状态">
+                                        ${meta.label}
+                                    </span>
+                                    <button type="button" class="veil-lock-btn ${b.locked ? 'locked' : ''}" data-lock-char="${escHtml(c.id)}" data-lock-fact="${escHtml(f.id)}" title="${b.locked ? '已锁定（自动推演不会覆盖）' : '点击锁定当前状态'}" ${readOnly ? 'disabled' : ''}>
+                                        ${b.locked ? '锁' : '开'}
+                                    </button>
+                                </div>
+                            </td>`;
+                    })
+                    .join('');
+                return `
+                    <tr>
+                        <td>
+                            <div style="display:flex;justify-content:space-between;gap:6px;align-items:flex-start;">
+                                <div>
+                                    <strong>${escHtml(f.title)}</strong>
+                                    ${f.autoDiscovered ? '<span style="font-size:10.5px;color:#8ec5ff;margin-left:4px;">自动捕获</span>' : ''}
+                                    ${f.publicLabel ? `<span style="font-size:11px;color:#8ec5ff;"> · 公开代称：${escHtml(f.publicLabel)}</span>` : ''}
+                                    <div style="font-size:11.5px;color:#9eb0d8;margin-top:2px;">真相：${escHtml(f.truth)}</div>
+                                    ${f.clues?.length ? `<div style="font-size:11px;color:#7e93bf;">${f.clues.length} 级线索</div>` : ''}
+                                </div>
+                                <button type="button" class="veil-btn danger" style="padding:2px 6px;font-size:11px;" data-del-fact="${escHtml(f.id)}" ${readOnly ? 'disabled' : ''}>删</button>
+                            </div>
+                        </td>
+                        ${cells}
+                    </tr>`;
+            })
+            .join('');
+
+        const logsHtml = (ledger?.historyLog || [])
+            .slice(0, 10)
+            .map(
+                (h) =>
+                    `<div style="font-size:12px;padding:4px 0;border-bottom:1px solid rgba(130,156,220,0.12);">
+                        <b>${escHtml(h.charName)}</b> · ${escHtml(h.factTitle)}：${escHtml(h.from)} → <b>${escHtml(h.to)}${h.knowsTruth ? '(真相)' : ''}</b>
+                    </div>`,
+            )
+            .join('');
+
+        container.innerHTML = `
+            ${readOnlyBanner}
+            ${sandboxBanner}
+            <div class="veil-box">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+                    <h4 style="margin:0;">知情权矩阵（点击标签切换，点“锁”防自动覆盖）</h4>
+                    <div class="veil-mini-row">
+                        <button type="button" class="veil-btn primary" id="veil_load_demo">试玩演示剧本</button>
+                        <button type="button" class="veil-btn" id="veil_export_json">导出备份</button>
+                        <button type="button" class="veil-btn" id="veil_import_btn" ${readOnly ? 'disabled' : ''}>导入备份</button>
+                        <input type="file" id="veil_import_file" accept=".json,application/json" style="display:none;" />
+                        ${state.canUndoLedger ? '<button type="button" class="veil-btn primary" id="veil_undo_ledger">撤销上次清空/导入</button>' : ''}
+                        <button type="button" class="veil-btn danger" id="veil_clear_ledger" ${readOnly ? 'disabled' : ''}>${pendingConfirmAction === 'clear_ledger' ? '确认清空？' : '清空当前'}</button>
+                    </div>
+                </div>
+                ${
+                    chars.length && facts.length
+                        ? `<div style="overflow-x:auto;">
+                            <table class="veil-table">
+                                <thead><tr><th style="min-width:220px;">秘密</th>${headerCells}</tr></thead>
+                                <tbody>${rowsHtml}</tbody>
+                            </table>
+                           </div>`
+                        : '<div style="color:#8d9ec4;padding:8px 0;">开启「全自动反全知」后，开始对话会自动识别出场人物与私密事件；也可在下方手动补充或点击「试玩演示剧本」。</div>'
+                }
+            </div>
+
+            <div class="veil-grid-2">
+                <div class="veil-box">
+                    <h4>添加追踪人物</h4>
+                    <div class="veil-field">
+                        <label>角色名称</label>
+                        <input class="veil-input" id="veil_new_char_name" placeholder="例如：侦探" ${readOnly ? 'disabled' : ''} />
+                    </div>
+                    <div class="veil-field">
+                        <label>常用别名（可选，逗号分隔）</label>
+                        <input class="veil-input" id="veil_new_char_alias" placeholder="例如：福尔摩斯, 调查官" ${readOnly ? 'disabled' : ''} />
+                    </div>
+                    <button type="button" class="veil-btn primary" id="veil_add_char_btn" ${readOnly ? 'disabled' : ''}>添加人物</button>
+                </div>
+
+                <div class="veil-box">
+                    <h4>添加秘密</h4>
+                    <div class="veil-field">
+                        <label>秘密标题</label>
+                        <input class="veil-input" id="veil_new_fact_title" placeholder="例如：国王毒酒案" ${readOnly ? 'disabled' : ''} />
+                    </div>
+                    <div class="veil-field">
+                        <label>公开代称（可选，不含真相，供低认知模糊提及）</label>
+                        <input class="veil-input" id="veil_new_fact_public" placeholder="例如：国王暴毙一事" ${readOnly ? 'disabled' : ''} />
+                    </div>
+                    <div class="veil-field">
+                        <label>完整真相（仅授权角色可见）</label>
+                        <input class="veil-input" id="veil_new_fact_truth" placeholder="例如：公爵亲自准备了毒酒" ${readOnly ? 'disabled' : ''} />
+                    </div>
+                    <div class="veil-field">
+                        <label>分级线索（可选，每行一条，由浅入深）</label>
+                        <textarea class="veil-textarea" id="veil_new_fact_levels" placeholder="L0: 国王突然暴毙&#10;L1: 宫廷传言与饮酒有关" ${readOnly ? 'disabled' : ''}></textarea>
+                    </div>
+                    <div class="veil-field">
+                        <label>掩盖说辞（可选，误信状态用）</label>
+                        <input class="veil-input" id="veil_new_fact_false" placeholder="例如：国王是突发心疾自然病逝" ${readOnly ? 'disabled' : ''} />
+                    </div>
+                    <button type="button" class="veil-btn primary" id="veil_add_fact_btn" ${readOnly ? 'disabled' : ''}>添加秘密</button>
+                </div>
+            </div>
+
+            ${logsHtml ? `<div class="veil-box"><h4>当前分支认知变化记录</h4>${logsHtml}</div>` : ''}
+        `;
+
+        container.querySelector('#veil_retry_load_ep')?.addEventListener('click', async () => {
+            await controller.retryLoadLedger();
+            refresh(true);
+        });
+        container.querySelector('#veil_load_demo')?.addEventListener('click', async () => {
+            await controller.enterDemoSandbox();
+            refresh(true);
+        });
+        container.querySelector('#veil_exit_demo')?.addEventListener('click', async () => {
+            await controller.exitDemoSandbox();
+            refresh(true);
+        });
+        container.querySelector('#veil_undo_ledger')?.addEventListener('click', async () => {
+            await controller.undoLastLedgerReplace();
+            refresh(true);
+        });
+        container.querySelector('#veil_export_json')?.addEventListener('click', () => {
+            const json = controller.exportLedgerJson();
+            const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `veil-ledger-${Date.now()}.json`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        });
+        container.querySelector('#veil_import_btn')?.addEventListener('click', () => {
+            container.querySelector('#veil_import_file')?.click();
+        });
+        container.querySelector('#veil_import_file')?.addEventListener('change', async (ev) => {
+            const file = ev.target?.files?.[0];
+            if (!file) return;
+            try {
+                const text = await file.text();
+                await controller.importLedgerJson(text);
+                refresh(true);
+            } catch (err) {
+                alert(`导入失败：${err?.message || err}`);
+            }
+        });
+        container.querySelector('#veil_clear_ledger')?.addEventListener('click', async () => {
+            if (pendingConfirmAction !== 'clear_ledger') {
+                pendingConfirmAction = 'clear_ledger';
+                renderModalBody();
+                return;
+            }
+            pendingConfirmAction = '';
+            await controller.clearLedger();
+            refresh(true);
+        });
+
+        container.querySelector('#veil_add_char_btn')?.addEventListener('click', async () => {
+            const name = container.querySelector('#veil_new_char_name')?.value?.trim();
+            const aliases = container.querySelector('#veil_new_char_alias')?.value?.trim();
+            if (!name) return;
+            await controller.addCharacter(name, aliases);
+            refresh(true);
+        });
+
+        container.querySelector('#veil_add_fact_btn')?.addEventListener('click', async () => {
+            const title = container.querySelector('#veil_new_fact_title')?.value?.trim();
+            const publicLabel = container.querySelector('#veil_new_fact_public')?.value?.trim();
+            const truth = container.querySelector('#veil_new_fact_truth')?.value?.trim();
+            const levelsText = container.querySelector('#veil_new_fact_levels')?.value || '';
+            const falseNarrative = container.querySelector('#veil_new_fact_false')?.value?.trim();
+            if (!title || !truth) return;
+            await controller.addFact({ title, publicLabel, truth, levelsText, falseNarrative });
+            refresh(true);
+        });
+
+        container.querySelectorAll('[data-toggle-pres]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                await controller.togglePresence(btn.dataset.togglePres);
+                refresh(true);
+            });
+        });
+
+        container.querySelectorAll('[data-del-char]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                if (!confirm('确认删除该追踪角色？')) return;
+                await controller.removeCharacter(btn.dataset.delChar);
+                refresh(true);
+            });
+        });
+
+        container.querySelectorAll('[data-del-fact]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                if (!confirm('确认删除该秘密？')) return;
+                await controller.removeFact(btn.dataset.delFact);
+                refresh(true);
+            });
+        });
+
+        container.querySelectorAll('[data-cycle-char]').forEach((pill) => {
+            pill.addEventListener('click', async () => {
+                if (readOnly) return;
+                const charId = pill.dataset.cycleChar;
+                const factId = pill.dataset.cycleFact;
+                const curr = getBeliefModeKey(getBelief(ledger, charId, factId));
+                const next = BELIEF_CYCLE[(BELIEF_CYCLE.indexOf(curr) + 1) % BELIEF_CYCLE.length];
+                await controller.setManualBelief(charId, factId, next);
+                refresh(true);
+            });
+        });
+
+        container.querySelectorAll('[data-lock-char]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                if (readOnly) return;
+                await controller.toggleBeliefLock(btn.dataset.lockChar, btn.dataset.lockFact);
+                refresh(true);
+            });
+        });
+    }
+
+    function renderCriticTab(container) {
+        const state = controller.getState();
+        const critic = state.lastCritic;
+        const wiAudit = state.lastWiAudit;
+
+        let criticBlock = '<div style="color:#8d9ec4;">AI 回复完成后，这里会显示越权泄密与读心术审计结果。</div>';
+        if (critic) {
+            const covText = `覆盖 ${critic.checkedCount ?? 0}/${critic.expectedCount ?? 0} (${((critic.coverageRate ?? 1) * 100).toFixed(0)}%)`;
+            const modelText = critic.model ? ` · 模型 ${escHtml(critic.model)}` : '';
+            const extraNote = critic.skippedByBudgetCount ? ` · 超预算未审 ${critic.skippedByBudgetCount} 项` : '';
+            if (critic.inconclusive) {
+                criticBlock = `
+                    <div class="veil-alert-item warn">
+                        <strong>审计未完成 (${escHtml(critic.overallLevel)})</strong> · ${covText}${modelText}${extraNote}
+                        <div style="font-size:12px;margin-top:4px;">${escHtml(critic.error || '部分关键审计项缺少有效回复，本次高风险传播已暂缓入账。')}</div>
+                    </div>`;
+            } else if (critic.passed) {
+                criticBlock = `<div class="veil-alert-item ok"><strong>未发现越权泄密或读心术 (${escHtml(critic.overallLevel)})</strong> · ${covText}${modelText}${extraNote}</div>`;
+            } else {
+                criticBlock = critic.violations
+                    .map(
+                        (v) => `
+                        <div class="veil-alert-item">
+                            <strong>[${escHtml(v.level)}] ${escHtml(v.label)}</strong> · 置信度 ${(v.probability * 100).toFixed(1)}%${modelText}
+                        </div>`,
+                    )
+                    .join('');
+            }
+        }
+
+        const wiWarningsHtml =
+            wiAudit?.warnings?.length > 0
+                ? wiAudit.warnings
+                      .map(
+                          (w) => `
+                          <div class="veil-alert-item">
+                              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                                  <div>
+                                      <strong>${escHtml(w.comment)}</strong>（${escHtml(w.world)}）
+                                      <div style="font-size:12px;margin-top:2px;">${escHtml(w.reason)}</div>
+                                  </div>
+                                  <button type="button" class="veil-btn" data-open-wi-world="${escHtml(w.world)}" data-open-wi-uid="${escHtml(w.uid)}">打开词条</button>
+                              </div>
+                          </div>`,
+                      )
+                      .join('')
+                : `<div class="veil-alert-item ok">最近一次原生世界书激活（检查 ${wiAudit?.checkedEntries || 0} 条）未发现泄密风险。</div>`;
+
+        container.innerHTML = `
+            <div class="veil-box">
+                <h4>生成后越权与读心审计</h4>
+                ${criticBlock}
+            </div>
+            <div class="veil-box">
+                <h4>原生世界书防泄密审计</h4>
+                ${wiWarningsHtml}
+            </div>
+        `;
+
+        container.querySelectorAll('[data-open-wi-world]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                openWorldInfoEntryInTT(btn.dataset.openWiWorld, btn.dataset.openWiUid);
+            });
+        });
+    }
+
+    function renderWorldInfoTab(container) {
+        const state = controller.getState();
+        const availableWorlds = state.availableWiWorlds || [];
+        const entries = state.loadedWiEntries || [];
+        const sidecarMap = state.wiSidecarMap || {};
+        const facts = state.ledger?.facts || [];
+        const evals = state.lastWiEvaluations || [];
+
+        const worldSelectOptions =
+            '<option value="">选择一本世界书按需加载词条...</option>' +
+            availableWorlds
+                .map((w) => `<option value="${escHtml(w)}" ${w === lastPickedWorld ? 'selected' : ''}>${escHtml(w)}</option>`)
+                .join('');
+
+        const optionsHtml = entries
+            .map((e) => {
+                const key = `${e.world}::${e.uid}`;
+                const meta = resolveSidecarMetaForChat(sidecarMap[key], state.chatId);
+                const mark = meta?.enabled ? '★ ' : '';
+                const disTag = e.disabled ? '[原生停用] ' : '';
+                return `<option value="${escHtml(key)}">${mark}${disTag}[${escHtml(e.world)}] ${escHtml(e.comment)}</option>`;
+            })
+            .join('');
+
+        const factOptions =
+            '<option value="">不绑定秘密（公开词条）</option>' +
+            facts.map((f) => `<option value="${escHtml(f.id)}">绑定秘密：${escHtml(f.title)}</option>`).join('');
+
+        const configuredRows = Object.entries(sidecarMap)
+            .map(([k, rawMeta]) => {
+                const meta = resolveSidecarMetaForChat(rawMeta, state.chatId);
+                const [world, uid] = k.split('::');
+                const entry = entries.find((e) => e.world === world && e.uid === uid);
+                const bindingBadge =
+                    meta?.bindingState === 'bound'
+                        ? `已绑定 (${escHtml(meta.linkedFactId)})`
+                        : meta?.bindingState === 'sensitive_unbound'
+                          ? '⚠ 其他聊天敏感词条（当前默认拦截）'
+                          : '公开词条';
+                return `
+                    <tr>
+                        <td>${escHtml(entry?.comment || k)}</td>
+                        <td>${escHtml(meta?.instructions || '')}</td>
+                        <td>${bindingBadge}</td>
+                        <td>
+                            <button type="button" class="veil-btn" data-open-wi-world="${escHtml(world)}" data-open-wi-uid="${escHtml(uid)}">定位</button>
+                        </td>
+                    </tr>`;
+            })
+            .join('');
+
+        const evalRows = evals
+            .map(
+                (ev) => `
+                <tr>
+                    <td>${escHtml(ev.comment)}</td>
+                    <td>${(ev.probability * 100).toFixed(1)}%</td>
+                    <td>${ev.shadowMatch ? '仅预览命中' : ev.requestedNativeActivation ? '已注入补充' : ev.blockedByEpistemic ? '认知拦截' : '未触发'}</td>
+                    <td>${escHtml(ev.gateReason || ev.transition)}</td>
+                </tr>`,
+            )
+            .join('');
+
+        container.innerHTML = `
+            <div class="veil-box">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                    <h4 style="margin:0;">原生世界书语义补充（发现 ${availableWorlds.length} 本书 · 已加载 ${entries.length} 条）</h4>
+                    <button type="button" class="veil-btn" id="veil_scan_wi_btn">刷新书单</button>
+                </div>
+                ${
+                    state.isDemoSandbox
+                        ? '<div class="veil-alert-item warn">请先退出试玩沙盒后再编辑真实世界书规则。</div>'
+                        : `
+                            <div class="veil-field">
+                                <label>按需加载世界书（仅在选中时读取该书，不拖慢启动）</label>
+                                <div style="display:flex;gap:6px;">
+                                    <select class="veil-select" id="veil_wi_world_picker">${worldSelectOptions}</select>
+                                    <button type="button" class="veil-btn" id="veil_load_world_btn" style="white-space:nowrap;">加载此书</button>
+                                </div>
+                            </div>
+                            ${
+                                entries.length
+                                    ? `
+                                    <div class="veil-field">
+                                        <label>选择词条</label>
+                                        <select class="veil-select" id="veil_wi_select">${optionsHtml}</select>
+                                    </div>
+                                    <div class="veil-field">
+                                        <label>语义触发条件</label>
+                                        <input class="veil-input" id="veil_wi_instr" placeholder="例如：当前处于宫廷晚宴或讨论国王死因时激活" />
+                                    </div>
+                                    <div class="veil-grid-2">
+                                        <div class="veil-field">
+                                            <label>正例说明（可选）</label>
+                                            <input class="veil-input" id="veil_wi_true" placeholder="应触发的场景" />
+                                        </div>
+                                        <div class="veil-field">
+                                            <label>反例说明（可选）</label>
+                                            <input class="veil-input" id="veil_wi_false" placeholder="不应触发的场景" />
+                                        </div>
+                                    </div>
+                                    <div class="veil-grid-2">
+                                        <div class="veil-field">
+                                            <label>秘密门控（按当前聊天隔离）</label>
+                                            <select class="veil-select" id="veil_wi_fact">${factOptions}</select>
+                                        </div>
+                                        <div class="veil-field">
+                                            <label>进入阈值 (0.5 ~ 0.99)</label>
+                                            <input class="veil-input" id="veil_wi_thresh" type="number" step="0.02" min="0.5" max="0.99" value="0.82" />
+                                        </div>
+                                    </div>
+                                    <div class="veil-mini-row">
+                                        <button type="button" class="veil-btn primary" id="veil_save_wi_meta">保存规则</button>
+                                        <button type="button" class="veil-btn danger" id="veil_del_wi_meta">移除规则</button>
+                                    </div>`
+                                    : '<div style="color:#8d9ec4;font-size:12px;">请从上方选择一本世界书并点击「加载此书」，即可为其中词条配置语义触发或秘密门控。</div>'
+                            }`
+                }
+            </div>
+
+            ${
+                configuredRows
+                    ? `<div class="veil-box">
+                        <h4>已配置的语义词条</h4>
+                        <table class="veil-table">
+                            <thead><tr><th>词条</th><th>触发条件</th><th>门控状态</th><th>操作</th></tr></thead>
+                            <tbody>${configuredRows}</tbody>
+                        </table>
+                       </div>`
+                    : ''
+            }
+
+            ${
+                evalRows
+                    ? `<div class="veil-box">
+                        <h4>最近一轮评估</h4>
+                        <table class="veil-table">
+                            <thead><tr><th>词条</th><th>概率</th><th>状态</th><th>说明</th></tr></thead>
+                            <tbody>${evalRows}</tbody>
+                        </table>
+                       </div>`
+                    : ''
+            }
+        `;
+
+        container.querySelectorAll('[data-open-wi-world]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                openWorldInfoEntryInTT(btn.dataset.openWiWorld, btn.dataset.openWiUid);
+            });
+        });
+
+        container.querySelector('#veil_load_world_btn')?.addEventListener('click', async () => {
+            const worldName = container.querySelector('#veil_wi_world_picker')?.value;
+            if (!worldName) return;
+            lastPickedWorld = worldName;
+            await controller.loadWorldEntriesByName(worldName);
+            refresh(true);
+        });
+
+        // 切换词条时先重置表单，修复 P2-05 残留上一个词条内容的问题
+        const fillSidecarForm = () => {
+            const sel = container.querySelector('#veil_wi_select')?.value;
+            const meta = resolveSidecarMetaForChat(sidecarMap[sel], state.chatId);
+            const iInstr = container.querySelector('#veil_wi_instr');
+            if (!iInstr) return;
+            iInstr.value = meta?.instructions || '';
+            container.querySelector('#veil_wi_true').value = meta?.trueDescription || '';
+            container.querySelector('#veil_wi_false').value = meta?.falseDescription || '';
+            container.querySelector('#veil_wi_fact').value = meta?.linkedFactId || '';
+            container.querySelector('#veil_wi_thresh').value = meta?.enterThreshold ?? 0.82;
+        };
+
+        container.querySelector('#veil_wi_select')?.addEventListener('change', fillSidecarForm);
+        fillSidecarForm();
+
+        container.querySelector('#veil_scan_wi_btn')?.addEventListener('click', async () => {
+            await controller.reloadWorldInfoEntries();
+            refresh(true);
+        });
+
+        container.querySelector('#veil_save_wi_meta')?.addEventListener('click', async () => {
+            const key = container.querySelector('#veil_wi_select')?.value;
+            if (!key) return;
+            try {
+                await controller.saveWiSidecar(key, {
+                    instructions: container.querySelector('#veil_wi_instr')?.value?.trim() || '',
+                    trueDescription: container.querySelector('#veil_wi_true')?.value?.trim() || '',
+                    falseDescription: container.querySelector('#veil_wi_false')?.value?.trim() || '',
+                    linkedFactId: container.querySelector('#veil_wi_fact')?.value || '',
+                    enterThreshold: Number(container.querySelector('#veil_wi_thresh')?.value) || 0.82,
+                });
+                refresh(true);
+            } catch (err) {
+                alert(err?.message || err);
+            }
+        });
+
+        container.querySelector('#veil_del_wi_meta')?.addEventListener('click', async () => {
+            const key = container.querySelector('#veil_wi_select')?.value;
+            if (!key) return;
+            try {
+                await controller.deleteWiSidecar(key);
+                refresh(true);
+            } catch (err) {
+                alert(err?.message || err);
+            }
+        });
+    }
+
+    function renderSettingsTab(container) {
+        const state = controller.getState();
+        const s = state.settings;
+
+        const modelDatalist = RECOMMENDED_DECISION_MODELS.map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`).join('');
+
+        const hasOriginMismatch = Boolean(state.lastError && state.lastError.includes('绑定'));
+
+        container.innerHTML = `
+            ${
+                hasOriginMismatch
+                    ? `<div class="veil-alert-item warn" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                        <span>${escHtml(state.lastError)}</span>
+                        <button type="button" class="veil-btn primary" id="veil_confirm_origin_btn">确认用于当前端点</button>
+                       </div>`
+                    : ''
+            }
+
+            <div class="veil-box">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+                    <h4 style="margin:0;">接口与决策模型配置</h4>
+                    <div class="veil-mini-row">
+                        <span style="font-size:11.5px;color:#9eb0d8;">快速预设：</span>
+                        <button type="button" class="veil-btn" data-preset="official">Google 官方 API</button>
+                        <button type="button" class="veil-btn" data-preset="proxy_gw">自定义反代 / 中转网关</button>
+                    </div>
+                </div>
+
+                <div class="veil-field">
+                    <label>Decisions 端点地址</label>
+                    <input class="veil-input" id="veil_set_endpoint" value="${escHtml(s.endpoint)}" placeholder="https://generativelanguage.googleapis.com/v1beta/decisions 或自定义中转地址" />
+                </div>
+
+                <div class="veil-grid-2">
+                    <div class="veil-field">
+                        <label>主模型（生成前热路径，推荐 gemini-decision-1 保速度）</label>
+                        <input class="veil-input" id="veil_set_model" list="veil_model_options" value="${escHtml(s.model)}" placeholder="gemini-decision-1" />
+                    </div>
+                    <div class="veil-field">
+                        <label>生成后精审模型（可选，留空跟随主模型；可选 gemini-decision-2 提精度）</label>
+                        <input class="veil-input" id="veil_set_critic_model" list="veil_model_options" value="${escHtml(s.criticModel || '')}" placeholder="留空跟随主模型，或填 gemini-decision-2" />
+                    </div>
+                </div>
+                <datalist id="veil_model_options">${modelDatalist}</datalist>
+
+                <div class="veil-field">
+                    <label>API Key（当前：<b>${state.hasApiKey ? '已保存' : '未配置'}</b>，留空保持不变，多个 Key 用逗号分隔）</label>
+                    <div style="display:flex;gap:6px;">
+                        <input class="veil-input" type="password" id="veil_set_keys" placeholder="${state.hasApiKey ? '已安全保存（如需更换请重新输入）' : '输入网关 Key 或 Google AI Studio API Key'}" autocomplete="off" />
+                        <button type="button" class="veil-btn danger" id="veil_clear_key_btn" style="white-space:nowrap;">清除</button>
+                    </div>
+                </div>
+
+                <div class="veil-grid-2">
+                    <div class="veil-field">
+                        <label>网络代理模式</label>
+                        <select class="veil-select" id="veil_set_proxy">
+                            <option value="auto" ${s.proxyMode === 'auto' ? 'selected' : ''}>自动（优先 TT 代理，失败回退直连）</option>
+                            <option value="proxy" ${s.proxyMode === 'proxy' ? 'selected' : ''}>始终走 TT 代理</option>
+                            <option value="direct" ${s.proxyMode === 'direct' ? 'selected' : ''}>仅浏览器直连</option>
+                        </select>
+                    </div>
+                    <div class="veil-field">
+                        <label>读取最近轮数</label>
+                        <input class="veil-input" type="number" id="veil_set_turns" min="1" max="12" value="${escHtml(s.contextTurns)}" />
+                    </div>
+                </div>
+
+                <div class="veil-grid-2">
+                    <div class="veil-field">
+                        <label>热路径超时 (ms)</label>
+                        <input class="veil-input" type="number" id="veil_set_timeout" min="3000" max="60000" value="${escHtml(s.timeoutMs)}" />
+                    </div>
+                    <div class="veil-field">
+                        <label>精审超时 (ms，用 decision-2 建议 25000)</label>
+                        <input class="veil-input" type="number" id="veil_set_critic_timeout" min="5000" max="90000" value="${escHtml(s.criticTimeoutMs || 22000)}" />
+                    </div>
+                </div>
+
+                <div style="display:flex;flex-wrap:wrap;gap:14px;margin:10px 0;">
+                    <label><input type="checkbox" id="veil_chk_enabled" ${s.enabled ? 'checked' : ''} /> 启用 Veil</label>
+                    <label><input type="checkbox" id="veil_chk_auto" ${s.enableAutoDiscovery !== false ? 'checked' : ''} /> 全自动反全知（自动发现人物与私密事件）</label>
+                    <label><input type="checkbox" id="veil_chk_shadow" ${s.shadowMode ? 'checked' : ''} /> 仅预览模式（不注入提示词）</label>
+                    <label><input type="checkbox" id="veil_chk_proj" ${s.enableEpistemicProjection ? 'checked' : ''} /> 注入角色认知边界</label>
+                    <label><input type="checkbox" id="veil_chk_critic" ${s.enablePostCritic ? 'checked' : ''} /> 生成后越权审计</label>
+                    <label><input type="checkbox" id="veil_chk_ai_ingest" ${s.enableAssistantIngestion !== false ? 'checked' : ''} /> AI 回复传播入账</label>
+                    <label><input type="checkbox" id="veil_chk_wi" ${s.enableWorldInfoAugment ? 'checked' : ''} /> 世界书语义补充</label>
+                    <label><input type="checkbox" id="veil_chk_contrast" ${s.enableContrastiveCheck ? 'checked' : ''} /> 正反双问校验</label>
+                </div>
+
+                <div style="font-size:11.5px;color:#8c9ec6;margin-bottom:10px;">
+                    启用后会将最近 ${s.contextTurns} 轮清洗后的剧情正文发往你配置的端点做判别。
+                </div>
+
+                <button type="button" class="veil-btn primary" id="veil_save_settings_btn">保存配置</button>
+            </div>
+
+            <div class="veil-box">
+                <h4>接口测试（使用当前表单临时试跑，不覆盖已保存设置）</h4>
+                <div class="veil-mini-row" style="margin-bottom:10px;">
+                    <button type="button" class="veil-btn primary" id="veil_test_ping">测试主模型连通</button>
+                    <button type="button" class="veil-btn" id="veil_test_critic_ping">测试精审模型连通</button>
+                    <button type="button" class="veil-btn" id="veil_test_anti_omni">顺序运行 4 项反全知测试</button>
+                </div>
+                <pre class="veil-pre" id="veil_lab_output">${escHtml(lastLabOutput)}</pre>
+            </div>
+        `;
+
+        const collectForm = () => {
+            const rawKey = container.querySelector('#veil_set_keys')?.value?.trim();
+            return {
+                patch: {
+                    endpoint: container.querySelector('#veil_set_endpoint')?.value?.trim() || '',
+                    model: container.querySelector('#veil_set_model')?.value?.trim() || 'gemini-decision-1',
+                    criticModel: container.querySelector('#veil_set_critic_model')?.value?.trim() || '',
+                    proxyMode: container.querySelector('#veil_set_proxy')?.value || 'auto',
+                    timeoutMs: Number(container.querySelector('#veil_set_timeout')?.value) || 12000,
+                    criticTimeoutMs: Number(container.querySelector('#veil_set_critic_timeout')?.value) || 22000,
+                    contextTurns: Number(container.querySelector('#veil_set_turns')?.value) || 4,
+                    enabled: Boolean(container.querySelector('#veil_chk_enabled')?.checked),
+                    enableAutoDiscovery: Boolean(container.querySelector('#veil_chk_auto')?.checked),
+                    shadowMode: Boolean(container.querySelector('#veil_chk_shadow')?.checked),
+                    enableEpistemicProjection: Boolean(container.querySelector('#veil_chk_proj')?.checked),
+                    enablePostCritic: Boolean(container.querySelector('#veil_chk_critic')?.checked),
+                    enableAssistantIngestion: Boolean(container.querySelector('#veil_chk_ai_ingest')?.checked),
+                    enableWorldInfoAugment: Boolean(container.querySelector('#veil_chk_wi')?.checked),
+                    enableContrastiveCheck: Boolean(container.querySelector('#veil_chk_contrast')?.checked),
+                },
+                newKey: rawKey ? rawKey : undefined,
+            };
+        };
+
+        container.querySelectorAll('input, select, textarea').forEach((el) => {
+            el.addEventListener('input', () => {
+                settingsFormDirty = true;
+            });
+            el.addEventListener('change', () => {
+                settingsFormDirty = true;
+            });
+        });
+
+        container.querySelectorAll('[data-preset]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const p = CHANNEL_PRESETS[btn.dataset.preset];
+                if (!p) return;
+                settingsFormDirty = true;
+                const epInput = container.querySelector('#veil_set_endpoint');
+                if (p.endpoint) epInput.value = p.endpoint;
+                else if (p.endpointPlaceholder) epInput.placeholder = p.endpointPlaceholder;
+                container.querySelector('#veil_set_proxy').value = p.proxyMode;
+                container.querySelector('#veil_set_model').value = p.model;
+                container.querySelector('#veil_set_critic_model').value = p.criticModel;
+                container.querySelector('#veil_set_timeout').value = p.timeoutMs;
+                container.querySelector('#veil_set_critic_timeout').value = p.criticTimeoutMs;
+                lastLabOutput = `已填入「${p.label}」推荐参数，核对端点与 Key 后点击“保存配置”。`;
+                const pre = container.querySelector('#veil_lab_output');
+                if (pre) pre.textContent = lastLabOutput;
+            });
+        });
+
+        container.querySelector('#veil_confirm_origin_btn')?.addEventListener('click', async () => {
+            await controller.confirmBindSecretToCurrentEndpoint();
+            refresh(true);
+        });
+
+        container.querySelector('#veil_clear_key_btn')?.addEventListener('click', async () => {
+            const res = await controller.clearAllSecrets();
+            lastLabOutput = res?.ok ? '已清除已保存的 API Key。' : `清除失败：${res?.error || '未知错误'}`;
+            refresh(true);
+        });
+
+        container.querySelector('#veil_save_settings_btn')?.addEventListener('click', async () => {
+            const { patch, newKey } = collectForm();
+            try {
+                await controller.updateSettings(patch, newKey);
+                settingsFormDirty = false;
+                lastLabOutput = '配置已保存。';
+            } catch (err) {
+                lastLabOutput = `保存失败：${err?.message || err}`;
+            }
+            refresh(true);
+        });
+
+        container.querySelector('#veil_test_ping')?.addEventListener('click', async () => {
+            const form = collectForm();
+            const pre = container.querySelector('#veil_lab_output');
+            if (pre) pre.textContent = `正在测试主模型 (${form.patch.model})...`;
+            const res = await controller.runConnectionProbe(form);
+            lastLabOutput = res.ok
+                ? `主模型连通成功 (${res.model}) | 延迟 ${res.latencyMs}ms | 通道 ${res.route} | 输入 ${res.usage?.total_input_tokens || 0} tok`
+                : `主模型测试失败：${res.error}`;
+            if (pre) pre.textContent = lastLabOutput;
+        });
+
+        container.querySelector('#veil_test_critic_ping')?.addEventListener('click', async () => {
+            const form = collectForm();
+            const target = form.patch.criticModel || form.patch.model;
+            const pre = container.querySelector('#veil_lab_output');
+            if (pre) pre.textContent = `正在测试精审模型 (${target})...`;
+            const res = await controller.runConnectionProbe({ ...form, modelOverride: target });
+            lastLabOutput = res.ok
+                ? `精审模型连通成功 (${res.model}) | 延迟 ${res.latencyMs}ms | 通道 ${res.route} | 输入 ${res.usage?.total_input_tokens || 0} tok`
+                : `精审模型测试失败：${res.error}`;
+            if (pre) pre.textContent = lastLabOutput;
+        });
+
+        container.querySelector('#veil_test_anti_omni')?.addEventListener('click', async () => {
+            const form = collectForm();
+            const pre = container.querySelector('#veil_lab_output');
+            if (pre) pre.textContent = '正在顺序执行 4 项反全知测试，请稍候...';
+            const report = await controller.runMiniAntiOmniBenchmark(form);
+            lastLabOutput = report;
+            if (pre) pre.textContent = lastLabOutput;
+        });
+    }
+
+    function renderModalHeaderStatus() {
+        if (!modalEl) return;
+        const state = controller.getState();
+        const statusLine = modalEl.querySelector('#veil_modal_status_line');
+        if (statusLine) {
+            statusLine.textContent = `${state.isDemoSandbox ? '试玩沙盒' : state.settings.enabled ? '运行中' : '未启用'} · ${state.settings.model}${state.settings.criticModel ? ` / ${state.settings.criticModel}` : ''}`;
+        }
+    }
+
+    function renderModalBody() {
+        if (!modalEl || !modalEl.classList.contains('open')) return;
+        renderModalHeaderStatus();
+
+        modalEl.querySelectorAll('.veil-tab').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.tab === activeTab);
+        });
+
+        const body = modalEl.querySelector('#veil_tab_content');
+        if (!body) return;
+
+        if (activeTab === 'overview') renderOverviewTab(body);
+        else if (activeTab === 'epistemic') renderEpistemicTab(body);
+        else if (activeTab === 'critic') renderCriticTab(body);
+        else if (activeTab === 'worldinfo') renderWorldInfoTab(body);
+        else if (activeTab === 'settings') renderSettingsTab(body);
+    }
+
+    function refresh(force = false) {
+        renderDrawer();
+        if (modalEl && modalEl.classList.contains('open')) {
+            // 用户正在表单里输入，或设置页有未保存改动时，绝不整块重绘覆盖草稿 (P2-04)
+            if (!force && (isUserEditingInsideModal() || (activeTab === 'settings' && settingsFormDirty))) {
+                renderModalHeaderStatus();
+                return;
+            }
+            renderModalBody();
+        }
+    }
+
+    return {
+        mount,
+        openModal,
+        closeModal,
+        refresh,
+    };
+}
