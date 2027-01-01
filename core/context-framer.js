@@ -37,13 +37,25 @@ const MVU_ALLOWED_EXACT_KEYS = new Set([
     'time', 'date', 'day', 'clock', 'weather', 'season', 'chapter',
     'hp', 'mp', 'sp', 'stamina', 'energy', 'mood', 'status', 'condition', 'pose', 'outfit',
     '地点', '场景', '位置', '时间', '日期', '天气', '章节', '状态', '心情', '体力', '生命', '魔力', '服装',
+    '当前地点', '当前位置', '当前场景', '当前时间', '所在地点', '当前驻地', '时刻', '外界时刻', '场景日期',
 ]);
 
 const MVU_FORBIDDEN_SEGMENTS = new Set([
-    'secret', 'secrets', 'hidden', 'truth', 'spoiler', 'spoilers', 'private', 'internal',
+    'secret', 'secrets', 'hidden', 'truth', 'spoiler', 'spoilers', 'private', 'internal', 'thought', 'thoughts', 'inner_thought',
     'gm', 'plot', 'mystery', 'killer', 'culprit', 'clue', 'clues', 'belief', 'beliefs',
-    '秘密', '隐藏', '真相', '剧透', '幕后', '凶手', '线索', '内情',
+    '秘密', '隐藏', '真相', '剧透', '幕后', '凶手', '线索', '内情', '内心想法', '内心独白', '心理', '心声', '私密记忆',
 ]);
+
+const MVU_CHARACTER_CONTAINER_KEYS = new Set([
+    '人物', '角色', '角色状态', '人物状态', '人物档案', '关键人物', '登场人物', '同行人物', '好感度', '角色列表', '人物列表',
+    'npc', 'npcs', 'character', 'characters', 'relations', 'affection', 'companions', 'party', 'cast',
+]);
+
+const MVU_PLAYER_CONTAINER_KEYS = new Set(['主角', '玩家', 'player', 'protagonist', 'mc', 'user']);
+const MVU_LOCATION_KEYS = new Set(['所在地点', '当前地点', '当前位置', '地点', '位置', 'location', 'current_location', 'place', 'room']);
+const MVU_PRESENT_KEYS = new Set(['在场', '是否在场', '同处', 'present', 'is_present', 'in_scene']);
+const MVU_ALIAS_KEYS = new Set(['称呼', '昵称', '别名', '外号', '小名', '代号', 'alias', 'aliases', 'nickname', 'title']);
+const MVU_NON_CHAR_META_RE = /(?:阶段|总数|数量|上限|版本|设置|开关|规则|日志|记录|统计|说明|备注|模式|类型|标识|进度|评级|汇总)$/;
 
 export function sanitizeForXmlContainer(text) {
     return String(text || '').replace(ESCAPE_CONTAINER_TAGS_RE, '[tag_escaped]');
@@ -435,25 +447,214 @@ export function segmentEvents(rawText, options = {}) {
 }
 
 /**
+ * 统一解析当前最新 MVU stat_data（兼容消息级 variables[swipe_id]、window.Mvu API 与 chatMetadata.variables）
+ */
+export function resolveLatestMvuStatData(win = globalThis, chat = []) {
+    try {
+        // 1. 从 chat 尾部往前扫描最近 12 条消息，读取最近一条有效 variables（修复用户新发消息无 variables 导致漏读！）
+        if (Array.isArray(chat) && chat.length > 0) {
+            const minIdx = Math.max(0, chat.length - 12);
+            for (let i = chat.length - 1; i >= minIdx; i--) {
+                const msg = chat[i];
+                if (!msg || !msg.variables || typeof msg.variables !== 'object') continue;
+                const sid = Number(msg.swipe_id || 0);
+                const swipeVars = Array.isArray(msg.variables) ? msg.variables[sid] || msg.variables[0] : msg.variables;
+                const sd = swipeVars?.stat_data ?? swipeVars;
+                if (sd && typeof sd === 'object' && !Array.isArray(sd) && Object.keys(sd).length > 0) {
+                    return sd;
+                }
+            }
+        }
+
+        // 2. 运行时 MVU 全局 API
+        if (win?.Mvu && typeof win.Mvu.getMvuData === 'function') {
+            const data = win.Mvu.getMvuData({ type: 'message', message_id: 'latest' });
+            const sd = data?.stat_data ?? data;
+            if (sd && typeof sd === 'object' && !Array.isArray(sd) && Object.keys(sd).length > 0) {
+                return sd;
+            }
+        }
+
+        // 3. 聊天元数据 chatMetadata.variables（覆盖把 MVU 挂在 chat_metadata 里的主流大卡！）
+        const ctx = win?.SillyTavern?.getContext?.();
+        const metaVars = ctx?.chatMetadata?.variables;
+        if (metaVars && typeof metaVars === 'object') {
+            const sd = metaVars.stat_data ?? metaVars;
+            if (sd && typeof sd === 'object' && !Array.isArray(sd) && Object.keys(sd).length > 0) {
+                return sd;
+            }
+        }
+    } catch {
+        // ignore
+    }
+    return null;
+}
+
+function extractLocationFromObject(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+    for (const [k, v] of Object.entries(obj)) {
+        if (k.startsWith('$') || k.startsWith('_')) continue;
+        if (MVU_LOCATION_KEYS.has(k.toLowerCase()) && typeof v === 'string' && v.trim()) {
+            return sanitizeForXmlContainer(v.trim().slice(0, 60));
+        }
+    }
+    return '';
+}
+
+function extractCurrentLocationFromStatData(statData) {
+    if (!statData || typeof statData !== 'object') return '';
+    const direct = extractLocationFromObject(statData);
+    if (direct) return direct;
+    for (const key of ['时空', '世界状态', '当前场景', '北征态势', 'world', 'scene', 'state']) {
+        const sub = statData[key];
+        if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
+            const found = extractLocationFromObject(sub);
+            if (found) return found;
+        }
+    }
+    return '';
+}
+
+function collectAliasStrings(raw) {
+    const out = [];
+    if (typeof raw === 'string') {
+        for (const piece of raw.split(/[、,，/｜|]/)) {
+            const t = piece.trim();
+            if (t.length >= 2 && t.length <= 16) out.push(t);
+        }
+    } else if (Array.isArray(raw)) {
+        for (const item of raw) {
+            if (typeof item === 'string' && item.trim().length >= 2) out.push(item.trim().slice(0, 16));
+        }
+    } else if (raw && typeof raw === 'object') {
+        for (const v of Object.values(raw)) {
+            if (typeof v === 'string' && v.trim().length >= 2) out.push(v.trim().slice(0, 16));
+        }
+    }
+    return [...new Set(out)];
+}
+
+/**
+ * 从 MVU stat_data 安全提取角色名录、主角自称与当前空间地点（绝不读取任何内心想法/秘密/真相字段！）
+ */
+export function extractMvuCharacterDirectory(win = globalThis, chat = []) {
+    const empty = { available: false, currentLocation: '', playerAliases: [], characters: [] };
+    const statData = resolveLatestMvuStatData(win, chat);
+    if (!statData) return empty;
+
+    const currentLocation = extractCurrentLocationFromStatData(statData);
+    const playerAliases = new Set();
+
+    // 1. 提取主角姓名与称呼（彻底防误抓主角为 NPC）
+    for (const [k, v] of Object.entries(statData)) {
+        if (!MVU_PLAYER_CONTAINER_KEYS.has(k.toLowerCase())) continue;
+        if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+        for (const pk of ['姓名', '名字', '名称', 'name', 'full_name', 'fullName']) {
+            if (typeof v[pk] === 'string' && v[pk].trim()) {
+                const full = v[pk].trim();
+                playerAliases.add(full);
+                const head = full.split('·')[0].trim();
+                if (head.length >= 2) playerAliases.add(head);
+            }
+        }
+        for (const ak of MVU_ALIAS_KEYS) {
+            if (v[ak] !== undefined) {
+                for (const a of collectAliasStrings(v[ak])) playerAliases.add(a);
+            }
+        }
+    }
+
+    const playerLowerSet = new Set([...playerAliases].map((s) => s.toLowerCase()));
+    const charMap = new Map(); // lowerName -> entry
+
+    const pushCharacter = (rawName, charObj) => {
+        const clean = String(rawName || '').trim();
+        if (!clean || clean.length < 1 || clean.length > 20) return;
+        if (clean.startsWith('$') || clean.startsWith('_')) return;
+        if (MVU_NON_CHAR_META_RE.test(clean)) return;
+        const lower = clean.toLowerCase();
+        if (playerLowerSet.has(lower)) return;
+        for (const pl of playerLowerSet) {
+            if (pl.length >= 2 && (lower === pl || lower.startsWith(pl) || pl.startsWith(lower))) return;
+        }
+        if (charMap.has(lower)) return;
+
+        const aliases = [];
+        if (clean.includes('·')) {
+            const firstPart = clean.split('·')[0].trim();
+            if (firstPart.length >= 2) aliases.push(firstPart);
+        }
+        let location = '';
+        let presentHint = null;
+        if (charObj && typeof charObj === 'object' && !Array.isArray(charObj)) {
+            location = extractLocationFromObject(charObj);
+            for (const [ck, cv] of Object.entries(charObj)) {
+                const cl = ck.toLowerCase();
+                if (MVU_FORBIDDEN_SEGMENTS.has(cl)) continue;
+                if (MVU_ALIAS_KEYS.has(cl)) {
+                    for (const a of collectAliasStrings(cv)) {
+                        if (a !== clean && !aliases.includes(a)) aliases.push(a);
+                    }
+                }
+                if (MVU_PRESENT_KEYS.has(cl) && typeof cv === 'boolean') {
+                    presentHint = cv;
+                }
+            }
+        }
+
+        // 若 MVU 同时给了主角当前地点与该角色所在地点，推导客观空间在场提示
+        if (presentHint === null && currentLocation && location) {
+            const normCur = currentLocation.replace(/[·\s\-—]/g, '');
+            const normChar = location.replace(/[·\s\-—]/g, '');
+            if (normCur.length >= 2 && normChar.length >= 2) {
+                if (normCur === normChar || normCur.includes(normChar) || normChar.includes(normCur)) {
+                    presentHint = true;
+                } else {
+                    presentHint = false;
+                }
+            }
+        }
+
+        charMap.set(lower, {
+            name: clean,
+            aliases: aliases.slice(0, 4),
+            location,
+            presentHint,
+            source: 'mvu',
+        });
+    };
+
+    // 2. 扫描标准 MVU 角色容器
+    for (const [topKey, topVal] of Object.entries(statData)) {
+        if (topKey.startsWith('$') || topKey.startsWith('_')) continue;
+        const lowerTop = topKey.toLowerCase();
+        if (MVU_FORBIDDEN_SEGMENTS.has(lowerTop)) continue;
+        if (!MVU_CHARACTER_CONTAINER_KEYS.has(lowerTop)) continue;
+        if (!topVal || typeof topVal !== 'object' || Array.isArray(topVal)) continue;
+
+        for (const [charName, charVal] of Object.entries(topVal)) {
+            if (charName.startsWith('$') || charName.startsWith('_')) continue;
+            // 仅收编对象型角色条目，或好感度字典里的数字条目
+            if ((charVal && typeof charVal === 'object' && !Array.isArray(charVal)) || typeof charVal === 'number') {
+                pushCharacter(charName, charVal);
+            }
+        }
+    }
+
+    return {
+        available: true,
+        currentLocation,
+        playerAliases: [...playerAliases],
+        characters: [...charMap.values()],
+    };
+}
+
+/**
  * 安全白名单读取 MVU 变量（精确键名匹配 + 敏感路径段黑名单，绝不子串误收！）(P1-P)
  */
 export function extractMvuSnapshot(win = globalThis, chat = []) {
     try {
-        let rawData = null;
-
-        // 优先从当前目标消息自带的 variables 读取（避免历史重算读到未来最新状态）
-        const lastMsg = Array.isArray(chat) && chat.length > 0 ? chat[chat.length - 1] : null;
-        if (lastMsg?.variables && typeof lastMsg.variables === 'object') {
-            const sid = Number(lastMsg.swipe_id || 0);
-            const swipeVars = Array.isArray(lastMsg.variables) ? lastMsg.variables[sid] || lastMsg.variables[0] : lastMsg.variables;
-            rawData = swipeVars?.stat_data ?? swipeVars;
-        }
-
-        if (!rawData && win?.Mvu && typeof win.Mvu.getMvuData === 'function') {
-            const data = win.Mvu.getMvuData({ type: 'message', message_id: 'latest' });
-            rawData = data?.stat_data ?? data;
-        }
-
+        const rawData = resolveLatestMvuStatData(win, chat);
         if (!rawData || typeof rawData !== 'object') return null;
 
         const out = {};

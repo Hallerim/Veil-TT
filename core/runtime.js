@@ -15,7 +15,14 @@
  */
 
 import { DEFAULT_SETTINGS, getHostPlatformLabel, getOriginSafe, sanitizeStoreKey } from './store.js';
-import { buildDecisionContext, cleanMessageText, extractMvuSnapshot, extractNarrativeChannels, segmentEvents } from './context-framer.js';
+import {
+    buildDecisionContext,
+    cleanMessageText,
+    extractMvuCharacterDirectory,
+    extractMvuSnapshot,
+    extractNarrativeChannels,
+    segmentEvents,
+} from './context-framer.js';
 import { buildCoreSceneProbes, computeRequestFingerprint, summarizeCoreSceneAnswers } from './probe-engine.js';
 import {
     buildAutoEntityVerificationProbes,
@@ -68,6 +75,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     const loadWiEntriesFn = host.loadWorldInfoEntries || ((opts) => loadNativeWorldInfoEntries(globalThis, opts));
     const loadSingleWorldFn = host.loadSingleWorldEntries || ((name) => loadSingleWorldEntries(name, globalThis));
     const extractMvuFn = host.extractMvuSnapshot || ((chat) => extractMvuSnapshot(globalThis, chat));
+    const extractMvuDirFn = host.extractMvuCharacterDirectory || ((chat) => extractMvuCharacterDirectory(globalThis, chat));
     const onStateChange = host.onStateChange || (() => {});
     const notifyUser = host.notifyUser || (() => {});
 
@@ -164,7 +172,26 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         };
     }
 
-    function proposeAutoCharacterCandidates(workLedger, chatArr) {
+    function enrichMvuSnapshotWithLocations(baseSnap, mvuDir, trackedChars = []) {
+        const out = baseSnap && typeof baseSnap === 'object' ? { ...baseSnap } : {};
+        if (mvuDir?.available) {
+            if (mvuDir.currentLocation && !out['当前地点']) {
+                out['当前地点'] = mvuDir.currentLocation;
+            }
+            const trackedSet = new Set((trackedChars || []).map((c) => String(c.name || '').trim().toLowerCase()));
+            let addedLocs = 0;
+            for (const mc of mvuDir.characters || []) {
+                if (!mc.location) continue;
+                if (trackedSet.size > 0 && !trackedSet.has(mc.name.toLowerCase())) continue;
+                out[`${mc.name}.所在地点`] = mc.location;
+                addedLocs += 1;
+                if (addedLocs >= 6) break;
+            }
+        }
+        return Object.keys(out).length > 0 ? out : null;
+    }
+
+    function proposeAutoCharacterCandidates(workLedger, chatArr, mvuDir = null) {
         if (settings.enableAutoDiscovery === false) return [];
         return proposeEntityCandidates({
             hostCharacterNames: getHostCharacterNames(),
@@ -173,6 +200,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             ignoredNames: workLedger.ignoredCharacterNames || [],
             rejectedNames: workLedger.autoRejectedNames || [],
             playerName: getPlayerName(),
+            mvuDirectory: mvuDir,
             maxCandidates: 4,
         });
     }
@@ -637,7 +665,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 getNodeStatus(workLedger, latestNodeKey) === NODE_STATUS.COMMITTED ||
                 Boolean(workLedger.processedKeys?.[latestNodeKey]);
 
-            const mvuSnap = extractMvuFn(chatArr);
+            const mvuDir = extractMvuDirFn(chatArr);
+            const mvuSnap = enrichMvuSnapshotWithLocations(extractMvuFn(chatArr), mvuDir, workLedger.characters);
             const framed = buildDecisionContext({
                 chat: chatArr,
                 targetIndex: latestIdx,
@@ -664,10 +693,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                   })
                 : { questions: {}, probeMap: {} };
 
-            // 两阶段语义实体门禁：对新冒出的 NPC 候选顺路做真角色核验 + 物理在场判定（0 额外请求！）
+            // MVU 联动 + 两阶段语义实体门禁：对新冒出的 NPC 候选顺路做核验与物理在场判定（0 额外请求！）
             const autoCandidates =
                 shouldIngestUser && settings.enableAutoDiscovery !== false
-                    ? proposeAutoCharacterCandidates(workLedger, chatArr)
+                    ? proposeAutoCharacterCandidates(workLedger, chatArr, mvuDir)
                     : [];
             const autoEntityProbes =
                 autoCandidates.length > 0
@@ -1117,14 +1146,17 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     return { ok: true, critic: lastCritic, ingested: false, reason: 'critic_inconclusive' };
                 }
 
-                // 2) 执行 AI 正文合法秘密传播入账（含 R27 来源归因，区分同一回复内的合法传播与越权污染）
+                // 2) 执行 AI 正文合法秘密传播入账（含 R27 来源归因 + MVU 空间位置参考）
                 if (needIngest) {
+                    const aiMvuDir = extractMvuDirFn(chatArr);
+                    const aiMvuSnap = enrichMvuSnapshotWithLocations(extractMvuFn(chatArr), aiMvuDir, ledgerBefore.characters);
                     const framedAi = buildDecisionContext({
                         chat: chatArr,
                         targetIndex: latestIdx,
                         contextTurns: settings.contextTurns,
                         maxContextChars: settings.maxContextChars,
                         canonState: { characters: ledgerBefore.characters, facts: ledgerBefore.facts },
+                        mvuSnapshot: aiMvuSnap,
                     });
                     const coreAiProbes = buildCoreSceneProbes(framedAi.events, {
                         enableContrastiveCheck: settings.enableContrastiveCheck,
@@ -1135,10 +1167,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         taintedFactIds,
                         blockedPairs: blockedByCriticPairs,
                     });
-                    // 若本次 AI 回复没有触发越权违例，也允许顺手做两阶段语义角色发现与合法私密事件捕获
+                    // 若本次 AI 回复没有触发越权违例，也允许顺手做 MVU 联动/语义角色发现与合法私密事件捕获
                     const allowAutoCapture =
                         settings.enableAutoDiscovery !== false && blockedByCriticPairs.size === 0 && taintedFactIds.size === 0;
-                    const autoAiCandidates = allowAutoCapture ? proposeAutoCharacterCandidates(workLedger, chatArr) : [];
+                    const autoAiCandidates = allowAutoCapture ? proposeAutoCharacterCandidates(workLedger, chatArr, aiMvuDir) : [];
                     const autoAiEntityProbes =
                         autoAiCandidates.length > 0
                             ? buildAutoEntityVerificationProbes(autoAiCandidates, {

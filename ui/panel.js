@@ -10,6 +10,7 @@ import { RECOMMENDED_DECISION_MODELS } from '../core/decisions-client.js';
 const STYLE_ID = 'veil_tt_styles_v21';
 const DRAWER_ID = 'veil_tt_drawer_card';
 const MODAL_ID = 'veil_tt_workbench_modal';
+const WAND_ITEM_ID = 'veil_wand_menu_item';
 
 const BELIEF_CYCLE = ['unaware', 'fragment', 'suspect', 'known_clue', 'known_truth', 'false_belief'];
 
@@ -338,11 +339,13 @@ export function createVeilUI(controller) {
     function mount() {
         injectStyles();
         mountDrawer();
+        mountWandMenuItem();
         mountModal();
         refresh();
     }
 
     let drawerMountObserver = null;
+    let wandMenuEl = null;
 
     function findPreferredDrawerContainer() {
         return (
@@ -350,6 +353,33 @@ export function createVeilUI(controller) {
             document.getElementById('extensions_settings') ||
             null
         );
+    }
+
+    function ensureDeferredMountObserver() {
+        if (drawerMountObserver || typeof MutationObserver !== 'function' || !document.body) return;
+        drawerMountObserver = new MutationObserver(() => {
+            const target = findPreferredDrawerContainer();
+            if (target && drawerEl && drawerEl.parentElement !== target) {
+                target.prepend(drawerEl);
+            }
+            const extMenu = document.getElementById('extensionsMenu');
+            if (extMenu && !extMenu.querySelector(`#${WAND_ITEM_ID}`)) {
+                mountWandMenuItem();
+            }
+            const drawerDone = !drawerEl || (target && drawerEl.parentElement === target);
+            const wandDone = Boolean(extMenu && extMenu.querySelector(`#${WAND_ITEM_ID}`));
+            if (drawerDone && wandDone && drawerMountObserver) {
+                drawerMountObserver.disconnect();
+                drawerMountObserver = null;
+            }
+        });
+        drawerMountObserver.observe(document.body, { childList: true, subtree: true });
+        setTimeout(() => {
+            if (drawerMountObserver) {
+                drawerMountObserver.disconnect();
+                drawerMountObserver = null;
+            }
+        }, 15000);
     }
 
     function mountDrawer() {
@@ -366,24 +396,80 @@ export function createVeilUI(controller) {
         }
         drawerEl = el;
 
-        // 兼容原版 SillyTavern / 咕咕酒馆异步渲染扩展抽屉：若初次挂载时尚未就绪，待容器出现后自动迁入
-        if (!preferred && !drawerMountObserver && typeof MutationObserver === 'function' && document.body) {
-            drawerMountObserver = new MutationObserver(() => {
-                const target = findPreferredDrawerContainer();
-                if (target && drawerEl) {
-                    target.prepend(drawerEl);
-                    drawerMountObserver.disconnect();
-                    drawerMountObserver = null;
-                }
-            });
-            drawerMountObserver.observe(document.body, { childList: true, subtree: true });
-            setTimeout(() => {
-                if (drawerMountObserver) {
-                    drawerMountObserver.disconnect();
-                    drawerMountObserver = null;
-                }
-            }, 15000);
+        if (!preferred) {
+            ensureDeferredMountObserver();
         }
+    }
+
+    /**
+     * 魔术棒快捷入口（三端原生通用）：
+     *  - TauriTavern / 原版 SillyTavern：挂载到输入框左侧魔术棒菜单 #extensionsMenu
+     *  - 咕咕酒馆 (GuGu Universe)：#extensionsMenu 子项会自动同步到顶栏「快捷栏」
+     */
+    function mountWandMenuItem() {
+        const extMenu = document.getElementById('extensionsMenu');
+        if (!extMenu) {
+            ensureDeferredMountObserver();
+            return;
+        }
+        let item = document.getElementById(WAND_ITEM_ID);
+        if (!item) {
+            item = document.createElement('div');
+            item.id = WAND_ITEM_ID;
+            item.className = 'list-group-item flex-container flexGap5 interactable';
+            item.setAttribute('role', 'button');
+            item.setAttribute('tabindex', '0');
+            item.title = '打开 Veil 反全知工作台';
+            item.innerHTML = `
+                <i class="fa-solid fa-eye-slash extensionsMenuExtensionButton"></i>
+                <span id="veil_wand_label">Veil 帷幕</span>
+            `;
+            const onActivate = (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                openModal('overview');
+                // 在非咕咕酒馆上，点击后顺手收起已展开的魔术棒浮层
+                try {
+                    const isGugu = Boolean(window.__dlHostDomCompatInstalled || window.__dlExtDynamicImport);
+                    if (!isGugu && extMenu && getComputedStyle(extMenu).display !== 'none') {
+                        extMenu.style.display = 'none';
+                        extMenu.classList.remove('open');
+                    }
+                } catch {
+                    // ignore
+                }
+            };
+            item.addEventListener('click', onActivate);
+            item.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter' || ev.key === ' ') onActivate(ev);
+            });
+            extMenu.appendChild(item);
+        }
+        wandMenuEl = item;
+        renderWandMenuLabel();
+    }
+
+    function renderWandMenuLabel() {
+        if (!wandMenuEl) return;
+        const labelEl = wandMenuEl.querySelector('#veil_wand_label');
+        if (!labelEl) return;
+        const state = controller.getState();
+        const s = state.settings;
+        const suffix = state.lastCritic && !state.lastCritic.inconclusive && state.lastCritic.overallLevel === 'L3'
+            ? '（抓到越权）'
+            : s.enabled
+              ? '（运行中）'
+              : '';
+        labelEl.textContent = `Veil 帷幕${suffix}`;
+    }
+
+    function unmount() {
+        if (drawerMountObserver) {
+            drawerMountObserver.disconnect();
+            drawerMountObserver = null;
+        }
+        wandMenuEl?.remove();
+        wandMenuEl = null;
     }
 
     function mountModal() {
@@ -1395,6 +1481,7 @@ export function createVeilUI(controller) {
 
     function refresh(force = false) {
         renderDrawer();
+        renderWandMenuLabel();
         if (modalEl && modalEl.classList.contains('open')) {
             // 用户正在表单里输入，或设置页有未保存改动时，绝不整块重绘覆盖草稿 (P2-04)
             if (!force && (isUserEditingInsideModal() || (activeTab === 'settings' && settingsFormDirty))) {
@@ -1407,6 +1494,7 @@ export function createVeilUI(controller) {
 
     return {
         mount,
+        unmount,
         openModal,
         closeModal,
         refresh,

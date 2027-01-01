@@ -1972,3 +1972,81 @@ test('v0.5.0-1: 三端全兼容（TauriTavern / 原版 SillyTavern / 咕咕酒�
     assert.equal(wiEntries[0].comment, '毒酒内幕');
     assert.equal(fetchedAnyApi, false);
 });
+
+test('v0.6.0-1: MVU 角色名录联动（精准识别当前出场角色 + 自动排除主角自称 + 绝不泄露 MVU 内心想法 + 免 ad_ent 验真直接问在场）', async () => {
+    const { extractMvuCharacterDirectory, extractMvuSnapshot } = await import('../core/context-framer.js');
+    const { proposeEntityCandidates, buildAutoEntityVerificationProbes, evaluateAutoEntityVerifications } = await import('../core/auto-discovery.js');
+
+    const fakeMvuWin = {
+        SillyTavern: {
+            getContext: () => ({
+                chatMetadata: {
+                    variables: {
+                        stat_data: {
+                            世界状态: { 当前地点: '昆仑山下集市', 当前时间: '申时' },
+                            主角: { 姓名: '林清歌', 称呼: '清歌' },
+                            角色: {
+                                武玄霜: { 所在地点: '昆仑山下集市', 内心想法: '绝密计划：今晚夺剑', 疑心值: 20 },
+                                洛玉衡: { 所在地点: '昆仑主峰掌门洞府', 内心想法: '绝密计划：闭关破境', 疑心值: 5 },
+                                远方路人甲: { 所在地点: '万里之外东海', 疑心值: 0 },
+                            },
+                        },
+                    },
+                },
+            }),
+        },
+    };
+
+    const chat = [
+        { is_user: true, name: 'Player', mes: '林清歌在集市茶摊坐下，远远听见有人提到洛玉衡的名字。', swipe_id: 0 },
+    ];
+
+    // 1. 提取 MVU 角色名录：包含当前地点角色与远方角色，但绝不包含主角，且安全快照绝不泄漏“内心想法”！
+    const dir = extractMvuCharacterDirectory(fakeMvuWin, chat);
+    assert.equal(dir.available, true);
+    assert.equal(dir.currentLocation, '昆仑山下集市');
+    assert.equal(dir.playerAliases.includes('林清歌'), true);
+    assert.equal(dir.playerAliases.includes('清歌'), true);
+    assert.equal(dir.characters.find((c) => c.name === '武玄霜')?.presentHint, true);
+    assert.equal(dir.characters.find((c) => c.name === '洛玉衡')?.presentHint, false);
+
+    const snap = extractMvuSnapshot(fakeMvuWin, chat);
+    assert.equal(JSON.stringify(snap).includes('绝密计划'), false);
+    assert.equal(JSON.stringify(snap).includes('内心想法'), false);
+
+    // 2. 候选提议：仅激活“同在当前地点的武玄霜”与“正文刚提到的洛玉衡”，不把未出场的“远方路人甲”和主角“林清歌”塞进热路径！
+    const cands = proposeEntityCandidates({
+        chat,
+        existingCharacters: [],
+        mvuDirectory: dir,
+        maxCandidates: 4,
+    });
+    const candNames = cands.map((c) => c.name);
+    assert.equal(candNames.includes('武玄霜'), true);
+    assert.equal(candNames.includes('洛玉衡'), true);
+    assert.equal(candNames.includes('远方路人甲'), false);
+    assert.equal(candNames.includes('林清歌'), false);
+    assert.equal(cands.find((c) => c.name === '武玄霜').verifiedByMvu, true);
+
+    // 3. MVU 认证人物跳过 ad_ent_* 验真题，直接只生成 ad_pres_* 物理在场探针并附带 MVU 所在地点提示
+    const probes = buildAutoEntityVerificationProbes(cands);
+    const qKeys = Object.keys(probes.questions);
+    assert.equal(qKeys.some((k) => k.startsWith('ad_ent_')), false);
+    assert.equal(qKeys.filter((k) => k.startsWith('ad_pres_')).length, 2);
+
+    const mockAns = {};
+    for (const [k, spec] of Object.entries(probes.questions)) {
+        const isWu = spec.instructions.includes('武玄霜');
+        mockAns[k] = { noul: isWu ? 0.95 : 0.04, confidence: 0.95 };
+    }
+    const ev = evaluateAutoEntityVerifications({
+        answers: mockAns,
+        probeMap: probes.probeMap,
+        ledger: createEmptyBranchLedger('mvu_eval'),
+        currentTurnIndex: 1,
+    });
+    assert.equal(ev.approvedCharacters.length, 2);
+    assert.equal(ev.approvedCharacters.find((c) => c.name === '武玄霜').present, true);
+    assert.equal(ev.approvedCharacters.find((c) => c.name === '武玄霜').discoveredByMvu, true);
+    assert.equal(ev.approvedCharacters.find((c) => c.name === '洛玉衡').present, false);
+});

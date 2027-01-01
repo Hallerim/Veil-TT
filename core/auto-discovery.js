@@ -145,7 +145,7 @@ function countOccurrences(haystack, needle) {
 }
 
 /**
- * 第一阶段：纯本地粗召回候选实体（供语义实体门禁核验，也支撑长局 LRU 换位）
+ * 第一阶段：MVU 角色名录优先 + 本地粗召回候选实体（供语义实体门禁核验，也支撑长局 LRU 换位）
  */
 export function proposeEntityCandidates({
     hostCharacterNames = [],
@@ -154,6 +154,7 @@ export function proposeEntityCandidates({
     ignoredNames = [],
     rejectedNames = [],
     playerName = '',
+    mvuDirectory = null,
     maxCandidates = 4,
 }) {
     const ignoredSet = new Set(
@@ -162,6 +163,11 @@ export function proposeEntityCandidates({
             .filter(Boolean),
     );
     const playerAliases = extractPlayerSelfAliases(chat, playerName);
+    for (const pa of mvuDirectory?.playerAliases || []) {
+        const cleanP = String(pa || '').trim().toLowerCase();
+        if (cleanP) playerAliases.add(cleanP);
+    }
+
     const existingSet = new Set();
     for (const c of existingCharacters || []) {
         existingSet.add(String(c.name || '').trim().toLowerCase());
@@ -179,6 +185,7 @@ export function proposeEntityCandidates({
     const combinedText = cleanedEntries.map((x) => x.cleaned).filter(Boolean).join('\n');
 
     const candidateScores = new Map();
+    const mvuMetaByName = new Map(); // name -> { aliases, location, presentHint }
 
     const addScore = (name, delta) => {
         const clean = String(name || '').trim();
@@ -186,6 +193,33 @@ export function proposeEntityCandidates({
         if (isDuplicateOfExisting(clean, existingList)) return;
         candidateScores.set(clean, (candidateScores.get(clean) || 0) + delta);
     };
+
+    // 0. MVU 联动零误差人物发现：仅激活近期正文提及或 MVU 明确在当前地点的角色，绝不把未出场的几十个远方角色一次性塞爆热路径！
+    if (mvuDirectory?.available && Array.isArray(mvuDirectory.characters) && mvuDirectory.characters.length > 0) {
+        for (const mc of mvuDirectory.characters) {
+            const clean = String(mc?.name || '').trim();
+            if (!clean) continue;
+            const lower = clean.toLowerCase();
+            if (ignoredSet.has(lower) || isDuplicateOfExisting(clean, existingList)) continue;
+            if (playerAliases.has(lower)) continue;
+
+            const nameTokens = [clean, ...(mc.aliases || [])].filter((t) => String(t || '').trim().length >= 2);
+            const mentionedInRecent =
+                (clean.length >= 2 && combinedText.includes(clean)) ||
+                nameTokens.some((tok) => combinedText.includes(tok));
+            const atCurrentLocation = mc.presentHint === true;
+
+            if (mentionedInRecent || atCurrentLocation) {
+                const boost = atCurrentLocation && mentionedInRecent ? 28 : atCurrentLocation ? 24 : 20;
+                candidateScores.set(clean, (candidateScores.get(clean) || 0) + boost);
+                mvuMetaByName.set(clean, {
+                    aliases: Array.isArray(mc.aliases) ? mc.aliases : [],
+                    location: String(mc.location || ''),
+                    presentHint: mc.presentHint ?? null,
+                });
+            }
+        }
+    }
 
     for (const rawName of hostCharacterNames || []) {
         const clean = String(rawName || '').trim();
@@ -252,7 +286,10 @@ export function proposeEntityCandidates({
         });
         if (existingIdx >= 0) {
             const [exName, exScore] = merged[existingIdx];
-            const preferred = name.length < exName.length ? name : exName;
+            // 优先保留 MVU 官方全名，其次保留更简洁核心称呼
+            const exIsMvu = mvuMetaByName.has(exName);
+            const curIsMvu = mvuMetaByName.has(name);
+            const preferred = curIsMvu && !exIsMvu ? name : exIsMvu && !curIsMvu ? exName : name.length < exName.length ? name : exName;
             merged[existingIdx] = [preferred, exScore + score];
         } else {
             merged.push([name, score]);
@@ -262,11 +299,18 @@ export function proposeEntityCandidates({
     return merged
         .sort((a, b) => b[1] - a[1])
         .slice(0, Math.max(0, Number(maxCandidates) || 4))
-        .map(([name, score]) => ({
-            id: `auto_c_${shortHash(name).slice(0, 8)}`,
-            name,
-            score,
-        }));
+        .map(([name, score]) => {
+            const mvuMeta = mvuMetaByName.get(name);
+            return {
+                id: `auto_c_${shortHash(name).slice(0, 8)}`,
+                name,
+                score,
+                verifiedByMvu: Boolean(mvuMeta),
+                aliases: mvuMeta?.aliases || [],
+                mvuLocation: mvuMeta?.location || '',
+                mvuPresentHint: mvuMeta?.presentHint ?? null,
+            };
+        });
 }
 
 /**
@@ -279,6 +323,7 @@ export function discoverCharactersFromContext({
     ignoredNames = [],
     rejectedNames = [],
     playerName = '',
+    mvuDirectory = null,
     maxAutoCharacters = 8,
 }) {
     const existingAutoCount = (existingCharacters || []).filter((c) => c.autoDiscovered).length;
@@ -292,23 +337,25 @@ export function discoverCharactersFromContext({
         ignoredNames,
         rejectedNames,
         playerName,
+        mvuDirectory,
         maxCandidates: budget,
     });
 
     return candidates.map((c) => ({
         id: c.id,
         name: c.name,
-        aliases: [],
+        aliases: c.aliases || [],
         isPlayer: false,
         present: false,
         initialPresent: false,
         autoDiscovered: true,
         presenceVerified: false,
+        discoveredByMvu: Boolean(c.verifiedByMvu),
     }));
 }
 
 /**
- * 第二阶段：Decisions 语义实体门禁 + 同步物理在场探针（0 额外请求，1 轮同时完成验真+在场判定！）
+ * 第二阶段：Decisions 语义实体门禁 + 同步物理在场探针（0 额外请求；MVU 认证真人物直接免验真仅问物理在场！）
  */
 export function buildAutoEntityVerificationProbes(candidates = [], options = {}) {
     const questions = {};
@@ -321,33 +368,46 @@ export function buildAutoEntityVerificationProbes(candidates = [], options = {})
         const hashSuffix = shortHash(cand.name).slice(0, 8);
         const entQId = `ad_ent_${hashSuffix}`;
         const presQId = `ad_pres_${hashSuffix}`;
+        const aliasHint = cand.aliases?.length ? `（别名：${cand.aliases.join('、')}）` : '';
+        const locHint = cand.mvuLocation ? `【MVU记录该角色所在地点：${cand.mvuLocation}】` : '';
 
-        questions[entQId] = {
-            type: 'noul',
-            instructions: `判断「${cand.name}」在当前剧情里是否是一位独立具名的 NPC 角色（真实存在的人物/智慧个体，且不是玩家主角本人${playerName ? `「${playerName}」` : ''}）？注意：作品/世界观标题、地点名词、招式/功法/流派、物品、身体部位、动作动词或复数泛指词，一律判 false。`,
-            criteria: {
-                true_description: `「${cand.name}」是故事中除玩家主角之外的一位独立具名角色/NPC。`,
-                false_description: `「${cand.name}」是作品/卡片标题、场景地点、招式/流派/物品、身体部位、动作形容词、复数群体，或玩家主角本人。`,
-            },
-        };
-        probeMap[entQId] = { kind: 'auto_entity_verify', candId: cand.id, name: cand.name, presQId };
+        if (cand.verifiedByMvu) {
+            // MVU 角色名录已确认是真人物：省掉 ad_ent_* 验真题，直接用 ad_pres_* 确认此刻物理在场！
+            probeMap[presQId] = {
+                kind: 'auto_entity_mvu_presence',
+                candId: cand.id,
+                name: cand.name,
+                aliases: cand.aliases || [],
+                mvuPresentHint: cand.mvuPresentHint ?? null,
+            };
+        } else {
+            questions[entQId] = {
+                type: 'noul',
+                instructions: `判断「${cand.name}」在当前剧情里是否是一位独立具名的 NPC 角色（真实存在的人物/智慧个体，且不是玩家主角本人${playerName ? `「${playerName}」` : ''}）？注意：作品/世界观标题、地点名词、招式/功法/流派、物品、身体部位、动作动词或复数泛指词，一律判 false。`,
+                criteria: {
+                    true_description: `「${cand.name}」是故事中除玩家主角之外的一位独立具名角色/NPC。`,
+                    false_description: `「${cand.name}」是作品/卡片标题、场景地点、招式/流派/物品、身体部位、动作形容词、复数群体，或玩家主角本人。`,
+                },
+            };
+            probeMap[entQId] = { kind: 'auto_entity_verify', candId: cand.id, name: cand.name, aliases: cand.aliases || [], presQId };
+            probeMap[presQId] = { kind: 'auto_entity_presence', candId: cand.id, name: cand.name };
+        }
 
         questions[presQId] = {
             type: 'noul',
-            instructions: `假设「${cand.name}」是剧情人物：根据 <RECENT_TURNS> 与 <LATEST_ACTION>（不含 <PARALLEL_MEANWHILE_SCENE>），判断「${cand.name}」此刻是否亲自处于主角所在主场景的物理范围内（能直接听见或看见主场景言行）？仅通过广播、电话、书信、传闻、幻象、梦境提及的必须判 false。`,
+            instructions: `${cand.verifiedByMvu ? '' : `假设「${cand.name}」是剧情人物：`}根据 <RECENT_TURNS>、<ACTIVE_SCENE> 与 <LATEST_ACTION>（不含 <PARALLEL_MEANWHILE_SCENE>），判断「${cand.name}」${aliasHint}此刻是否亲自处于主角所在主场景的物理范围内（能直接听见或看见主场景言行）？${locHint}仅通过广播、电话、书信、传闻、幻象、梦境提及或在异地的必须判 false。`,
             criteria: {
                 true_description: `「${cand.name}」亲自在当前主场景现场或门边，能直接看见听见主角言行。`,
-                false_description: `「${cand.name}」不在主场景现场、仅通过广播/电话/传闻/幻象/梦境出现、或并非真实人物。`,
+                false_description: `「${cand.name}」不在主场景现场、身处其他地点、仅通过广播/电话/传闻/幻象/梦境出现、或并非真实人物。`,
             },
         };
-        probeMap[presQId] = { kind: 'auto_entity_presence', candId: cand.id, name: cand.name };
     }
 
     return { questions, probeMap };
 }
 
 /**
- * 评估语义实体门禁结果，并支持长局自动角色槽位满时的安全 LRU 淘汰腾位
+ * 评估语义实体门禁与 MVU 联动结果，并支持长局自动角色槽位满时的安全 LRU 淘汰腾位
  */
 export function evaluateAutoEntityVerifications({
     answers = {},
@@ -368,7 +428,50 @@ export function evaluateAutoEntityVerifications({
     const existingIds = new Set((ledger?.characters || []).map((c) => c.id));
     const existingNamesLower = new Set((ledger?.characters || []).map((c) => String(c.name || '').trim().toLowerCase()));
 
+    const admitCandidate = (candId, name, aliases, presQId, discoveredByMvu, fallbackPresentHint = null) => {
+        const lower = String(name || '').trim().toLowerCase();
+        if (existingIds.has(candId) || existingNamesLower.has(lower)) return;
+
+        const pPres = answers?.[presQId]?.noul;
+        let verified = false;
+        let isPresent = false;
+        if (typeof pPres === 'number' && Number.isFinite(pPres)) {
+            if (pPres >= presentThreshold) {
+                verified = true;
+                isPresent = true;
+                presenceUpdates[candId] = true;
+            } else if (pPres <= absentThreshold) {
+                verified = true;
+                isPresent = false;
+                presenceUpdates[candId] = false;
+            }
+        } else if (typeof fallbackPresentHint === 'boolean') {
+            verified = true;
+            isPresent = fallbackPresentHint;
+            presenceUpdates[candId] = fallbackPresentHint;
+        }
+
+        approvedCharacters.push({
+            id: candId,
+            name,
+            aliases: Array.isArray(aliases) ? aliases : [],
+            isPlayer: false,
+            present: isPresent,
+            initialPresent: false,
+            autoDiscovered: true,
+            discoveredByMvu: Boolean(discoveredByMvu),
+            presenceVerified: verified,
+            lastActiveTurn: currentTurnIndex,
+        });
+        existingIds.add(candId);
+        existingNamesLower.add(lower);
+    };
+
     for (const [qId, info] of Object.entries(probeMap || {})) {
+        if (info.kind === 'auto_entity_mvu_presence') {
+            admitCandidate(info.candId, info.name, info.aliases, qId, true, info.mvuPresentHint);
+            continue;
+        }
         if (info.kind !== 'auto_entity_verify') continue;
         const pEnt = answers?.[qId]?.noul;
         if (typeof pEnt !== 'number' || !Number.isFinite(pEnt)) continue;
@@ -379,37 +482,7 @@ export function evaluateAutoEntityVerifications({
         }
         if (pEnt < approveThreshold) continue;
 
-        const lower = String(info.name || '').trim().toLowerCase();
-        if (existingIds.has(info.candId) || existingNamesLower.has(lower)) continue;
-
-        const pPres = answers?.[info.presQId]?.noul;
-        let verified = false;
-        let isPresent = false;
-        if (typeof pPres === 'number' && Number.isFinite(pPres)) {
-            if (pPres >= presentThreshold) {
-                verified = true;
-                isPresent = true;
-                presenceUpdates[info.candId] = true;
-            } else if (pPres <= absentThreshold) {
-                verified = true;
-                isPresent = false;
-                presenceUpdates[info.candId] = false;
-            }
-        }
-
-        approvedCharacters.push({
-            id: info.candId,
-            name: info.name,
-            aliases: [],
-            isPlayer: false,
-            present: isPresent,
-            initialPresent: false,
-            autoDiscovered: true,
-            presenceVerified: verified,
-            lastActiveTurn: currentTurnIndex,
-        });
-        existingIds.add(info.candId);
-        existingNamesLower.add(lower);
+        admitCandidate(info.candId, info.name, info.aliases, info.presQId, false, null);
     }
 
     // 长局安全 LRU 换位：当自动角色总数超过上限时，仅淘汰“当前离场 + 未人工锁定 + 无独占活跃秘密”的最冷门旧自动龙套

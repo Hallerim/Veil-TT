@@ -305,7 +305,7 @@ async function initOnce() {
     }
 
     ui.refresh();
-    console.info(`[Veil-TT] Initialized successfully (v0.5.0, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
+    console.info(`[Veil-TT] Initialized successfully (v0.6.0, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
 }
 
 function disposeVeil() {
@@ -314,6 +314,7 @@ function disposeVeil() {
         postGenDebounceTimer = null;
     }
     runtime.cancelAllInFlightTasks();
+    ui?.unmount?.();
     while (disposers.length > 0) {
         const fn = disposers.pop();
         try {
