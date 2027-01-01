@@ -60,6 +60,245 @@ export function normalizeDecisionsEndpoint(raw) {
 }
 
 /**
+ * 规范化 OpenAI Chat 兼容端点 URL：保留自定义子路径前缀与 query 参数，
+ * Google 官方域自动指向 /v1beta/openai/chat/completions，其余域自动指向 /v1/chat/completions。
+ */
+export function normalizeOpenAIChatEndpoint(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    try {
+        const u = new URL(trimmed);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+        let p = u.pathname.replace(/\/+$/, '');
+        if (isOfficialGoogleEndpoint(trimmed)) {
+            if (!/\/chat\/completions$/i.test(p)) {
+                p = '/v1beta/openai/chat/completions';
+            }
+        } else if (!/\/chat\/completions$/i.test(p)) {
+            if (/\/v1beta\/decisions$/i.test(p)) p = p.replace(/\/v1beta\/decisions$/i, '/v1/chat/completions');
+            else if (/\/v1beta\/models$/i.test(p)) p = p.replace(/\/v1beta\/models$/i, '/v1/chat/completions');
+            else if (/\/v1beta\/openai(?:\/models)?$/i.test(p)) p = p.replace(/\/v1beta\/openai(?:\/models)?$/i, '/v1beta/openai/chat/completions');
+            else if (/\/v1beta$/i.test(p)) p = p.replace(/\/v1beta$/i, '/v1/chat/completions');
+            else if (/\/v1\/(?:models|completions|responses)$/i.test(p)) p = p.replace(/\/v1\/(?:models|completions|responses)$/i, '/v1/chat/completions');
+            else if (/\/v1$/i.test(p)) p = `${p}/chat/completions`;
+            else p = `${p}/v1/chat/completions`;
+        }
+        u.pathname = p;
+        return u.toString();
+    } catch {
+        return '';
+    }
+}
+
+/**
+ * 判断本次请求应使用的实际协议：
+ * - 'decisions'：强制原生 Gemini Decisions API
+ * - 'openai_chat'：强制 OpenAI Chat 兼容结构化 JSON 判别
+ * - 'auto'：模型名含 decision 时走原生 Decisions API；其余普通聊天模型（如 flash-lite / gpt-4o-mini / deepseek）自动走 OpenAI Chat 兼容模式
+ */
+export function resolveEffectiveProtocol(rawEndpoint, model, apiProtocol = 'auto') {
+    const mode = String(apiProtocol || 'auto').trim().toLowerCase();
+    if (mode === 'decisions' || mode === 'openai_chat') return mode;
+    const m = String(model || '').trim();
+    if (!m || /decision/i.test(m)) return 'decisions';
+    return 'openai_chat';
+}
+
+export function resolveActualRequestTarget(rawEndpoint, model, apiProtocol = 'auto') {
+    const protocol = resolveEffectiveProtocol(rawEndpoint, model, apiProtocol);
+    const endpoint =
+        protocol === 'openai_chat' ? normalizeOpenAIChatEndpoint(rawEndpoint) : normalizeDecisionsEndpoint(rawEndpoint);
+    return { protocol, endpoint };
+}
+
+/**
+ * 构造 OpenAI Chat 兼容结构化 JSON 判别请求体（适配任意普通聊天模型兜底运行 Veil）
+ */
+export function buildOpenAIChatDecisionPayload({ model, input, questions = {}, includeResponseFormat = true }) {
+    const compactQuestions = {};
+    for (const [qId, spec] of Object.entries(questions || {})) {
+        if (!spec || typeof spec !== 'object') continue;
+        if (spec.type === 'noul') {
+            compactQuestions[qId] = {
+                type: 'noul',
+                instructions: spec.instructions || '',
+                true: spec.criteria?.true_description || '',
+                false: spec.criteria?.false_description || '',
+            };
+        } else if (spec.type === 'choice') {
+            compactQuestions[qId] = {
+                type: 'choice',
+                instructions: spec.instructions || '',
+                choices: spec.criteria || spec.choices || {},
+            };
+        } else if (spec.type === 'score') {
+            compactQuestions[qId] = {
+                type: 'score',
+                instructions: spec.instructions || '',
+                levels: Array.isArray(spec.criteria) ? spec.criteria : [],
+            };
+        }
+    }
+
+    const qCount = Object.keys(compactQuestions).length;
+    const systemPrompt = [
+        'You are a strict semantic classifier for a roleplay epistemic engine.',
+        'Evaluate every question in QUESTIONS against CONTEXT objectively and return ONLY one valid JSON object (no markdown fences, no commentary).',
+        'Output schema: keys MUST match every question ID in QUESTIONS exactly:',
+        '- For type="noul": {"noul": <float 0.00 to 1.00 representing probability of true>}',
+        '- For type="choice": {"choice": "<exact key from choices>", "confidence": <float 0.00 to 1.00>}',
+        '- For type="score": {"score": <integer 0 to levels.length-1>, "confidence": <float 0.00 to 1.00>}',
+        'Never omit any question ID. Never output null.',
+    ].join('\n');
+
+    const userPrompt = `CONTEXT:\n${String(input || '')}\n\nQUESTIONS:\n${JSON.stringify(compactQuestions)}`;
+
+    const payload = {
+        model,
+        temperature: 0,
+        max_tokens: Math.min(2048, Math.max(384, qCount * 46 + 128)),
+        messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+        ],
+    };
+    if (includeResponseFormat) {
+        payload.response_format = { type: 'json_object' };
+    }
+    return payload;
+}
+
+function extractJsonObjectFromText(rawText) {
+    let text = String(rawText || '').trim();
+    if (!text) return null;
+    // 剥离推理模型可能输出的 <think>...</think>
+    text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    // 剥离 ```json ... ``` 围栏
+    const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fence?.[1]) text = fence[1].trim();
+    try {
+        const direct = JSON.parse(text);
+        if (direct && typeof direct === 'object' && !Array.isArray(direct)) return direct;
+    } catch {
+        // continue to brace scan
+    }
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+        try {
+            const sliced = JSON.parse(text.slice(start, end + 1));
+            if (sliced && typeof sliced === 'object' && !Array.isArray(sliced)) return sliced;
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
+
+/**
+ * 将 OpenAI Chat 兼容响应解析并规整为与原生 Decisions API 完全一致的 rawAnswers 结构
+ */
+export function parseOpenAIChatAnswers(chatResponse, requestedQuestions = {}) {
+    const choice0 = Array.isArray(chatResponse?.choices) ? chatResponse.choices[0] : null;
+    let rawContent = choice0?.message?.content;
+    if (Array.isArray(rawContent)) {
+        rawContent = rawContent.map((part) => (typeof part === 'string' ? part : part?.text || '')).join('\n');
+    }
+    if (typeof rawContent !== 'string' || !rawContent.trim()) return null;
+
+    const parsed = extractJsonObjectFromText(rawContent);
+    if (!parsed) return null;
+
+    const root = parsed.answers && typeof parsed.answers === 'object' && !Array.isArray(parsed.answers) ? parsed.answers : parsed;
+    const normalized = {};
+
+    for (const [qId, spec] of Object.entries(requestedQuestions || {})) {
+        const val = root[qId];
+        if (val === undefined || val === null) continue;
+
+        if (spec?.type === 'noul') {
+            let p = null;
+            if (typeof val === 'number' && Number.isFinite(val)) p = val;
+            else if (typeof val === 'boolean') p = val ? 0.95 : 0.05;
+            else if (val && typeof val === 'object') {
+                if (typeof val.noul === 'number' && Number.isFinite(val.noul)) p = val.noul;
+                else if (typeof val.probability === 'number' && Number.isFinite(val.probability)) p = val.probability;
+                else if (typeof val.prob === 'number' && Number.isFinite(val.prob)) p = val.prob;
+                else if (typeof val.value === 'boolean') p = val.value ? 0.92 : 0.08;
+                else if (typeof val.answer === 'boolean') p = val.answer ? 0.92 : 0.08;
+            }
+            if (p !== null) {
+                const clamped = Math.min(1, Math.max(0, p));
+                normalized[qId] = {
+                    type: 'noul',
+                    noul: clamped,
+                    confidence: Number(Math.abs(clamped * 2 - 1).toFixed(4)),
+                };
+            }
+        } else if (spec?.type === 'choice') {
+            const criteriaMap = spec.criteria && typeof spec.criteria === 'object' ? spec.criteria : spec.choices;
+            const allowed = criteriaMap && typeof criteriaMap === 'object' ? Object.keys(criteriaMap) : [];
+            let ch = '';
+            let conf = 0.82;
+            let probs = null;
+            if (typeof val === 'string') {
+                ch = val.trim();
+            } else if (val && typeof val === 'object') {
+                ch = String(val.choice || val.value || val.answer || '').trim();
+                if (typeof val.confidence === 'number' && Number.isFinite(val.confidence)) {
+                    conf = Math.min(1, Math.max(0, val.confidence));
+                }
+                if (val.probabilities && typeof val.probabilities === 'object' && !Array.isArray(val.probabilities)) {
+                    probs = val.probabilities;
+                }
+            }
+            if (ch && (allowed.length === 0 || allowed.includes(ch))) {
+                if (!probs && allowed.length > 0) {
+                    probs = {};
+                    const rest = allowed.length > 1 ? Math.max(0, (1 - conf) / (allowed.length - 1)) : 0;
+                    for (const k of allowed) probs[k] = k === ch ? conf : Number(rest.toFixed(4));
+                }
+                normalized[qId] = {
+                    type: 'choice',
+                    choice: ch,
+                    confidence: conf,
+                    ...(probs ? { probabilities: probs } : {}),
+                };
+            }
+        } else if (spec?.type === 'score') {
+            const maxLevel = Array.isArray(spec.criteria) && spec.criteria.length > 0 ? spec.criteria.length - 1 : 4;
+            let sc = null;
+            let conf = 0.8;
+            let probs = null;
+            if (typeof val === 'number' && Number.isFinite(val)) sc = Math.round(val);
+            else if (val && typeof val === 'object') {
+                if (typeof val.score === 'number' && Number.isFinite(val.score)) sc = Math.round(val.score);
+                else if (typeof val.level === 'number' && Number.isFinite(val.level)) sc = Math.round(val.level);
+                if (typeof val.confidence === 'number' && Number.isFinite(val.confidence)) {
+                    conf = Math.min(1, Math.max(0, val.confidence));
+                }
+                if (Array.isArray(val.probabilities)) probs = val.probabilities;
+            }
+            if (sc !== null && sc >= 0 && sc <= maxLevel) {
+                if (!probs) {
+                    const totalLevels = maxLevel + 1;
+                    const rest = totalLevels > 1 ? Math.max(0, (1 - conf) / (totalLevels - 1)) : 0;
+                    probs = Array.from({ length: totalLevels }, (_, idx) => (idx === sc ? conf : Number(rest.toFixed(4))));
+                }
+                normalized[qId] = {
+                    type: 'score',
+                    score: sc,
+                    confidence: conf,
+                    probabilities: probs,
+                };
+            }
+        }
+    }
+
+    return normalized;
+}
+
+/**
  * 从任意 Base URL / OpenAI URL / Decisions URL 推导同源模型列表接口（优先 Gemini /v1beta/models，其次 OpenAI /v1/models）
  */
 export function deriveModelsListEndpoints(raw) {
@@ -349,17 +588,17 @@ export function createDecisionsClient(options = {}) {
         keyCooldownUntil.set(shortHash(key), Date.now() + ms);
     }
 
-    function buildAttemptPlan(endpoint, proxyMode, apiKey, customHeaders) {
+    function buildAttemptPlan(endpoint, proxyMode, apiKey, customHeaders, protocol = 'decisions') {
         const remoteHeaders = {
             'Content-Type': 'application/json',
             ...customHeaders,
         };
         if (apiKey) {
             remoteHeaders['x-goog-api-key'] = apiKey;
-            // Google 官方接口收到 Authorization: Bearer AIza... 会误判为 OAuth2 Token 并直接 401；
-            // 仅在非 Google 官方域（自定义 API 端点）才附带 Bearer 头以兼容标准鉴权。
+            // Google 官方原生 Decisions 接口收到 Authorization: Bearer AIza... 会误判为 OAuth2 Token 并直接 401；
+            // 但 OpenAI Chat 兼容接口（含 Google /v1beta/openai/chat/completions 与所有第三方 OpenAI 网关）需要 Bearer 鉴权。
             const officialGoogle = isOfficialGoogleEndpoint(endpoint);
-            if (!officialGoogle && !remoteHeaders.Authorization && !remoteHeaders.authorization) {
+            if ((protocol === 'openai_chat' || !officialGoogle) && !remoteHeaders.Authorization && !remoteHeaders.authorization) {
                 remoteHeaders.Authorization = `Bearer ${apiKey}`;
             }
         }
@@ -434,9 +673,10 @@ export function createDecisionsClient(options = {}) {
         signal = null,
         bypassBreaker = false,
     }) {
-        const endpoint = normalizeDecisionsEndpoint(settings?.endpoint);
+        const selectedModel = String(modelOverride || settings?.model || 'gemini-decision-1').trim() || 'gemini-decision-1';
+        const { protocol, endpoint } = resolveActualRequestTarget(settings?.endpoint, selectedModel, settings?.apiProtocol || 'auto');
         if (!endpoint) {
-            return { ok: false, errorType: 'invalid_endpoint', error: '未配置有效的 Decisions 端点地址' };
+            return { ok: false, errorType: 'invalid_endpoint', error: '未配置有效的 API 端点地址' };
         }
 
         const keys = parseApiKeys(apiKeysOverride !== undefined ? apiKeysOverride : settings?.apiKeys);
@@ -473,17 +713,18 @@ export function createDecisionsClient(options = {}) {
             return { ok: false, errorType: 'aborted', error: '请求在发送前已取消' };
         }
 
-        const selectedModel = String(modelOverride || settings?.model || 'gemini-decision-1').trim() || 'gemini-decision-1';
         const customHeaders = parseCustomHeaders(settings?.customHeadersJson);
-        const timeoutMs = Math.max(1500, Number(settings?.timeoutMs) || 12000);
+        const baseTimeoutMs = Math.max(1500, Number(settings?.timeoutMs) || 12000);
+        // OpenAI Chat 兼容模式需要生成 JSON 输出，自动确保足够超时窗口（但尊重短超时单测设置）
+        const timeoutMs = protocol === 'openai_chat' && baseTimeoutMs >= 6000 ? Math.max(baseTimeoutMs, 18000) : baseTimeoutMs;
         // 远端偶发慢节点超时时自动重试一次（仅在长超时 >= 6000ms 且未主动取消时触发）
         const maxTimeoutRetries = timeoutMs >= 6000 ? 1 : 0;
 
-        const payload = {
-            model: selectedModel,
-            input: String(input || ''),
-            questions,
-        };
+        let includeResponseFormat = true;
+        const makePayload = () =>
+            protocol === 'openai_chat'
+                ? buildOpenAIChatDecisionPayload({ model: selectedModel, input, questions, includeResponseFormat })
+                : { model: selectedModel, input: String(input || ''), questions };
 
         metrics.totalCalls += 1;
         metrics.lastModel = selectedModel;
@@ -493,10 +734,12 @@ export function createDecisionsClient(options = {}) {
 
         for (let retryRound = 0; retryRound <= maxTimeoutRetries; retryRound++) {
             const apiKey = pickKey(keys);
-            const attempts = buildAttemptPlan(endpoint, settings?.proxyMode || 'auto', apiKey, customHeaders);
-            // preGen 热路径第二次重试封顶 8s，避免最坏等待过久卡住玩家发消息
-            const roundTimeoutMs = retryRound > 0 && purpose === 'pregen' ? Math.min(timeoutMs, 8000) : timeoutMs;
+            const attempts = buildAttemptPlan(endpoint, settings?.proxyMode || 'auto', apiKey, customHeaders, protocol);
+            // preGen 热路径第二次重试封顶 8s（OpenAI Chat 放宽至 15s），避免最坏等待过久
+            const roundTimeoutMs =
+                retryRound > 0 && purpose === 'pregen' ? Math.min(timeoutMs, protocol === 'openai_chat' ? 15000 : 8000) : timeoutMs;
             let shouldRetryTimeout = false;
+            let shouldRetryNoJsonFormat = false;
 
             for (const attempt of attempts) {
                 const localAbort = new AbortController();
@@ -524,7 +767,7 @@ export function createDecisionsClient(options = {}) {
                     const res = await fetchImpl(attempt.url, {
                         method: 'POST',
                         headers: attempt.headers,
-                        body: JSON.stringify(payload),
+                        body: JSON.stringify(makePayload()),
                         signal: localAbort.signal,
                     });
 
@@ -547,12 +790,20 @@ export function createDecisionsClient(options = {}) {
                             continue;
                         }
 
-                        const validated = validateAndNormalizeAnswers(data?.answers, questions);
+                        const rawAnswers =
+                            protocol === 'openai_chat' ? parseOpenAIChatAnswers(data, questions) : data?.answers;
+                        const validated = validateAndNormalizeAnswers(rawAnswers, questions);
                         if (!validated.ok) {
                             lastErrType = 'invalid_response';
-                            lastErrMsg = `响应缺少有效答卷（${validated.validCount}/${validated.expectedCount}）`;
+                            lastErrMsg =
+                                protocol === 'openai_chat'
+                                    ? `OpenAI 兼容模型未按要求返回完整 JSON 答卷（${validated.validCount}/${validated.expectedCount}）`
+                                    : `响应缺少有效答卷（${validated.validCount}/${validated.expectedCount}）`;
                             break;
                         }
+
+                        const inputTokens = Number(data?.usage?.total_input_tokens ?? data?.usage?.prompt_tokens ?? 0);
+                        const totalTokens = Number(data?.usage?.total_tokens ?? inputTokens);
 
                         if (purpose !== 'lab') {
                             br.consecutiveErrors = 0;
@@ -560,7 +811,7 @@ export function createDecisionsClient(options = {}) {
                         }
                         metrics.successCalls += 1;
                         metrics.lastLatencyMs = latencyMs;
-                        metrics.lastInputTokens = Number(data?.usage?.total_input_tokens || 0);
+                        metrics.lastInputTokens = inputTokens;
                         metrics.lastCoverageRate = validated.coverageRate;
                         metrics.lastRoute = attempt.route;
                         metrics.lastError = '';
@@ -568,6 +819,7 @@ export function createDecisionsClient(options = {}) {
 
                         return {
                             ok: true,
+                            protocol,
                             route: attempt.route,
                             model: selectedModel,
                             latencyMs,
@@ -577,9 +829,25 @@ export function createDecisionsClient(options = {}) {
                             expectedCount: validated.expectedCount,
                             missingIds: validated.missingIds,
                             invalidIds: validated.invalidIds,
-                            usage: data.usage || { total_input_tokens: 0 },
+                            usage: {
+                                ...(data?.usage || {}),
+                                total_input_tokens: inputTokens,
+                                total_tokens: totalTokens,
+                            },
                             raw: data,
                         };
+                    }
+
+                    // 部分 OpenAI 兼容网关不支持 response_format: json_object（返回 400/422）：自动去掉后无感重试一次！
+                    if (
+                        protocol === 'openai_chat' &&
+                        includeResponseFormat &&
+                        (res.status === 400 || res.status === 422) &&
+                        /response_format|json_object|unsupported/i.test(rawText)
+                    ) {
+                        includeResponseFormat = false;
+                        shouldRetryNoJsonFormat = true;
+                        break;
                     }
 
                     if (res.status === 429) {
@@ -655,7 +923,7 @@ export function createDecisionsClient(options = {}) {
                 }
             }
 
-            if (!shouldRetryTimeout) break;
+            if (!shouldRetryTimeout && !shouldRetryNoJsonFormat) break;
         }
 
         if (purpose !== 'lab') {

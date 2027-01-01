@@ -41,6 +41,7 @@ export const DEFAULT_SETTINGS = {
     enabled: false,
     shadowMode: false,
     endpoint: '',
+    apiProtocol: 'auto', // 'auto' | 'decisions' | 'openai_chat'
     model: 'gemini-decision-1',
     criticModel: '', // 留空跟随主模型；可选填 gemini-decision-2 提升精审精度
     proxyMode: 'auto', // 'auto' | 'proxy' | 'direct'

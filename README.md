@@ -1,11 +1,11 @@
-# Veil-TT (v1.0.1)
+# Veil-TT (v1.1.0)
 
-兼容 **TauriTavern（TT 酒馆）**、**原版 SillyTavern** 与 **咕咕酒馆（GuGu Universe）** 的**全自动反全知**防读心、防剧透扩展，基于 Google **Gemini Decisions API**（支持 `gemini-decision-1` 与 `gemini-decision-2`）。
+兼容 **TauriTavern（TT 酒馆）**、**原版 SillyTavern** 与 **咕咕酒馆（GuGu Universe）** 的**全自动反全知**防读心、防剧透扩展，原生支持 **Gemini Decisions API**（`gemini-decision-1` / `gemini-decision-2`，0 输出 Token），同时支持 **OpenAI Chat 兼容模式**（任意便宜快模型如 Flash-Lite / GPT-4o-mini / DeepSeek / 本地模型即可零门槛开箱即用）。
 
 ## 主要功能
 1. **开箱即自动反全知（MVU + 柏宝书 + 主流数据库 + WTracker 五源联动）**：默认开启自动发现，无需手动填表——自动只读联动 **MVU 变量**、**柏宝书（ST-BaiBai-Book）**、**龙血玄黄 / ACU 数据库（AutoCardUpdaterAPI）**、**记忆增强表格（st-memory-enhancement）** 与 **WTracker**，提取角色全名、外号/马甲、主角与 NPC 实时所在地点（严格白名单不读内心/秘密/好感列），支持 48 人大账本热路径动态聚焦、外号分身自动合并与智能秘密生命周期管理，随 Swipe / 删除 / 编辑无损回滚。
 2. **防读心、世界书隔离盾与 Swipe 自动纠偏闭环**：AI 回复完成后自动检查越权泄密、偷听玩家内心独白与平行场景串台（也支持在「泄密审计」页一键手动复审最新回复并查看最近认知变更时间线）；抓到严重越权时发出轻量提示，并在你点击刷卡（Swipe）重生成时自动注入脱敏纠偏约束，压制重复穿帮。
-3. **通用 OpenAI / Gemini 接口自适应与一键拉取模型**：接口配置支持直接填写通用 Base URL（如 `https://域名`、`https://域名/v1`、`/v1/chat/completions` 或完整 `/v1beta/decisions`），自动换算端点并一键拉取远端模型列表（智能置顶标星所有决策模型）；三端自适应存储与路由：
+3. **双协议自适应（Decisions + OpenAI Chat 兼容）与全量拉取模型**：接口支持直接填通用 Base URL（如 `https://域名` 或 `https://域名/v1`），一键拉取远端全部模型并自带实时搜索筛选；模型名含 `decision` 自动走原生 Decisions（0 输出 Token），普通聊天模型自动切换 OpenAI Chat 结构化 JSON 判别（亦支持强制指定协议，甚至主模型与精审模型跨协议混搭）。三端自适应存储与路由：
    - **TauriTavern**：使用原生扩展存储与 `/proxy/` 通道；
    - **原版 SillyTavern**：使用原生 IndexedDB 持久化账本与独立凭据仓（不占 `localStorage` 配额），网络默认优先直连，自动对接 `worldNames` / `loadWorldInfo` 与 `WORLD_INFO_ACTIVATED`；
    - **咕咕酒馆（GuGu Universe）**：使用原生 IndexedDB + 移动端全屏响应式面板 + `/proxy/` 转发与 `registerSlashCommand` / `generate_interceptor` 原生挂载。

@@ -305,7 +305,7 @@ async function initOnce() {
     }
 
     ui.refresh();
-    console.info(`[Veil-TT] Initialized successfully (v1.0.1, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
+    console.info(`[Veil-TT] Initialized successfully (v1.1.0, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
 }
 
 function disposeVeil() {

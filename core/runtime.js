@@ -926,7 +926,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
             const fp = computeRequestFingerprint(framed.input, mergedQuestions, {
                 endpoint: settings.endpoint,
-                model: settings.model,
+                model: `${settings.apiProtocol || 'auto'}::${settings.model}`,
             });
             let result = decisionCache.get(fp);
 

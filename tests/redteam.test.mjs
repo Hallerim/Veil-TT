@@ -2753,3 +2753,113 @@ test('v1.0.0-1: 通用 OpenAI/Gemini URL 兼容 + 模型列表拉取与跨域名
     });
     assert.equal(top6.some((c) => c.name === '黑衣密使'), true, '正文刚提及的角色绝不能被同城未开口的库内路人挤出候选');
 });
+
+test('v1.1.0-1: 双协议自适应 (Gemini Decisions + OpenAI Chat 兼容) + 思考标签剥离 + response_format 不支持自动降级重试', async () => {
+    const {
+        resolveActualRequestTarget,
+        parseOpenAIChatAnswers,
+    } = await import('../core/decisions-client.js');
+
+    // 1. 协议与端点自动分流
+    assert.deepEqual(
+        resolveActualRequestTarget('https://gw.test/v1', 'official/gemini-decision-1', 'auto'),
+        { protocol: 'decisions', endpoint: 'https://gw.test/v1beta/decisions' },
+    );
+    assert.deepEqual(
+        resolveActualRequestTarget('https://gw.test/v1', 'gpt-4o-mini', 'auto'),
+        { protocol: 'openai_chat', endpoint: 'https://gw.test/v1/chat/completions' },
+    );
+    assert.deepEqual(
+        resolveActualRequestTarget('https://gw.test/v1beta/decisions', 'deepseek-chat', 'auto'),
+        { protocol: 'openai_chat', endpoint: 'https://gw.test/v1/chat/completions' },
+    );
+    assert.deepEqual(
+        resolveActualRequestTarget('https://generativelanguage.googleapis.com', 'gemini-3.5-flash-lite', 'auto'),
+        { protocol: 'openai_chat', endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions' },
+    );
+    // 自定义渠道把决策模型起成不含 decision 的别名，可强制 decisions 协议
+    assert.deepEqual(
+        resolveActualRequestTarget('https://gw.test/v1', 'my-custom-d1', 'decisions'),
+        { protocol: 'decisions', endpoint: 'https://gw.test/v1beta/decisions' },
+    );
+
+    // 2. OpenAI Chat JSON 响应解析（含 <think> 思考块 + ```json 围栏 + 自动补全 choice/score 分布）
+    const reqQs = {
+        q_bool: { type: 'noul', instructions: '是否战斗' },
+        q_choice: {
+            type: 'choice',
+            instructions: '现实层',
+            criteria: { main_reality: '现实', dream_illusion: '梦境', flashback: '回忆' },
+        },
+        q_score: { type: 'score', instructions: '张力', criteria: ['0', '1', '2', '3', '4'] },
+    };
+    const parsed = parseOpenAIChatAnswers(
+        {
+            choices: [
+                {
+                    message: {
+                        content:
+                            '<think>先分析上下文...</think>\n```json\n{"q_bool":{"noul":0.91},"q_choice":{"choice":"main_reality","confidence":0.88},"q_score":{"score":3,"confidence":0.85}}\n```',
+                    },
+                },
+            ],
+        },
+        reqQs,
+    );
+    assert.equal(parsed.q_bool.noul, 0.91);
+    assert.equal(parsed.q_choice.choice, 'main_reality');
+    assert.equal(parsed.q_choice.probabilities.main_reality, 0.88);
+    assert.equal(parsed.q_score.score, 3);
+    assert.equal(parsed.q_score.probabilities.length, 5);
+
+    // 3. 遇到不支持 response_format 的 OpenAI 兼容网关返回 400：自动去掉 response_format 无感重试成功
+    let calls = 0;
+    const seenBodies = [];
+    const client = createDecisionsClient({
+        fetch: async (url, init) => {
+            calls += 1;
+            const body = JSON.parse(init.body);
+            seenBodies.push({ url, hasRespFmt: Boolean(body.response_format), auth: init.headers?.Authorization });
+            if (calls === 1) {
+                return new Response(JSON.stringify({ error: { message: 'response_format json_object is unsupported' } }), {
+                    status: 400,
+                    headers: { 'Content-Type': 'application/json' },
+                });
+            }
+            return new Response(
+                JSON.stringify({
+                    choices: [
+                        {
+                            message: {
+                                content: JSON.stringify({
+                                    q_bool: { noul: 0.12 },
+                                    q_choice: { choice: 'main_reality', confidence: 0.9 },
+                                    q_score: { score: 1, confidence: 0.82 },
+                                }),
+                            },
+                        },
+                    ],
+                    usage: { prompt_tokens: 120, completion_tokens: 35, total_tokens: 155 },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+        },
+    });
+
+    const res = await client.decide({
+        input: '两人在茶馆平静交谈。',
+        questions: reqQs,
+        settings: { endpoint: 'https://gw.test/v1', apiProtocol: 'auto', model: 'deepseek-chat', proxyMode: 'direct', timeoutMs: 8000 },
+        apiKeysOverride: 'sk-test-123',
+        bypassBreaker: true,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.protocol, 'openai_chat');
+    assert.equal(calls, 2);
+    assert.equal(seenBodies[0].url, 'https://gw.test/v1/chat/completions');
+    assert.equal(seenBodies[0].hasRespFmt, true);
+    assert.equal(seenBodies[1].hasRespFmt, false);
+    assert.equal(seenBodies[0].auth, 'Bearer sk-test-123');
+    assert.equal(res.answers.q_bool.noul, 0.12);
+    assert.equal(res.usage.total_input_tokens, 120);
+});

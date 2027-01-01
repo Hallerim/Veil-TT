@@ -5,7 +5,7 @@
 
 import { getBelief } from '../core/epistemic-engine.js';
 import { openWorldInfoEntryInTT, resolveSidecarMetaForChat } from '../core/worldinfo-bridge.js';
-import { normalizeDecisionsEndpoint, RECOMMENDED_DECISION_MODELS } from '../core/decisions-client.js';
+import { RECOMMENDED_DECISION_MODELS, resolveActualRequestTarget } from '../core/decisions-client.js';
 
 const STYLE_ID = 'veil_tt_styles_v21';
 const DRAWER_ID = 'veil_tt_drawer_card';
@@ -27,6 +27,7 @@ const CHANNEL_PRESETS = {
     official: {
         label: 'Google 官方 API',
         endpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+        apiProtocol: 'auto',
         proxyMode: 'auto',
         model: 'gemini-decision-1',
         criticModel: 'gemini-decision-2',
@@ -36,11 +37,22 @@ const CHANNEL_PRESETS = {
     proxy_gw: {
         label: '自定义 API 接口',
         endpointPlaceholder: 'https://your-api-host/v1 或 https://your-api-host',
+        apiProtocol: 'auto',
         proxyMode: 'auto',
         model: 'gemini-decision-1',
         criticModel: 'gemini-decision-2',
         timeoutMs: 12000,
         criticTimeoutMs: 25000,
+    },
+    openai_compat: {
+        label: 'OpenAI 兼容聊天模型',
+        endpointPlaceholder: 'https://api.openai.com/v1 或任意 OpenAI 兼容地址',
+        apiProtocol: 'openai_chat',
+        proxyMode: 'auto',
+        model: 'gpt-4o-mini',
+        criticModel: '',
+        timeoutMs: 20000,
+        criticTimeoutMs: 28000,
     },
 };
 
@@ -1467,7 +1479,8 @@ export function createVeilUI(controller) {
         const pickerOptions = buildGroupedPickerHtml('');
 
         const hasOriginMismatch = Boolean(state.lastError && state.lastError.includes('绑定'));
-        const resolvedEpPreview = normalizeDecisionsEndpoint(s.endpoint || '');
+        const resolvedTarget = resolveActualRequestTarget(s.endpoint || '', s.model || 'gemini-decision-1', s.apiProtocol || 'auto');
+        const protoTag = resolvedTarget.protocol === 'openai_chat' ? 'OpenAI Chat 结构化判别' : 'Gemini Decisions 零输出';
 
         container.innerHTML = `
             ${
@@ -1481,23 +1494,33 @@ export function createVeilUI(controller) {
 
             <div class="veil-box">
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
-                    <h4 style="margin:0;">接口与决策模型配置</h4>
+                    <h4 style="margin:0;">接口与判别模型配置</h4>
                     <div class="veil-mini-row">
                         <span style="font-size:11.5px;color:#9eb0d8;">快速预设：</span>
                         <button type="button" class="veil-btn" data-preset="official">Google 官方 API</button>
                         <button type="button" class="veil-btn" data-preset="proxy_gw">自定义 API 接口</button>
+                        <button type="button" class="veil-btn" data-preset="openai_compat">OpenAI 兼容模型</button>
                     </div>
                 </div>
 
                 <div class="veil-field">
-                    <label>API 地址（通用 Base URL：支持直接填 <code>https://域名</code>、<code>https://域名/v1</code> 或完整 <code>/v1beta/decisions</code>）</label>
+                    <label>API 地址（支持 <code>https://域名</code>、<code>https://域名/v1</code>、<code>/v1/chat/completions</code> 或 <code>/v1beta/decisions</code>）</label>
                     <div style="display:flex;gap:6px;">
                         <input class="veil-input" id="veil_set_endpoint" value="${escHtml(s.endpoint)}" placeholder="https://generativelanguage.googleapis.com 或 https://your-api-host/v1" />
                         <button type="button" class="veil-btn primary" id="veil_fetch_models_btn" style="white-space:nowrap;">拉取模型</button>
                     </div>
                     <div id="veil_ep_resolved_hint" style="font-size:11px;color:#8fa4cc;margin-top:4px;word-break:break-all;">
-                        ${resolvedEpPreview ? `实际请求地址：${escHtml(resolvedEpPreview)}` : '请输入有效的 http(s) API 地址'}
+                        ${resolvedTarget.endpoint ? `实际主请求 [${protoTag}]：${escHtml(resolvedTarget.endpoint)}` : '请输入有效的 http(s) API 地址'}
                     </div>
+                </div>
+
+                <div class="veil-field">
+                    <label>接口协议模式（无决策模型额度时，可直接用便宜快模型走 OpenAI Chat 兼容模式）</label>
+                    <select class="veil-select" id="veil_set_protocol">
+                        <option value="auto" ${(s.apiProtocol || 'auto') === 'auto' ? 'selected' : ''}>自动识别（含 decision 走 Decisions API，其他聊天模型自动走 OpenAI Chat 兼容）</option>
+                        <option value="decisions" ${s.apiProtocol === 'decisions' ? 'selected' : ''}>强制 Gemini Decisions 协议（0 输出 Token · 自定义别名决策模型选此项）</option>
+                        <option value="openai_chat" ${s.apiProtocol === 'openai_chat' ? 'selected' : ''}>强制 OpenAI Chat 兼容协议（支持任意 Flash-Lite / GPT-4o-mini / DeepSeek / 本地模型）</option>
+                    </select>
                 </div>
 
                 ${
@@ -1599,6 +1622,7 @@ export function createVeilUI(controller) {
             return {
                 patch: {
                     endpoint: container.querySelector('#veil_set_endpoint')?.value?.trim() || '',
+                    apiProtocol: container.querySelector('#veil_set_protocol')?.value || 'auto',
                     model: container.querySelector('#veil_set_model')?.value?.trim() || 'gemini-decision-1',
                     criticModel: container.querySelector('#veil_set_critic_model')?.value?.trim() || '',
                     proxyMode: container.querySelector('#veil_set_proxy')?.value || 'auto',
@@ -1629,12 +1653,17 @@ export function createVeilUI(controller) {
 
         const updateEpHint = () => {
             const raw = container.querySelector('#veil_set_endpoint')?.value?.trim() || '';
+            const curModel = container.querySelector('#veil_set_model')?.value?.trim() || 'gemini-decision-1';
+            const curProto = container.querySelector('#veil_set_protocol')?.value || 'auto';
             const hint = container.querySelector('#veil_ep_resolved_hint');
             if (!hint) return;
-            const norm = normalizeDecisionsEndpoint(raw);
-            hint.textContent = norm ? `实际请求地址：${norm}` : '请输入有效的 http(s) API 地址';
+            const target = resolveActualRequestTarget(raw, curModel, curProto);
+            const tag = target.protocol === 'openai_chat' ? 'OpenAI Chat 结构化判别' : 'Gemini Decisions 零输出';
+            hint.textContent = target.endpoint ? `实际主请求 [${tag}]：${target.endpoint}` : '请输入有效的 http(s) API 地址';
         };
         container.querySelector('#veil_set_endpoint')?.addEventListener('input', updateEpHint);
+        container.querySelector('#veil_set_model')?.addEventListener('input', updateEpHint);
+        container.querySelector('#veil_set_protocol')?.addEventListener('change', updateEpHint);
 
         container.querySelector('#veil_model_filter')?.addEventListener('input', (ev) => {
             const q = ev.target?.value || '';
@@ -1649,6 +1678,7 @@ export function createVeilUI(controller) {
             const v = ev.target?.value;
             if (v) {
                 container.querySelector('#veil_set_model').value = v;
+                updateEpHint();
                 settingsFormDirty = true;
             }
         });
@@ -1679,11 +1709,14 @@ export function createVeilUI(controller) {
                     const savedPatch = { ...patch, _rawKey: newKey || '' };
                     refresh(true);
                     const epEl = document.querySelector('#veil_set_endpoint');
+                    const protoEl = document.querySelector('#veil_set_protocol');
+                    if (protoEl) protoEl.value = savedPatch.apiProtocol || 'auto';
                     if (epEl) {
                         epEl.value = savedPatch.endpoint;
                         const hintEl = document.querySelector('#veil_ep_resolved_hint');
-                        const normEp = normalizeDecisionsEndpoint(savedPatch.endpoint);
-                        if (hintEl) hintEl.textContent = normEp ? `实际请求地址：${normEp}` : '请输入有效的 http(s) API 地址';
+                        const tgt = resolveActualRequestTarget(savedPatch.endpoint, savedPatch.model, savedPatch.apiProtocol || 'auto');
+                        const tag = tgt.protocol === 'openai_chat' ? 'OpenAI Chat 结构化判别' : 'Gemini Decisions 零输出';
+                        if (hintEl) hintEl.textContent = tgt.endpoint ? `实际主请求 [${tag}]：${tgt.endpoint}` : '请输入有效的 http(s) API 地址';
                     }
                     const mEl = document.querySelector('#veil_set_model');
                     if (mEl) mEl.value = savedPatch.model;
@@ -1715,10 +1748,11 @@ export function createVeilUI(controller) {
                 const epInput = container.querySelector('#veil_set_endpoint');
                 if (p.endpoint) epInput.value = p.endpoint;
                 else if (p.endpointPlaceholder) epInput.placeholder = p.endpointPlaceholder;
-                updateEpHint();
+                if (p.apiProtocol) container.querySelector('#veil_set_protocol').value = p.apiProtocol;
                 container.querySelector('#veil_set_proxy').value = p.proxyMode;
                 container.querySelector('#veil_set_model').value = p.model;
                 container.querySelector('#veil_set_critic_model').value = p.criticModel;
+                updateEpHint();
                 container.querySelector('#veil_set_timeout').value = p.timeoutMs;
                 container.querySelector('#veil_set_critic_timeout').value = p.criticTimeoutMs;
                 lastLabOutput = `已填入「${p.label}」推荐参数，核对端点与 Key 后点击“保存配置”。`;
