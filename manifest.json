@@ -6,8 +6,8 @@
     "js": "index.js",
     "css": "",
     "author": "Veil Project",
-    "version": "0.4.0",
+    "version": "0.5.0",
     "homePage": "https://github.com/Hallerim/Veil-TT",
     "generate_interceptor": "veilGenerateInterceptor",
-    "description": "基于 Gemini 决策模型（支持 gemini-decision-1 / gemini-decision-2）的反全知角色认知管理、防读心与世界书防泄密扩展。"
+    "description": "兼容 TauriTavern / 原版 SillyTavern / 咕咕酒馆 (GuGu Universe) 的全自动反全知、防读心与防剧透扩展（基于 Gemini Decisions API，支持 gemini-decision-1 / gemini-decision-2）。"
 }

@@ -8,7 +8,7 @@
  *  - 适配 gemini-decision-1 / gemini-decision-2（及带通道前缀的模型名）。
  */
 
-import { shortHash, getOriginSafe } from './store.js';
+import { detectHostPlatform, shortHash, getOriginSafe } from './store.js';
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
@@ -201,6 +201,15 @@ export function createDecisionsClient(options = {}) {
 
     const keyCooldownUntil = new Map();
     const safetyBlockedUntil = new Map();
+    let proxyUnavailableInSession = false;
+
+    function hostLikelyHasLocalProxy() {
+        const hostWin = options.win ?? globalThis;
+        const platform = detectHostPlatform(hostWin);
+        // TauriTavern 与 咕咕酒馆 (GuGu Universe) 原生提供同源 /proxy/<encodedUrl> 转发；
+        // 原版 SillyTavern 默认没有通用 /proxy/ 路由，优先直连省去一次无意义的 404 探测！
+        return platform === 'tauritavern' || platform === 'gugu';
+    }
     // 按 endpointOrigin + purpose 隔离熔断器（实验室测试绝不污染主聊天健康状态）
     const breakers = new Map();
     let rrCursor = 0;
@@ -293,6 +302,9 @@ export function createDecisionsClient(options = {}) {
 
         if (proxyMode === 'direct') return [directAttempt];
         if (proxyMode === 'proxy') return [proxyAttempt];
+        if (proxyUnavailableInSession || !hostLikelyHasLocalProxy()) {
+            return [directAttempt, proxyAttempt];
+        }
         return [proxyAttempt, directAttempt];
     }
 
@@ -447,6 +459,13 @@ export function createDecisionsClient(options = {}) {
                             data = null;
                         }
 
+                        // 若同源 /proxy/ 被前端 SPA 路由兜底返回了 200 HTML 首页，立刻标记代理不可用并回退到直连！
+                        if (!data && attempt.route === 'tt-proxy' && attempts.length > 1) {
+                            proxyUnavailableInSession = true;
+                            lastErrMsg = '宿主 /proxy/ 返回非 JSON（疑似无此路由），自动回退直连';
+                            continue;
+                        }
+
                         const validated = validateAndNormalizeAnswers(data?.answers, questions);
                         if (!validated.ok) {
                             lastErrType = 'invalid_response';
@@ -512,8 +531,15 @@ export function createDecisionsClient(options = {}) {
                         return { ok: false, errorType: 'safety_blocked', error: '内容触发安全过滤，本轮已自动跳过' };
                     }
 
-                    if (attempt.route === 'tt-proxy' && (res.status === 404 || res.status === 405) && attempts.length > 1) {
-                        lastErrMsg = `TT /proxy/ 不可用 (HTTP ${res.status})，尝试直连回退`;
+                    if (
+                        attempt.route === 'tt-proxy' &&
+                        (res.status === 404 || res.status === 405 || res.status === 501 || res.status === 502) &&
+                        attempts.length > 1
+                    ) {
+                        if (res.status === 404 || res.status === 405 || res.status === 501) {
+                            proxyUnavailableInSession = true;
+                        }
+                        lastErrMsg = `宿主 /proxy/ 不可用 (HTTP ${res.status})，尝试直连回退`;
                         continue;
                     }
 
@@ -538,7 +564,7 @@ export function createDecisionsClient(options = {}) {
                     }
                     lastErrType = 'network_error';
                     lastErrMsg = String(err?.message || err);
-                    if (attempt.route === 'tt-proxy' && attempts.length > 1) {
+                    if (attempts.length > 1 && attempt !== attempts[attempts.length - 1]) {
                         continue;
                     }
                     break;

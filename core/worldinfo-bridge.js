@@ -75,8 +75,10 @@ function getSTFetchHeaders(win = globalThis) {
 }
 
 /**
- * 轻量列出 TauriTavern 所有世界书名称（不拉取大文件正文，毫秒级）
- * 兼容 TT 原生返回的对象数组 [{ file_id, name, extensions }] 与字符串数组
+ * 轻量列出当前宿主所有世界书名称（毫秒级，兼容 TauriTavern / 原版 SillyTavern / 咕咕酒馆）：
+ *  - 原版 SillyTavern：优先读 ctx.worldNames / ctx.world_names / globalThis.world_names，免去白撞 404；
+ *  - TauriTavern & 咕咕酒馆：POST /api/worldinfo/list（支持 [{ file_id, name }] 与 string[]）；
+ *  - 兜底：POST /api/settings/get 提取 world_names。
  */
 export async function listNativeWorldNames(win = globalThis, options = {}) {
     const fetchImpl = options.fetch ?? win?.fetch?.bind(win);
@@ -84,7 +86,25 @@ export async function listNativeWorldNames(win = globalThis, options = {}) {
     const headers = getSTFetchHeaders(win);
 
     let rawList = [];
-    if (typeof fetchImpl === 'function') {
+
+    // 1. 优先尝试宿主上下文自带书单（原版 SillyTavern 零网络开销）
+    if (Array.isArray(ctx?.worldNames) && ctx.worldNames.length > 0) {
+        rawList = ctx.worldNames;
+    } else if (Array.isArray(ctx?.world_names) && ctx.world_names.length > 0) {
+        rawList = ctx.world_names;
+    } else if (Array.isArray(win?.world_names) && win.world_names.length > 0) {
+        rawList = win.world_names;
+    } else if (typeof ctx?.getWorldInfoNames === 'function') {
+        try {
+            const names = await ctx.getWorldInfoNames();
+            if (Array.isArray(names) && names.length > 0) rawList = names;
+        } catch {
+            // fallback below
+        }
+    }
+
+    // 2. TauriTavern / 咕咕酒馆原生接口 POST /api/worldinfo/list
+    if (rawList.length === 0 && typeof fetchImpl === 'function') {
         try {
             const listRes = await fetchImpl('/api/worldinfo/list', { method: 'POST', headers, body: '{}' });
             if (listRes.ok) {
@@ -98,16 +118,17 @@ export async function listNativeWorldNames(win = globalThis, options = {}) {
         }
     }
 
-    if (rawList.length === 0 && typeof ctx?.getWorldInfoNames === 'function') {
+    // 3. 原版 SillyTavern 兜底接口 POST /api/settings/get
+    if (rawList.length === 0 && typeof fetchImpl === 'function') {
         try {
-            const names = await ctx.getWorldInfoNames();
-            if (Array.isArray(names)) rawList = names;
+            const setRes = await fetchImpl('/api/settings/get', { method: 'POST', headers, body: '{}' });
+            if (setRes.ok) {
+                const parsed = await setRes.json();
+                if (Array.isArray(parsed?.world_names)) rawList = parsed.world_names;
+            }
         } catch {
             // ignore
         }
-    }
-    if (rawList.length === 0 && Array.isArray(ctx?.world_names)) {
-        rawList = ctx.world_names;
     }
 
     const names = rawList
@@ -122,7 +143,7 @@ export async function listNativeWorldNames(win = globalThis, options = {}) {
 }
 
 /**
- * 按需加载单本世界书的启用的词条（避免一次性读取 20MB+ 未启用世界书拖慢酒馆）
+ * 按需加载单本世界书词条（三端通用：优先 ctx.loadWorldInfo，再退 POST /api/worldinfo/get）
  */
 export async function loadSingleWorldEntries(worldName, win = globalThis, options = {}) {
     const cleanName = String(worldName || '').trim();
@@ -132,7 +153,14 @@ export async function loadSingleWorldEntries(worldName, win = globalThis, option
     const headers = getSTFetchHeaders(win);
 
     let book = null;
-    if (typeof fetchImpl === 'function') {
+    if (typeof ctx?.loadWorldInfo === 'function') {
+        try {
+            book = await ctx.loadWorldInfo(cleanName);
+        } catch {
+            book = null;
+        }
+    }
+    if (!book && typeof fetchImpl === 'function') {
         try {
             const res = await fetchImpl('/api/worldinfo/get', {
                 method: 'POST',
@@ -140,13 +168,6 @@ export async function loadSingleWorldEntries(worldName, win = globalThis, option
                 body: JSON.stringify({ name: cleanName }),
             });
             if (res.ok) book = await res.json();
-        } catch {
-            // fallback below
-        }
-    }
-    if (!book && typeof ctx?.loadWorldInfo === 'function') {
-        try {
-            book = await ctx.loadWorldInfo(cleanName);
         } catch {
             // ignore
         }

@@ -1,20 +1,27 @@
-# Veil-TT (v0.4.0)
+# Veil-TT (v0.5.0)
 
-面向 **TauriTavern（TT 酒馆）** 的**全自动反全知**防读心、防剧透扩展，基于 Google **Gemini Decisions API**（支持 `gemini-decision-1` 与 `gemini-decision-2`）。
+兼容 **TauriTavern（TT 酒馆）**、**原版 SillyTavern** 与 **咕咕酒馆（GuGu Universe）** 的**全自动反全知**防读心、防剧透扩展，基于 Google **Gemini Decisions API**（支持 `gemini-decision-1` 与 `gemini-decision-2`）。
 
 ## 主要功能
 1. **开箱即自动反全知**：默认开启自动发现，无需手动填表——通过「本地粗召回 + 决策模型语义核验」精准识别真实 NPC（自动过滤书名、招式、动作词与玩家自称），区分本人在场与广播/电话/梦境，长局自动按活跃度淘汰冷门龙套不卡槽位，并随 Swipe / 删除 / 编辑无损回滚。
 2. **防读心与 Swipe 自动纠偏闭环**：AI 回复完成后自动检查越权泄密、偷听玩家内心独白与平行场景串台；抓到严重越权时发出轻量提示，并在你点击刷卡（Swipe）重生成时自动注入脱敏纠偏约束，压制重复穿帮。
-3. **可视化知情权矩阵（支持人工精调）**：自动捕获的人物与秘密均可随时查看、切换认知阶段、单格锁定、删除拉黑或导入导出 JSON 备份，也支持手动录入多级线索剧本。
-4. **原生世界书按需加载与防泄密**：启动快速拉取书单、按需单本加载词条（支持接管 `[原生停用]` 词条），支持按聊天绑定秘密门槛与原生激活泄密审计。
-5. **统一只读语义总线 (`window.VEIL` / `veil`)**：供 EJS 模板与 MVU 脚本读取脱敏后的实时观测结果（`VEIL.knows()`、`VEIL.knowsTruth()`、`VEIL.suspects()`、`VEIL.isCombatActive()`）。
+3. **三端自适应存储与网络路由**：
+   - **TauriTavern**：使用原生扩展存储与 `/proxy/` 通道；
+   - **原版 SillyTavern**：使用原生 IndexedDB 持久化账本与独立凭据仓（不占 `localStorage` 配额），网络默认优先直连，自动对接 `worldNames` / `loadWorldInfo` 与 `WORLD_INFO_ACTIVATED`；
+   - **咕咕酒馆（GuGu Universe）**：使用原生 IndexedDB + 移动端全屏响应式面板 + `/proxy/` 转发与 `registerSlashCommand` / `generate_interceptor` 原生挂载。
+4. **可视化知情权矩阵 & 原生世界书防泄密**：支持手动微调角色知情阶段、单格锁定、JSON 备份导入导出、按需单本加载世界书与原生激活泄密审计。
+5. **统一只读语义总线 (`window.VEIL` / `veil`)**：供 EJS 模板与 MVU 脚本读取脱敏后的实时状态（`VEIL.knows()`、`VEIL.knowsTruth()`、`VEIL.suspects()`、`VEIL.isCombatActive()`）。
 
 ## 安装
-- **推荐（酒馆内一键安装）**：在 TauriTavern 打开 **扩展 → 安装扩展**，直接粘贴以下链接即可完成安装（后续可在「管理扩展」中一键更新）：
+- **TauriTavern / 原版 SillyTavern（酒馆内一键安装，推荐）**：
+  打开酒馆的 **扩展 → 安装扩展**，粘贴仓库链接直接下载安装：
   `https://github.com/Hallerim/Veil-TT`
-- **手动安装**：将仓库解压到 TauriTavern 数据目录下的 `default-user/extensions/Veil-TT/`，确认 `manifest.json` 直接位于 `Veil-TT/` 内后重载 TauriTavern。
+- **咕咕酒馆（GuGu Universe）**：
+  在扩展管理中通过 Git 链接导入 `https://github.com/Hallerim/Veil-TT`，或下载仓库 ZIP 包直接导入安装。
+- **手动安装**：
+  将仓库解压到对应酒馆的第三方扩展目录（如 `extensions/Veil-TT/` 或 `public/scripts/extensions/third-party/Veil-TT/`），确保 `manifest.json` 位于文件夹根目录，重载即可。
 
 ## 快速上手
-1. 在右侧扩展抽屉点击 **打开工作台**（或直接输入 `/veil`），切换到 **接口配置**。
-2. 点击 **Google 官方 API** 或 **自定义 API 接口** 预设，核对端点地址并填入 API Key（独立保存在 TT 安全表，不写入 `localStorage`）。
+1. 在扩展抽屉点击 **打开工作台**（或直接输入 `/veil`），切换到 **接口配置**。
+2. 点击 **Google 官方 API** 或 **自定义 API 接口** 预设，核对端点地址并填入 API Key。
 3. 确认已勾选 **启用 Veil** 与 **全自动反全知**，点击 **保存配置**，直接开始对话即可自动生效。

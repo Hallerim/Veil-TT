@@ -1,14 +1,41 @@
 /**
- * Veil-TT Storage Adapter & Settings Schema (v0.2.1)
+ * Veil-TT Multi-Host Persistence Store & Settings Schema (v0.5.0)
  *
- * 严格遵循 TauriTavern 原生 `window.__TAURITAVERN__.api.extension.store` 对象参数契约：
- *  - tryGetJson({ namespace, table, key }) -> { found: boolean, value?: any }
- *  - getJson({ namespace, table, key })
- *  - setJson({ namespace, table, key, value })
- *  - deleteJson({ namespace, table, key })
+ * 三端自适应持久化层：
+ *  1) TauriTavern：原生 `window.__TAURITAVERN__.api.extension.store`（SQLite KV + 独立 secrets 表）
+ *  2) 原版 SillyTavern / 咕咕酒馆 (GuGu Universe)：浏览器原生 IndexedDB（独立 kv 与 secrets 对象仓库，百兆容量不爆 localStorage 5MB）
+ *  3) 极端受限/测试环境：安全退化到内存态
  */
 
 export const EXTENSION_NAMESPACE = 'veil-tt';
+const IDB_NAME = 'veil_tt_store_v1';
+const IDB_VERSION = 1;
+const IDB_KV_STORE = 'kv';
+const IDB_SECRETS_STORE = 'secrets';
+
+export function detectHostPlatform(win = globalThis) {
+    try {
+        if (win?.__TAURITAVERN__ || win?.__TAURITAVERN_MAIN_READY__) {
+            return 'tauritavern';
+        }
+        if (win?.__dlHostDomCompatInstalled || win?.__dlExtDynamicImport || win?.__dlLogger) {
+            return 'gugu';
+        }
+        if (typeof win?.SillyTavern?.getContext === 'function') {
+            return 'sillytavern';
+        }
+    } catch {
+        // ignore
+    }
+    return 'standalone';
+}
+
+export function getHostPlatformLabel(platform) {
+    if (platform === 'tauritavern') return 'TauriTavern';
+    if (platform === 'gugu') return 'GuGu Universe';
+    if (platform === 'sillytavern') return 'SillyTavern';
+    return 'Standalone';
+}
 
 export const DEFAULT_SETTINGS = {
     enabled: false,
@@ -81,15 +108,96 @@ export function extractTTStore(win = globalThis) {
     return storeApi;
 }
 
+function createIdbDriver(win = globalThis) {
+    const idbFactory = win?.indexedDB;
+    if (!idbFactory || typeof idbFactory.open !== 'function') return null;
+
+    let dbPromise = null;
+    function openDb() {
+        if (dbPromise) return dbPromise;
+        dbPromise = new Promise((resolve, reject) => {
+            try {
+                const req = idbFactory.open(IDB_NAME, IDB_VERSION);
+                req.onupgradeneeded = () => {
+                    const db = req.result;
+                    if (!db.objectStoreNames.contains(IDB_KV_STORE)) {
+                        db.createObjectStore(IDB_KV_STORE);
+                    }
+                    if (!db.objectStoreNames.contains(IDB_SECRETS_STORE)) {
+                        db.createObjectStore(IDB_SECRETS_STORE);
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => {
+                    dbPromise = null;
+                    reject(req.error || new Error('IndexedDB open failed'));
+                };
+            } catch (err) {
+                dbPromise = null;
+                reject(err);
+            }
+        });
+        return dbPromise;
+    }
+
+    async function get(storeName, key) {
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction(storeName, 'readonly');
+            const req = tx.objectStore(storeName).get(key);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error || new Error('IndexedDB get failed'));
+        });
+    }
+
+    async function set(storeName, key, value) {
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction(storeName, 'readwrite');
+            const req = tx.objectStore(storeName).put(value, key);
+            req.onsuccess = () => resolve(true);
+            req.onerror = () => reject(req.error || new Error('IndexedDB put failed'));
+        });
+    }
+
+    async function del(storeName, key) {
+        const db = await openDb();
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction(storeName, 'readwrite');
+            const req = tx.objectStore(storeName).delete(key);
+            req.onsuccess = () => resolve(true);
+            req.onerror = () => reject(req.error || new Error('IndexedDB delete failed'));
+        });
+    }
+
+    return { get, set, del };
+}
+
 export function createVeilStore(options = {}) {
     const win = options.win ?? globalThis;
     const ns = options.namespace || EXTENSION_NAMESPACE;
     const memory = new Map();
     const memorySecrets = new Map();
+    const idb = options.idbDriver ?? createIdbDriver(win);
     let lastStorageError = '';
 
     function getTT() {
         return options.ttStore ?? extractTTStore(win);
+    }
+
+    function syncNonSecretSettingMirror(table, key, value) {
+        if (table !== 'config' || key !== 'settings' || !value || typeof value !== 'object') return;
+        try {
+            const ctx = win?.SillyTavern?.getContext?.();
+            if (!ctx || !ctx.extensionSettings) return;
+            // 严禁把 API Key 写入 extensionSettings（防云同步/配置导出泄露）
+            const safeCopy = { ...value };
+            delete safeCopy.apiKeys;
+            ctx.extensionSettings.veil_tt = safeCopy;
+            ctx.saveSettingsDebounced?.();
+        } catch {
+            // ignore
+        }
     }
 
     function lsKey(table, key) {
@@ -130,12 +238,45 @@ export function createVeilStore(options = {}) {
             }
         }
 
-        // 无 TT Store（纯单测/非 TT 环境回退）
+        // L2: 原版 SillyTavern / 咕咕酒馆使用原生 IndexedDB（百兆级容量，绝不撑爆 localStorage 5MB）
+        const compoundKey = `${ns}:${table}:${key}`;
+        if (idb) {
+            try {
+                const val = await idb.get(IDB_KV_STORE, compoundKey);
+                lastStorageError = '';
+                if (val !== undefined) {
+                    return { status: 'ok', value: val, error: '' };
+                }
+            } catch (err) {
+                const errMsg = `IndexedDB 读取失败 (${table}/${key}): ${err?.message || err}`;
+                lastStorageError = errMsg;
+                return { status: 'error', value: null, error: errMsg };
+            }
+        }
+
+        // L3: 兼容读取旧 localStorage 或 ST extensionSettings（仅对非敏感 settings 生效）
         try {
             const raw = win?.localStorage?.getItem(lsKey(table, key));
-            if (raw != null) return { status: 'ok', value: JSON.parse(raw), error: '' };
+            if (raw != null) {
+                const parsed = JSON.parse(raw);
+                if (idb) {
+                    // 无损迁入 IndexedDB
+                    idb.set(IDB_KV_STORE, compoundKey, parsed).catch(() => {});
+                }
+                return { status: 'ok', value: parsed, error: '' };
+            }
         } catch (err) {
             return { status: 'error', value: null, error: String(err?.message || err) };
+        }
+        if (table === 'config' && key === 'settings') {
+            try {
+                const mirror = win?.SillyTavern?.getContext?.()?.extensionSettings?.veil_tt;
+                if (mirror && typeof mirror === 'object' && Object.keys(mirror).length > 0) {
+                    return { status: 'ok', value: mirror, error: '' };
+                }
+            } catch {
+                // ignore
+            }
         }
         const mKey = `${table}:${key}`;
         if (memory.has(mKey)) return { status: 'ok', value: memory.get(mKey), error: '' };
@@ -164,6 +305,19 @@ export function createVeilStore(options = {}) {
         }
 
         memory.set(`${table}:${key}`, value);
+        syncNonSecretSettingMirror(table, key, value);
+
+        if (idb) {
+            try {
+                await idb.set(IDB_KV_STORE, `${ns}:${table}:${key}`, value);
+                lastStorageError = '';
+                return { ok: true, backend: 'indexeddb' };
+            } catch (err) {
+                lastStorageError = `IndexedDB 写入失败 (${table}/${key}): ${err?.message || err}`;
+                throw new Error(lastStorageError);
+            }
+        }
+
         try {
             win?.localStorage?.setItem(lsKey(table, key), JSON.stringify(value));
             return { ok: true, backend: 'localStorage' };
@@ -196,17 +350,36 @@ export function createVeilStore(options = {}) {
             }
         }
         memory.delete(`${table}:${key}`);
+        if (idb) {
+            try {
+                await idb.del(IDB_KV_STORE, `${ns}:${table}:${key}`);
+                lastStorageError = '';
+            } catch (err) {
+                lastStorageError = `IndexedDB 删除失败 (${table}/${key}): ${err?.message || err}`;
+                return { ok: false, error: lastStorageError, backend: 'indexeddb' };
+            }
+        }
         try {
             win?.localStorage?.removeItem(lsKey(table, key));
         } catch {
             // ignore
         }
-        return { ok: true, backend: 'localStorage' };
+        return { ok: true, backend: idb ? 'indexeddb' : 'localStorage' };
+    }
+
+    function extractSecretString(val) {
+        if (typeof val === 'string') return val;
+        if (typeof val?.secret === 'string') return val.secret;
+        if (typeof val?.value === 'string') return val.value;
+        if (typeof val?.apiKeys === 'string') return val.apiKeys;
+        return '';
     }
 
     /**
-     * 独立凭据读写：绝不写入 localStorage！
-     * 仅存入 TT Store 专属 secrets 表，无 TT Store 时仅保留在当前会话内存。
+     * 独立凭据读写：绝不写入 localStorage 或 extensionSettings！
+     *  - TT 宿主：存入 TT Store 专属 secrets 表；
+     *  - 原版 ST / 咕咕酒馆：存入原生 IndexedDB 独立 secrets 仓库（刷新/重启不丢 Key，且不混入公开配置）；
+     *  - 极端无存储环境：仅保留在当前会话内存。
      */
     async function getSecret(key) {
         const ttStore = getTT();
@@ -216,20 +389,21 @@ export function createVeilStore(options = {}) {
                 throw new Error(res.error);
             }
             if (res.status === 'not_found') return '';
-            const val = res.value;
-            // 兼容 v0.2.0 ({ value: ... }) 与 v0.2.1 ({ secret: ... }) 及纯字符串格式
-            const extracted =
-                typeof val === 'string'
-                    ? val
-                    : typeof val?.secret === 'string'
-                      ? val.secret
-                      : typeof val?.value === 'string'
-                        ? val.value
-                        : typeof val?.apiKeys === 'string'
-                          ? val.apiKeys
-                          : '';
+            const extracted = extractSecretString(res.value);
             memorySecrets.set(key, extracted);
             return extracted;
+        }
+        if (idb) {
+            try {
+                const raw = await idb.get(IDB_SECRETS_STORE, `${ns}:secrets:${key}`);
+                lastStorageError = '';
+                const extracted = extractSecretString(raw);
+                memorySecrets.set(key, extracted);
+                return extracted;
+            } catch (err) {
+                lastStorageError = `凭据读取失败: ${err?.message || err}`;
+                throw new Error(lastStorageError);
+            }
         }
         return memorySecrets.get(key) || '';
     }
@@ -253,6 +427,16 @@ export function createVeilStore(options = {}) {
                 throw new Error(lastStorageError);
             }
         }
+        if (idb) {
+            try {
+                await idb.set(IDB_SECRETS_STORE, `${ns}:secrets:${key}`, { secret: clean, updatedAt: Date.now() });
+                lastStorageError = '';
+                return { ok: true, backend: 'idb-secrets', persisted: true };
+            } catch (err) {
+                lastStorageError = `凭据写入失败: ${err?.message || err}`;
+                throw new Error(lastStorageError);
+            }
+        }
         return { ok: true, backend: 'session-memory-only', persisted: false };
     }
 
@@ -264,23 +448,35 @@ export function createVeilStore(options = {}) {
                 return { ok: false, error: delRes.error || '清除凭据失败' };
             }
             const checkRes = await getJsonDetailed('secrets', key);
-            if (checkRes.status === 'ok') {
-                const v = checkRes.value;
-                const stillThere = Boolean(
-                    (typeof v === 'string' && v.trim()) ||
-                        (v && typeof v === 'object' && (v.secret || v.value || v.apiKeys)),
-                );
-                if (stillThere) {
-                    return { ok: false, error: '存储后端未成功删除凭据，请重试' };
+            if (checkRes.status === 'ok' && extractSecretString(checkRes.value).trim()) {
+                return { ok: false, error: '存储后端未成功删除凭据，请重试' };
+            }
+        } else if (idb) {
+            try {
+                await idb.del(IDB_SECRETS_STORE, `${ns}:secrets:${key}`);
+                const check = await idb.get(IDB_SECRETS_STORE, `${ns}:secrets:${key}`);
+                if (extractSecretString(check).trim()) {
+                    return { ok: false, error: 'IndexedDB 未成功删除凭据，请重试' };
                 }
+            } catch (err) {
+                return { ok: false, error: `清除凭据失败: ${err?.message || err}` };
             }
         }
         memorySecrets.delete(key);
         return { ok: true };
     }
 
+    function getStorageBackend() {
+        if (getTT()) return 'tt-store';
+        if (idb) return 'indexeddb';
+        if (win?.localStorage) return 'localStorage';
+        return 'memory';
+    }
+
     return {
         isUsingTTStore: () => Boolean(getTT()),
+        getStorageBackend,
+        getHostPlatform: () => detectHostPlatform(win),
         getLastStorageError: () => lastStorageError,
         getJsonDetailed,
         getJson,

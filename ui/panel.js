@@ -275,6 +275,46 @@ function injectStyles() {
         }
         .veil-alert-item.warn { background: rgba(243, 156, 18, 0.14); border-color: rgba(243, 156, 18, 0.38); }
         .veil-alert-item.ok { background: rgba(46, 204, 113, 0.13); border-color: rgba(46, 204, 113, 0.32); }
+        @media (max-width: 720px) {
+            #${MODAL_ID} {
+                padding: env(safe-area-inset-top, 0px) 0 env(safe-area-inset-bottom, 0px) 0;
+                align-items: stretch;
+            }
+            #${MODAL_ID} .veil-dialog {
+                width: 100vw;
+                max-width: 100vw;
+                height: 100dvh;
+                max-height: 100dvh;
+                border-radius: 0;
+                border: none;
+            }
+            #${MODAL_ID} .veil-tabs {
+                overflow-x: auto;
+                -webkit-overflow-scrolling: touch;
+                flex-wrap: nowrap;
+                padding: 8px 10px 0;
+            }
+            #${MODAL_ID} .veil-tab {
+                white-space: nowrap;
+                flex: 0 0 auto;
+                padding: 8px 12px;
+            }
+            #${MODAL_ID} .veil-body {
+                padding: 12px;
+                -webkit-overflow-scrolling: touch;
+            }
+            #${MODAL_ID} .veil-grid-2 {
+                grid-template-columns: 1fr;
+            }
+            #${MODAL_ID} .veil-btn {
+                min-height: 36px;
+                padding: 7px 12px;
+            }
+            #${MODAL_ID} .veil-table-wrap {
+                overflow-x: auto;
+                -webkit-overflow-scrolling: touch;
+            }
+        }
     `;
     document.head.appendChild(style);
 }
@@ -302,19 +342,48 @@ export function createVeilUI(controller) {
         refresh();
     }
 
-    function mountDrawer() {
-        const container =
+    let drawerMountObserver = null;
+
+    function findPreferredDrawerContainer() {
+        return (
             document.getElementById('extensions_settings2') ||
             document.getElementById('extensions_settings') ||
-            document.body;
+            null
+        );
+    }
+
+    function mountDrawer() {
+        const preferred = findPreferredDrawerContainer();
+        const container = preferred || document.body;
 
         let el = document.getElementById(DRAWER_ID);
         if (!el) {
             el = document.createElement('div');
             el.id = DRAWER_ID;
             container.prepend(el);
+        } else if (preferred && el.parentElement !== preferred) {
+            preferred.prepend(el);
         }
         drawerEl = el;
+
+        // 兼容原版 SillyTavern / 咕咕酒馆异步渲染扩展抽屉：若初次挂载时尚未就绪，待容器出现后自动迁入
+        if (!preferred && !drawerMountObserver && typeof MutationObserver === 'function' && document.body) {
+            drawerMountObserver = new MutationObserver(() => {
+                const target = findPreferredDrawerContainer();
+                if (target && drawerEl) {
+                    target.prepend(drawerEl);
+                    drawerMountObserver.disconnect();
+                    drawerMountObserver = null;
+                }
+            });
+            drawerMountObserver.observe(document.body, { childList: true, subtree: true });
+            setTimeout(() => {
+                if (drawerMountObserver) {
+                    drawerMountObserver.disconnect();
+                    drawerMountObserver = null;
+                }
+            }, 15000);
+        }
     }
 
     function mountModal() {
@@ -421,7 +490,7 @@ export function createVeilUI(controller) {
                 </div>
             </div>
             <div style="font-size:12px;color:#a9b8db;margin-bottom:8px;line-height:1.5;">
-                人物 ${state.ledger?.characters?.length || 0} · 秘密 ${state.ledger?.facts?.length || 0} · 延迟 ${m.lastLatencyMs || 0}ms
+                人物 ${state.ledger?.characters?.length || 0} · 秘密 ${state.ledger?.facts?.length || 0} · 延迟 ${m.lastLatencyMs || 0}ms · ${escHtml(state.hostPlatformLabel || 'Host')}
             </div>
             <div class="veil-mini-row">
                 <button type="button" class="veil-btn primary" id="veil_open_wb">打开工作台</button>
@@ -1136,10 +1205,10 @@ export function createVeilUI(controller) {
 
                 <div class="veil-grid-2">
                     <div class="veil-field">
-                        <label>网络代理模式</label>
+                        <label>网络请求模式（当前宿主：${escHtml(state.hostPlatformLabel || 'Host')} · 存储：${escHtml(state.storageBackend || 'auto')}）</label>
                         <select class="veil-select" id="veil_set_proxy">
-                            <option value="auto" ${s.proxyMode === 'auto' ? 'selected' : ''}>自动（优先 TT 代理，失败回退直连）</option>
-                            <option value="proxy" ${s.proxyMode === 'proxy' ? 'selected' : ''}>始终走 TT 代理</option>
+                            <option value="auto" ${s.proxyMode === 'auto' ? 'selected' : ''}>自动（按宿主环境智能选择直连或宿主代理）</option>
+                            <option value="proxy" ${s.proxyMode === 'proxy' ? 'selected' : ''}>优先走宿主代理 (/proxy/)</option>
                             <option value="direct" ${s.proxyMode === 'direct' ? 'selected' : ''}>仅浏览器直连</option>
                         </select>
                     </div>

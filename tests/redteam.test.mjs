@@ -1827,3 +1827,148 @@ test('v0.4.0-1: 两阶段语义实体门禁 + 长局安全 LRU 换位 + Critic L
     const afterPrompt = [...prompts].reverse().find((p) => p.k === 'veil_epistemic_projection')?.text || '';
     assert.equal(afterPrompt.includes('<SWIPE_CORRECTION_GUARD>'), false);
 });
+
+test('v0.5.0-1: 三端全兼容（TauriTavern / 原版 SillyTavern / 咕咕酒馆）——宿主识别 + IndexedDB 独立凭据仓 + 原版 ST 直连优先与 SPA HTML 回退 + 原版 ST 世界书对接', async () => {
+    const { detectHostPlatform } = await import('../core/store.js');
+    const { listNativeWorldNames, loadSingleWorldEntries } = await import('../core/worldinfo-bridge.js');
+
+    // 1. 三端宿主自动识别
+    assert.equal(detectHostPlatform({ __TAURITAVERN__: {} }), 'tauritavern');
+    assert.equal(detectHostPlatform({ __dlHostDomCompatInstalled: true, SillyTavern: { getContext: () => ({}) } }), 'gugu');
+    assert.equal(detectHostPlatform({ SillyTavern: { getContext: () => ({}) } }), 'sillytavern');
+    assert.equal(detectHostPlatform({}), 'standalone');
+
+    // 2. 原版 ST / 咕咕酒馆 IndexedDB 持久化：非敏感设置镜像到 extensionSettings，API Key 独立存 secrets 仓绝不落 localStorage / extensionSettings
+    const idbTables = { kv: new Map(), secrets: new Map() };
+    const mockIdbDriver = {
+        async get(storeName, k) {
+            return idbTables[storeName].has(k) ? structuredClone(idbTables[storeName].get(k)) : undefined;
+        },
+        async set(storeName, k, v) {
+            idbTables[storeName].set(k, structuredClone(v));
+        },
+        async del(storeName, k) {
+            idbTables[storeName].delete(k);
+        },
+    };
+    const fakeExtSettings = {};
+    let savedDebounced = 0;
+    const lsWritten = new Map();
+    const fakeSTWin = {
+        SillyTavern: {
+            getContext: () => ({
+                extensionSettings: fakeExtSettings,
+                saveSettingsDebounced: () => {
+                    savedDebounced += 1;
+                },
+            }),
+        },
+        localStorage: {
+            getItem: (k) => (lsWritten.has(k) ? lsWritten.get(k) : null),
+            setItem: (k, v) => lsWritten.set(k, v),
+            removeItem: (k) => lsWritten.delete(k),
+        },
+    };
+
+    const stStore = createVeilStore({ win: fakeSTWin, idbDriver: mockIdbDriver });
+    assert.equal(stStore.getHostPlatform(), 'sillytavern');
+    assert.equal(stStore.getStorageBackend(), 'indexeddb');
+
+    await stStore.setJson('config', 'settings', { enabled: true, endpoint: 'https://api.example/v1beta/decisions', apiKeys: 'SHOULD_STRIP' });
+    assert.equal(savedDebounced, 1);
+    assert.equal(fakeExtSettings.veil_tt.enabled, true);
+    assert.equal('apiKeys' in fakeExtSettings.veil_tt, false);
+
+    const secSave = await stStore.setSecret('api_keys', 'fake-st-secret-key');
+    assert.equal(secSave.persisted, true);
+    assert.equal(secSave.backend, 'idb-secrets');
+    assert.equal(lsWritten.size, 0);
+    assert.equal(await stStore.getSecret('api_keys'), 'fake-st-secret-key');
+    const secClear = await stStore.clearSecret('api_keys');
+    assert.equal(secClear.ok, true);
+    assert.equal(await stStore.getSecret('api_keys'), '');
+
+    // 3a. 原版 SillyTavern auto 模式优先直连（绝不白撞 /proxy/ 404！）
+    const stUrls = [];
+    const stClient = createDecisionsClient({
+        win: fakeSTWin,
+        fetch: async (url) => {
+            stUrls.push(String(url));
+            return new Response(JSON.stringify({ answers: { q1: { noul: 0.9, confidence: 0.9 } } }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        },
+    });
+    const stRes = await stClient.decide({
+        input: 'hello',
+        questions: { q1: { type: 'noul', instructions: 't' } },
+        settings: { endpoint: 'https://generativelanguage.googleapis.com/v1beta/decisions', model: 'gemini-decision-1', proxyMode: 'auto' },
+        apiKeysOverride: 'k_st',
+    });
+    assert.equal(stRes.ok, true);
+    assert.equal(stRes.route, 'direct');
+    assert.equal(stUrls.length, 1);
+    assert.equal(stUrls[0].startsWith('https://generativelanguage.googleapis.com/'), true);
+
+    // 3b. 咕咕酒馆 auto 模式优先 /proxy/，且若 /proxy/ 遭遇 SPA 200 HTML 自动回退直连！
+    const guguUrls = [];
+    const guguClient = createDecisionsClient({
+        win: { __dlHostDomCompatInstalled: true, SillyTavern: { getContext: () => ({}) } },
+        fetch: async (url) => {
+            guguUrls.push(String(url));
+            if (String(url).startsWith('/proxy/')) {
+                return new Response('<!doctype html><html><body>SPA Fallback</body></html>', {
+                    status: 200,
+                    headers: { 'Content-Type': 'text/html' },
+                });
+            }
+            return new Response(JSON.stringify({ answers: { q1: { noul: 0.85, confidence: 0.85 } } }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            });
+        },
+    });
+    const guguRes = await guguClient.decide({
+        input: 'hello',
+        questions: { q1: { type: 'noul', instructions: 't' } },
+        settings: { endpoint: 'https://api.example/v1beta/decisions', model: 'gemini-decision-1', proxyMode: 'auto' },
+        apiKeysOverride: 'k_gugu',
+    });
+    assert.equal(guguRes.ok, true);
+    assert.equal(guguRes.route, 'direct');
+    assert.equal(guguUrls[0].startsWith('/proxy/'), true);
+    assert.equal(guguUrls[1], 'https://api.example/v1beta/decisions');
+
+    // 4. 原版 SillyTavern 世界书发现（优先 ctx.worldNames + ctx.loadWorldInfo，不撞 404！）
+    let fetchedAnyApi = false;
+    const stWiWin = {
+        SillyTavern: {
+            getContext: () => ({
+                worldNames: ['宫廷秘闻', '北方边境'],
+                loadWorldInfo: async (name) =>
+                    name === '宫廷秘闻'
+                        ? { entries: { 0: { uid: 0, comment: '毒酒内幕', content: '公爵下毒', key: ['毒酒'], disable: false } } }
+                        : null,
+            }),
+        },
+    };
+    const wiNames = await listNativeWorldNames(stWiWin, {
+        fetch: async () => {
+            fetchedAnyApi = true;
+            return new Response('Not Found', { status: 404 });
+        },
+    });
+    assert.deepEqual(wiNames, ['宫廷秘闻', '北方边境']);
+    assert.equal(fetchedAnyApi, false);
+
+    const wiEntries = await loadSingleWorldEntries('宫廷秘闻', stWiWin, {
+        fetch: async () => {
+            fetchedAnyApi = true;
+            return new Response('Not Found', { status: 404 });
+        },
+    });
+    assert.equal(wiEntries.length, 1);
+    assert.equal(wiEntries[0].comment, '毒酒内幕');
+    assert.equal(fetchedAnyApi, false);
+});

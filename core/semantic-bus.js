@@ -39,7 +39,7 @@ function createEmptySceneSnapshot() {
 
 export function createSemanticBus(win = globalThis) {
     let snapshot = {
-        version: '0.4.0',
+        version: '0.5.0',
         updatedAt: 0,
         chatId: '',
         scene: createEmptySceneSnapshot(),
@@ -197,7 +197,7 @@ export function createSemanticBus(win = globalThis) {
      */
     function resetForChat(chatId = '', ledger = null) {
         snapshot = {
-            version: '0.4.0',
+            version: '0.5.0',
             updatedAt: Date.now(),
             chatId: String(chatId || ''),
             scene: createEmptySceneSnapshot(),

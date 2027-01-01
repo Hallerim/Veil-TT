@@ -14,7 +14,7 @@
  *  - 适配 gemini-decision-1 / gemini-decision-2 快慢双模型分工。
  */
 
-import { DEFAULT_SETTINGS, getOriginSafe, sanitizeStoreKey } from './store.js';
+import { DEFAULT_SETTINGS, getHostPlatformLabel, getOriginSafe, sanitizeStoreKey } from './store.js';
 import { buildDecisionContext, cleanMessageText, extractMvuSnapshot, extractNarrativeChannels, segmentEvents } from './context-framer.js';
 import { buildCoreSceneProbes, computeRequestFingerprint, summarizeCoreSceneAnswers } from './probe-engine.js';
 import {
@@ -1335,6 +1335,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 wiSidecarMap,
                 lastError: lastError || getActiveOriginKeyWarning() || store.getLastStorageError(),
                 usingTTStore,
+                hostPlatform: store.getHostPlatform ? store.getHostPlatform() : 'standalone',
+                hostPlatformLabel: getHostPlatformLabel(store.getHostPlatform ? store.getHostPlatform() : 'standalone'),
+                storageBackend: store.getStorageBackend ? store.getStorageBackend() : usingTTStore ? 'tt-store' : 'memory',
                 metrics: client.getMetrics(),
             };
         },

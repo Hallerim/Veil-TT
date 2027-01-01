@@ -1,8 +1,9 @@
 /**
- * Veil-TT · TauriTavern 反全知认知与语义引擎入口 (v0.2.1)
+ * Veil-TT · 通用反全知认知与防泄密引擎入口 (v0.5.0)
+ * 兼容：TauriTavern / 原版 SillyTavern / 咕咕酒馆 (GuGu Universe)
  */
 
-import { createVeilStore } from './core/store.js';
+import { createVeilStore, detectHostPlatform } from './core/store.js';
 import { createDecisionsClient } from './core/decisions-client.js';
 import { createSemanticBus } from './core/semantic-bus.js';
 import { createVeilRuntime } from './core/runtime.js';
@@ -90,14 +91,20 @@ function setHostExtensionPrompt(key, text, depth = 1) {
     }
 }
 
+let emittingOwnWorldInfo = false;
+
 async function emitHostWorldInfoExtra(entries) {
     const ctx = getSTContext();
-    if (!ctx?.eventSource?.emit || !ctx?.eventTypes?.WORLD_INFO_ACTIVATED) return false;
+    const et = ctx?.eventTypes || ctx?.event_types;
+    if (!ctx?.eventSource?.emit || !et?.WORLD_INFO_ACTIVATED) return false;
+    emittingOwnWorldInfo = true;
     try {
-        await ctx.eventSource.emit(ctx.eventTypes.WORLD_INFO_ACTIVATED, entries);
+        await ctx.eventSource.emit(et.WORLD_INFO_ACTIVATED, entries);
         return true;
     } catch {
         return false;
+    } finally {
+        emittingOwnWorldInfo = false;
     }
 }
 
@@ -136,13 +143,15 @@ const runtime = createVeilRuntime({
 
 ui = createVeilUI(runtime.controller);
 
-globalThis.veilGenerateInterceptor = async function veilGenerateInterceptor(chat, _contextSize, _abort, type) {
+export async function veilGenerateInterceptor(chat, _contextSize, _abort, type) {
     // 跳过静默生成（如总结、标题、后台变量生成）与空跑，避免干扰其他插件或浪费请求
     if (type === 'quiet' || type === 'dryRun' || type === 'impersonate') {
         return;
     }
     await runtime.handlePreGeneration(chat);
-};
+}
+
+globalThis.veilGenerateInterceptor = veilGenerateInterceptor;
 
 // 统一生命周期注册与清理 (P2-03)
 let initialized = false;
@@ -186,6 +195,10 @@ async function bindTTWorldInfoAudit() {
 }
 
 function registerSlashCommand() {
+    const openCallback = () => {
+        ui.openModal();
+        return '已打开 Veil 工作台。';
+    };
     try {
         const ctx = getSTContext();
         const SlashCommandParser = ctx?.SlashCommandParser;
@@ -194,20 +207,30 @@ function registerSlashCommand() {
             SlashCommandParser.addCommandObject(
                 SlashCommand.fromProps({
                     name: 'veil',
-                    callback: () => {
-                        ui.openModal();
-                        return '已打开 Veil 工作台。';
-                    },
+                    callback: openCallback,
                     helpString: '打开 Veil 认知边界与叙事审计工作台',
                 }),
             );
+            return;
+        }
+        // 兼容咕咕酒馆 (GuGu Universe) 与旧版 SillyTavern 的 registerSlashCommand API
+        if (typeof ctx?.registerSlashCommand === 'function') {
+            ctx.registerSlashCommand('veil', openCallback, [], '打开 Veil 认知边界与叙事审计工作台', true, true);
+            return;
+        }
+        if (typeof globalThis.registerSlashCommand === 'function') {
+            globalThis.registerSlashCommand('veil', openCallback, [], '打开 Veil 认知边界与叙事审计工作台', true, true);
         }
     } catch {
         // ignore
     }
 }
 
-async function waitForTTHostReady(maxWaitMs = 4000) {
+async function waitForHostReady(maxWaitMs = 4000) {
+    const platform = detectHostPlatform(globalThis);
+    // 仅在 TauriTavern 宿主等待原生 Store API 就绪；原版 SillyTavern 与咕咕酒馆 0ms 立即就绪！
+    if (platform !== 'tauritavern') return;
+
     try {
         const ready = window.__TAURITAVERN__?.ready ?? window.__TAURITAVERN_MAIN_READY__;
         if (ready && typeof ready.then === 'function') {
@@ -226,8 +249,7 @@ async function initOnce() {
     if (initialized) return;
     initialized = true;
 
-    // 必须先等待 TauriTavern 宿主 Store API 就绪，再加载配置与凭据！
-    await waitForTTHostReady(4000);
+    await waitForHostReady(4000);
     await runtime.loadSettingsAndSecrets();
     ui.mount();
     await runtime.loadLedgerForChat(getActiveChatId());
@@ -237,7 +259,7 @@ async function initOnce() {
 
     const ctx = getSTContext();
     const es = ctx?.eventSource;
-    const et = ctx?.eventTypes;
+    const et = ctx?.eventTypes || ctx?.event_types;
 
     if (es && et) {
         if (et.CHAT_CHANGED) {
@@ -252,6 +274,15 @@ async function initOnce() {
                     runtime.handleHistoryStructureChanged();
                 });
             }
+        }
+        if (et.WORLD_INFO_ACTIVATED) {
+            // 原版 SillyTavern 与咕咕酒馆的原生世界书激活泄密审计入口（跳过 Veil 自身发出的批次防自回环）
+            registerEvent(es, et.WORLD_INFO_ACTIVATED, (entries) => {
+                if (emittingOwnWorldInfo) return;
+                if (Array.isArray(entries) && entries.length > 0) {
+                    runtime.handleNativeWorldInfoBatch(entries);
+                }
+            });
         }
         if (et.MESSAGE_RECEIVED) {
             registerEvent(es, et.MESSAGE_RECEIVED, () => {
@@ -274,7 +305,7 @@ async function initOnce() {
     }
 
     ui.refresh();
-    console.info('[Veil-TT] Initialized successfully (v0.4.0).');
+    console.info(`[Veil-TT] Initialized successfully (v0.5.0, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
 }
 
 function disposeVeil() {
@@ -299,8 +330,9 @@ globalThis.__VEIL_DISPOSE__ = disposeVeil;
 if (typeof globalThis.jQuery === 'function') {
     globalThis.jQuery(() => {
         const ctx = getSTContext();
-        if (ctx?.eventSource && ctx?.eventTypes?.APP_READY) {
-            ctx.eventSource.on(ctx.eventTypes.APP_READY, () => initOnce());
+        const et = ctx?.eventTypes || ctx?.event_types;
+        if (ctx?.eventSource && et?.APP_READY) {
+            ctx.eventSource.on(et.APP_READY, () => initOnce());
         }
         setTimeout(() => initOnce(), 600);
     });
