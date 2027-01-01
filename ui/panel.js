@@ -717,11 +717,20 @@ export function createVeilUI(controller) {
             .map(
                 (c) => `
                 <th>
-                    <div>${escHtml(c.name)}${c.autoDiscovered ? ' <span style="font-size:10px;color:#8ec5ff;">自动</span>' : ''}</div>
-                    <div style="margin-top:4px;display:flex;gap:4px;align-items:center;">
+                    <div>
+                        ${escHtml(c.name)}
+                        ${c.discoveredByMvu ? ' <span style="font-size:10px;color:#7ee0a8;">MVU</span>' : c.autoDiscovered ? ' <span style="font-size:10px;color:#8ec5ff;">自动</span>' : ''}
+                    </div>
+                    ${
+                        Array.isArray(c.aliases) && c.aliases.length > 0
+                            ? `<div style="font-size:10.5px;color:#8f9fc2;font-weight:400;margin-top:2px;">外号：${escHtml(c.aliases.slice(0, 4).join('、'))}</div>`
+                            : ''
+                    }
+                    <div style="margin-top:4px;display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
                         <button type="button" class="veil-btn" style="padding:2px 6px;font-size:11px;" data-toggle-pres="${escHtml(c.id)}" ${readOnly ? 'disabled' : ''}>
                             ${c.present ? '在场' : '离场'}
                         </button>
+                        <button type="button" class="veil-btn" style="padding:2px 6px;font-size:11px;" data-edit-alias="${escHtml(c.id)}" title="设置该角色的外号/别名（逗号分隔）" ${readOnly ? 'disabled' : ''}>外号</button>
                         <button type="button" class="veil-btn danger" style="padding:2px 5px;font-size:11px;" data-del-char="${escHtml(c.id)}" ${readOnly ? 'disabled' : ''}>×</button>
                     </div>
                 </th>`,
@@ -922,6 +931,19 @@ export function createVeilUI(controller) {
         container.querySelectorAll('[data-toggle-pres]').forEach((btn) => {
             btn.addEventListener('click', async () => {
                 await controller.togglePresence(btn.dataset.togglePres);
+                refresh(true);
+            });
+        });
+
+        container.querySelectorAll('[data-edit-alias]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const cid = btn.dataset.editAlias;
+                const ch = (ledger?.characters || []).find((c) => c.id === cid);
+                if (!ch) return;
+                const currentStr = (ch.aliases || []).join('、');
+                const input = prompt(`设置「${ch.name}」的外号/别名（多个用逗号或顿号分隔）：`, currentStr);
+                if (input === null) return;
+                await controller.updateCharacterAliases?.(cid, input);
                 refresh(true);
             });
         });

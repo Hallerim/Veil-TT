@@ -2088,3 +2088,125 @@ test('v0.6.1-1: 多世界书与 MOD 书联动——自动同时加载主书 + �
     assert.equal(res.loadedWorlds.includes('无关大书Z'), false);
     assert.equal(res.entries.length, 4);
 });
+
+test('v0.7.0-1: 48 人大账本热路径动态聚焦 + MVU 外号/表层姓名/伪装马甲提取 + 外号分身自动无损合并', async () => {
+    const { extractMvuCharacterDirectory } = await import('../core/context-framer.js');
+    const { selectActiveProbeCharacters, buildEpistemicUpdateProbes } = await import('../core/epistemic-engine.js');
+
+    // 1. 真实风格 MVU 外号/表层姓名/伪装马甲/复姓简称全提取
+    const fakeMvuWin = {
+        SillyTavern: {
+            getContext: () => ({
+                chatMetadata: {
+                    variables: {
+                        stat_data: {
+                            时空: { 地点: '学院大厅' },
+                            人物: {
+                                陈墨瞳: { 姓名: '陈墨瞳', 表层姓名: '诺诺', 称呼: '红发巫女', 在场: true, 位置: '学院大厅' },
+                                古月方源: { 姓名: '古月方源', 称呼: '大爱仙尊', 当前伪装: { 姓名: '柳贯一' }, 在场: false, 位置: '南疆' },
+                                芬格尔·冯·弗林斯: { 姓名: '芬格尔·冯·弗林斯', 表层姓名: '芬格尔', 在场: false, 位置: '宿舍' },
+                            },
+                        },
+                    },
+                },
+            }),
+        },
+    };
+    const dir = extractMvuCharacterDirectory(fakeMvuWin, []);
+    const chen = dir.characters.find((c) => c.name === '陈墨瞳');
+    const fy = dir.characters.find((c) => c.name === '古月方源');
+    const fg = dir.characters.find((c) => c.name === '芬格尔·冯·弗林斯');
+    assert.equal(chen.aliases.includes('诺诺'), true);
+    assert.equal(chen.aliases.includes('红发巫女'), true);
+    assert.equal(fy.aliases.includes('大爱仙尊'), true);
+    assert.equal(fy.aliases.includes('柳贯一'), true);
+    assert.equal(fy.aliases.includes('方源'), true);
+    assert.equal(fg.aliases.includes('芬格尔'), true);
+
+    // 2. 30 人大账本热路径动态聚焦：只对在场 + 正文提及（含外号命中）发探针，其余休眠角色 0 题数开销！
+    const bigLedger = createEmptyBranchLedger('big_roster_30');
+    for (let i = 0; i < 30; i++) {
+        bigLedger.characters.push({
+            id: `c_${i}`,
+            name: i === 25 ? '陈墨瞳' : `远方路人${i}`,
+            aliases: i === 25 ? ['诺诺'] : [],
+            isPlayer: false,
+            present: i === 0 || i === 1,
+            initialPresent: i === 0 || i === 1,
+            autoDiscovered: true,
+            presenceVerified: true,
+            lastActiveTurn: i,
+        });
+    }
+    const focused = selectActiveProbeCharacters(bigLedger.characters, {
+        latestText: '走廊尽头忽然响起一声轻笑，诺诺推开门走了进来。',
+    });
+    const focusedNames = focused.map((c) => c.name);
+    assert.equal(focused.length, 3);
+    assert.equal(focusedNames.includes('远方路人0'), true);
+    assert.equal(focusedNames.includes('远方路人1'), true);
+    assert.equal(focusedNames.includes('陈墨瞳'), true);
+
+    const probes = buildEpistemicUpdateProbes(bigLedger, {
+        latestText: '走廊尽头忽然响起一声轻笑，诺诺推开门走了进来。',
+    });
+    assert.equal(Object.keys(probes.questions).length, 3);
+    const chenQ = Object.values(probes.questions).find((q) => q.instructions.includes('陈墨瞳'));
+    assert.equal(chenQ.instructions.includes('诺诺'), true);
+
+    // 3. 运行时外号分身自动合并：账本里已有“诺诺”和“陈墨瞳”，MVU 确认同人后自动合并且保留“诺诺”的秘密认知！
+    const ttStore = createMockTTStore();
+    const chat = [{ is_user: true, name: 'Player', mes: '诺诺在大厅里坐着。', swipe_id: 0 }];
+    const rt = createVeilRuntime({
+        store: createVeilStore({ win: {}, ttStore }),
+        client: createDecisionsClient({
+            fetch: async (_url, init) => {
+                const body = JSON.parse(init.body);
+                const answers = {};
+                for (const [qId, spec] of Object.entries(body.questions || {})) {
+                    if (qId === 'sc_reality') answers[qId] = { choice: 'main_reality', probabilities: { main_reality: 0.96, flashback: 0.04 }, confidence: 0.96 };
+                    else if (qId.startsWith('ep_pres_')) answers[qId] = { noul: 0.95, confidence: 0.95 };
+                    else if (qId.endsWith('_now_real')) answers[qId] = { noul: 0.95, confidence: 0.95 };
+                    else if (qId.endsWith('_nonreal_chk')) answers[qId] = { noul: 0.05, confidence: 0.95 };
+                    else if (spec.type === 'choice') answers[qId] = { choice: Object.keys(spec.criteria)[0], confidence: 0.9 };
+                    else if (spec.type === 'score') answers[qId] = { score: 1, probabilities: [0.1, 0.8, 0.1, 0, 0], confidence: 0.9 };
+                    else answers[qId] = { noul: 0.1, confidence: 0.9 };
+                }
+                return new Response(JSON.stringify({ answers }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            },
+        }),
+        bus: createSemanticBus({}),
+        host: {
+            getChatId: () => 'chat_alias_merge',
+            getChatArray: () => chat,
+            extractMvuCharacterDirectory: () => dir,
+            setExtensionPrompt: () => {},
+            loadWorldInfoEntries: async () => ({ available: false, entries: [], worlds: [] }),
+        },
+    });
+    await rt.controller.updateSettings(
+        { enabled: true, enableAutoDiscovery: true, endpoint: 'https://gw.test/v1beta/decisions', proxyMode: 'direct' },
+        'test-key',
+    );
+    await rt.loadLedgerForChat('chat_alias_merge');
+    const splitLedger = createEmptyBranchLedger('chat_alias_merge');
+    splitLedger.characters = [
+        { id: 'c_chen', name: '陈墨瞳', aliases: [], isPlayer: false, present: true, initialPresent: true, autoDiscovered: true },
+        { id: 'c_nono', name: '诺诺', aliases: [], isPlayer: false, present: true, initialPresent: true, autoDiscovered: true },
+    ];
+    splitLedger.facts = [{ id: 'f1', title: '密室暗门', publicLabel: '奇怪的门', truth: '书柜后有暗门', clues: [] }];
+    splitLedger.manualFacts = structuredClone(splitLedger.facts);
+    splitLedger.initialBeliefs = { 'c_nono::f1': { awareness: 'known', knowsTruth: true, maxClueLevel: -1 } };
+    await rt.controller.importLedgerJson(JSON.stringify(splitLedger));
+
+    await rt.handlePreGeneration(chat);
+    const mergedLed = rt.controller.getState().ledger;
+    assert.equal(mergedLed.characters.length, 1);
+    assert.equal(mergedLed.characters[0].name, '陈墨瞳');
+    assert.equal(mergedLed.characters[0].aliases.includes('诺诺'), true);
+    assert.equal(getBelief(mergedLed, 'c_chen', 'f1').knowsTruth, true);
+
+    // 投影文本携带外号，防主 LLM 借外号绕过认知限制
+    const proj = buildEpistemicProjection(mergedLed);
+    assert.equal(proj.text.includes('陈墨瞳（又名：诺诺'), true);
+});

@@ -47,14 +47,20 @@ const MVU_FORBIDDEN_SEGMENTS = new Set([
 ]);
 
 const MVU_CHARACTER_CONTAINER_KEYS = new Set([
-    '人物', '角色', '角色状态', '人物状态', '人物档案', '关键人物', '登场人物', '同行人物', '好感度', '角色列表', '人物列表',
+    '人物', '人物归档', '角色', '角色状态', '人物状态', '人物档案', '关键人物', '登场人物', '同行人物', '好感度', '角色列表', '人物列表',
     'npc', 'npcs', 'character', 'characters', 'relations', 'affection', 'companions', 'party', 'cast',
 ]);
 
 const MVU_PLAYER_CONTAINER_KEYS = new Set(['主角', '玩家', 'player', 'protagonist', 'mc', 'user']);
 const MVU_LOCATION_KEYS = new Set(['所在地点', '当前地点', '当前位置', '地点', '位置', 'location', 'current_location', 'place', 'room']);
 const MVU_PRESENT_KEYS = new Set(['在场', '是否在场', '同处', 'present', 'is_present', 'in_scene']);
-const MVU_ALIAS_KEYS = new Set(['称呼', '昵称', '别名', '外号', '小名', '代号', 'alias', 'aliases', 'nickname', 'title']);
+const MVU_ALIAS_KEYS = new Set([
+    '称呼', '昵称', '别名', '外号', '小名', '代号', '尊号', '道号', '名号', '化名', '马甲', '艺名', '字号',
+    '表层姓名', '表层名', '当前伪装', '伪装', '原作id', '实例', '姓名',
+    'alias', 'aliases', 'nickname', 'nicknames', 'codename', 'title', 'disguise', 'surface_name',
+]);
+const MVU_PLACEHOLDER_ALIAS_SET = new Set(['自动', '无', '暂无', '未知', '沿用', '默认', '空', '未开启', '正常', '在世', 'none', 'null', 'auto', 'unknown', 'n/a']);
+const CN_COMPOUND_SURNAMES_RE = /^(?:古月|欧阳|司马|上官|诸葛|东方|独孤|慕容|皇甫|夏侯|令狐|南宫|轩辕|公孙|长孙|宇文|尉迟|百里|呼延|端木|西门|拓跋|赫连|钟离|闻人|申屠)([一-龥]{2})$/;
 const MVU_NON_CHAR_META_RE = /(?:阶段|总数|数量|上限|版本|设置|开关|规则|日志|记录|统计|说明|备注|模式|类型|标识|进度|评级|汇总)$/;
 
 export function sanitizeForXmlContainer(text) {
@@ -515,20 +521,33 @@ function extractCurrentLocationFromStatData(statData) {
     return '';
 }
 
-function collectAliasStrings(raw) {
+function collectAliasStrings(raw, depth = 0) {
     const out = [];
-    if (typeof raw === 'string') {
-        for (const piece of raw.split(/[、,，/｜|]/)) {
+    if (depth > 2 || raw === null || raw === undefined) return out;
+    const pushStr = (s) => {
+        for (const piece of String(s).split(/[、,，/｜|（）()「」“”"]+/)) {
             const t = piece.trim();
-            if (t.length >= 2 && t.length <= 16) out.push(t);
+            if (t.length < 1 || t.length > 16) continue;
+            if (MVU_PLACEHOLDER_ALIAS_SET.has(t.toLowerCase())) continue;
+            if (/^\d+$/.test(t)) continue;
+            out.push(t);
         }
+    };
+    if (typeof raw === 'string') {
+        pushStr(raw);
     } else if (Array.isArray(raw)) {
         for (const item of raw) {
-            if (typeof item === 'string' && item.trim().length >= 2) out.push(item.trim().slice(0, 16));
+            if (typeof item === 'string') pushStr(item);
+            else if (item && typeof item === 'object') out.push(...collectAliasStrings(item, depth + 1));
         }
-    } else if (raw && typeof raw === 'object') {
-        for (const v of Object.values(raw)) {
-            if (typeof v === 'string' && v.trim().length >= 2) out.push(v.trim().slice(0, 16));
+    } else if (typeof raw === 'object') {
+        for (const [k, v] of Object.entries(raw)) {
+            if (k.startsWith('$') || k.startsWith('_')) continue;
+            if (MVU_FORBIDDEN_SEGMENTS.has(k.toLowerCase())) continue;
+            if (typeof v === 'string') pushStr(v);
+            else if (Array.isArray(v) || (v && typeof v === 'object')) {
+                out.push(...collectAliasStrings(v, depth + 1));
+            }
         }
     }
     return [...new Set(out)];
@@ -580,9 +599,19 @@ export function extractMvuCharacterDirectory(win = globalThis, chat = []) {
         if (charMap.has(lower)) return;
 
         const aliases = [];
+        const addAlias = (a) => {
+            const t = String(a || '').trim();
+            if (!t || t === clean || t.length > 16) return;
+            if (MVU_PLACEHOLDER_ALIAS_SET.has(t.toLowerCase())) return;
+            if (!aliases.includes(t)) aliases.push(t);
+        };
         if (clean.includes('·')) {
             const firstPart = clean.split('·')[0].trim();
-            if (firstPart.length >= 2) aliases.push(firstPart);
+            if (firstPart.length >= 2) addAlias(firstPart);
+        }
+        const compoundMatch = clean.match(CN_COMPOUND_SURNAMES_RE);
+        if (compoundMatch?.[1]) {
+            addAlias(compoundMatch[1]);
         }
         let location = '';
         let presentHint = null;
@@ -593,7 +622,7 @@ export function extractMvuCharacterDirectory(win = globalThis, chat = []) {
                 if (MVU_FORBIDDEN_SEGMENTS.has(cl)) continue;
                 if (MVU_ALIAS_KEYS.has(cl)) {
                     for (const a of collectAliasStrings(cv)) {
-                        if (a !== clean && !aliases.includes(a)) aliases.push(a);
+                        addAlias(a);
                     }
                 }
                 if (MVU_PRESENT_KEYS.has(cl) && typeof cv === 'boolean') {
@@ -617,9 +646,10 @@ export function extractMvuCharacterDirectory(win = globalThis, chat = []) {
 
         charMap.set(lower, {
             name: clean,
-            aliases: aliases.slice(0, 4),
+            aliases: aliases.slice(0, 8),
             location,
             presentHint,
+            archived: Boolean(charObj?.归档),
             source: 'mvu',
         });
     };

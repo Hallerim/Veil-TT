@@ -155,7 +155,7 @@ export function proposeEntityCandidates({
     rejectedNames = [],
     playerName = '',
     mvuDirectory = null,
-    maxCandidates = 4,
+    maxCandidates = 6,
 }) {
     const ignoredSet = new Set(
         [...(ignoredNames || []), ...(rejectedNames || [])]
@@ -201,13 +201,15 @@ export function proposeEntityCandidates({
             if (!clean) continue;
             const lower = clean.toLowerCase();
             if (ignoredSet.has(lower) || isDuplicateOfExisting(clean, existingList)) continue;
+            if ((mc.aliases || []).some((a) => existingSet.has(String(a || '').trim().toLowerCase()))) continue;
             if (playerAliases.has(lower)) continue;
 
-            const nameTokens = [clean, ...(mc.aliases || [])].filter((t) => String(t || '').trim().length >= 2);
-            const mentionedInRecent =
-                (clean.length >= 2 && combinedText.includes(clean)) ||
-                nameTokens.some((tok) => combinedText.includes(tok));
-            const atCurrentLocation = mc.presentHint === true;
+            const nameTokens = [clean, ...(mc.aliases || [])].filter((t) => String(t || '').trim().length >= 1);
+            const mentionedInRecent = nameTokens.some((tok) => {
+                const t = String(tok).trim();
+                return t.length >= 2 ? combinedText.includes(t) : false;
+            });
+            const atCurrentLocation = mc.presentHint === true && !mc.archived;
 
             if (mentionedInRecent || atCurrentLocation) {
                 const boost = atCurrentLocation && mentionedInRecent ? 28 : atCurrentLocation ? 24 : 20;
@@ -361,7 +363,7 @@ export function buildAutoEntityVerificationProbes(candidates = [], options = {})
     const questions = {};
     const probeMap = {};
     const playerName = String(options.playerName || '').trim();
-    const maxChecks = Math.max(0, Number(options.maxChecks) || 4);
+    const maxChecks = Math.max(0, Number(options.maxChecks) || 6);
 
     for (const cand of (candidates || []).slice(0, maxChecks)) {
         if (!cand?.id || !cand?.name) continue;
@@ -414,7 +416,7 @@ export function evaluateAutoEntityVerifications({
     probeMap = {},
     ledger = null,
     currentTurnIndex = 0,
-    maxAutoCharacters = 10,
+    maxAutoCharacters = 48,
     approveThreshold = 0.72,
     rejectThreshold = 0.45,
     presentThreshold = 0.65,

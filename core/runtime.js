@@ -201,8 +201,114 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             rejectedNames: workLedger.autoRejectedNames || [],
             playerName: getPlayerName(),
             mvuDirectory: mvuDir,
-            maxCandidates: 4,
+            maxCandidates: 6,
         });
+    }
+
+    /**
+     * 实时同步 MVU 人物外号/表层姓名/当前伪装到账本，并自动合并外号分裂出的重复自动角色（防左右脑互搏！）
+     */
+    function syncMvuAliasesIntoLedger(workLedger, mvuDir) {
+        if (!workLedger || !mvuDir?.available || !Array.isArray(mvuDir.characters) || mvuDir.characters.length === 0) {
+            return false;
+        }
+        let changed = false;
+        const chars = workLedger.characters || [];
+
+        const mergeDuplicateCharInto = (primary, dup) => {
+            if (!primary || !dup || primary.id === dup.id) return;
+            const aliasSet = new Set([
+                ...(Array.isArray(primary.aliases) ? primary.aliases : []),
+                dup.name,
+                ...(Array.isArray(dup.aliases) ? dup.aliases : []),
+            ]);
+            aliasSet.delete(primary.name);
+            primary.aliases = [...aliasSet].filter(Boolean).slice(0, 10);
+            if (dup.present) primary.present = true;
+
+            // 将分身已有的认知记录无损合并给主角色（仅在主角色尚无更强认知时）
+            for (const bucketName of ['initialBeliefs', 'beliefs', 'manualOverrides']) {
+                const bucket = workLedger[bucketName];
+                if (!bucket || typeof bucket !== 'object') continue;
+                for (const key of Object.keys(bucket)) {
+                    if (!key.startsWith(`${dup.id}::`)) continue;
+                    const factId = key.slice(dup.id.length + 2);
+                    const targetKey = `${primary.id}::${factId}`;
+                    if (!bucket[targetKey]) {
+                        bucket[targetKey] = structuredClone(bucket[key]);
+                    }
+                    delete bucket[key];
+                }
+            }
+            for (const delta of Object.values(workLedger.nodeDeltas || {})) {
+                if (delta?.presenceUpdates && dup.id in delta.presenceUpdates) {
+                    if (!(primary.id in delta.presenceUpdates)) {
+                        delta.presenceUpdates[primary.id] = delta.presenceUpdates[dup.id];
+                    }
+                    delete delta.presenceUpdates[dup.id];
+                }
+                if (delta?.beliefUpdates) {
+                    for (const bk of Object.keys(delta.beliefUpdates)) {
+                        if (!bk.startsWith(`${dup.id}::`)) continue;
+                        const fid = bk.slice(dup.id.length + 2);
+                        const tk = `${primary.id}::${fid}`;
+                        if (!delta.beliefUpdates[tk]) delta.beliefUpdates[tk] = structuredClone(delta.beliefUpdates[bk]);
+                        delete delta.beliefUpdates[bk];
+                    }
+                }
+            }
+        };
+
+        for (const mc of mvuDir.characters) {
+            const mvuAllNames = [mc.name, ...(mc.aliases || [])]
+                .map((s) => String(s || '').trim())
+                .filter(Boolean);
+            if (mvuAllNames.length === 0) continue;
+            const mvuLowerSet = new Set(mvuAllNames.map((s) => s.toLowerCase()));
+
+            const matchedChars = chars.filter((ch) => {
+                if (ch.isPlayer) return false;
+                const cNames = [ch.name, ...(ch.aliases || [])].map((s) => String(s || '').trim().toLowerCase());
+                return cNames.some((cn) => mvuLowerSet.has(cn));
+            });
+
+            if (matchedChars.length === 0) continue;
+
+            // 优先选本名等于 MVU 主名（或手动创建的）角色作为主记录
+            const primary =
+                matchedChars.find((c) => !c.autoDiscovered) ||
+                matchedChars.find((c) => c.name.toLowerCase() === mc.name.toLowerCase()) ||
+                matchedChars[0];
+
+            // 同步 MVU 的全部外号/表层名/马甲
+            const prevAliases = Array.isArray(primary.aliases) ? primary.aliases : [];
+            const nextAliasSet = new Set(prevAliases);
+            for (const an of mvuAllNames) {
+                if (an.toLowerCase() !== primary.name.toLowerCase()) {
+                    nextAliasSet.add(an);
+                }
+            }
+            const nextAliases = [...nextAliasSet].slice(0, 10);
+            if (nextAliases.length !== prevAliases.length) {
+                primary.aliases = nextAliases;
+                changed = true;
+            }
+            if (!primary.discoveredByMvu && primary.autoDiscovered) {
+                primary.discoveredByMvu = true;
+                changed = true;
+            }
+
+            // 合并所有因外号/马甲分裂出的自动分身角色
+            for (const other of matchedChars) {
+                if (other.id === primary.id || !other.autoDiscovered) continue;
+                mergeDuplicateCharInto(primary, other);
+                const idx = chars.indexOf(other);
+                if (idx >= 0) chars.splice(idx, 1);
+                changed = true;
+            }
+        }
+
+        return changed;
     }
 
     function applyAutoEntityVerificationOutcome(workLedger, entityEval, delta, currentTurnIndex) {
@@ -675,6 +781,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 Boolean(workLedger.processedKeys?.[latestNodeKey]);
 
             const mvuDir = extractMvuDirFn(chatArr);
+            const aliasMergedPre = syncMvuAliasesIntoLedger(workLedger, mvuDir);
             const mvuSnap = enrichMvuSnapshotWithLocations(extractMvuFn(chatArr), mvuDir, workLedger.characters);
             const framed = buildDecisionContext({
                 chat: chatArr,
@@ -695,10 +802,13 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
             // 严格修复 P0-A (R25)：preGen 仅对尚未消费的“用户消息”构建认知更新探针，绝不绕过 Critic 抢跑消费 AI 正文！
             const shouldIngestUser = isUserLatest && !alreadyProcessed;
+            const latestPlainText = cleanMessageText(latestMsg.mes ?? latestMsg.content ?? '');
             const epProbes = shouldIngestUser
                 ? buildEpistemicUpdateProbes(workLedger, {
-                      maxQuestions: 32,
+                      maxQuestions: 36,
                       hasMeanwhile: framed.hasMeanwhile,
+                      latestText: latestPlainText,
+                      mvuDirectory: mvuDir,
                   })
                 : { questions: {}, probeMap: {} };
 
@@ -711,7 +821,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 autoCandidates.length > 0
                     ? buildAutoEntityVerificationProbes(autoCandidates, {
                           playerName: getPlayerName(),
-                          maxChecks: 4,
+                          maxChecks: 6,
                       })
                     : { questions: {}, probeMap: {} };
 
@@ -810,10 +920,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                               probeMap: autoEntityProbes.probeMap,
                               ledger: workLedger,
                               currentTurnIndex: latestIdx,
-                              maxAutoCharacters: 10,
+                              maxAutoCharacters: 48,
                           })
                         : null;
-                const entityChanged = applyAutoEntityVerificationOutcome(workLedger, entityEval, delta, latestIdx);
+                const entityChanged = applyAutoEntityVerificationOutcome(workLedger, entityEval, delta, latestIdx) || aliasMergedPre;
 
                 const autoDet =
                     Object.keys(autoSecProbes.probeMap).length > 0
@@ -1155,9 +1265,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     return { ok: true, critic: lastCritic, ingested: false, reason: 'critic_inconclusive' };
                 }
 
-                // 2) 执行 AI 正文合法秘密传播入账（含 R27 来源归因 + MVU 空间位置参考）
+                // 2) 执行 AI 正文合法秘密传播入账（含 R27 来源归因 + MVU 空间位置与外号同步）
                 if (needIngest) {
                     const aiMvuDir = extractMvuDirFn(chatArr);
+                    const aliasMergedPost = syncMvuAliasesIntoLedger(workLedger, aiMvuDir);
                     const aiMvuSnap = enrichMvuSnapshotWithLocations(extractMvuFn(chatArr), aiMvuDir, ledgerBefore.characters);
                     const framedAi = buildDecisionContext({
                         chat: chatArr,
@@ -1171,10 +1282,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         enableContrastiveCheck: settings.enableContrastiveCheck,
                     });
                     const epProbes = buildEpistemicUpdateProbes(ledgerBefore, {
-                        maxQuestions: 32,
+                        maxQuestions: 36,
                         hasMeanwhile: framedAi.hasMeanwhile,
                         taintedFactIds,
                         blockedPairs: blockedByCriticPairs,
+                        latestText: cleanedLatest,
+                        mvuDirectory: aiMvuDir,
                     });
                     // 若本次 AI 回复没有触发越权违例，也允许顺手做 MVU 联动/语义角色发现与合法私密事件捕获
                     const allowAutoCapture =
@@ -1184,7 +1297,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         autoAiCandidates.length > 0
                             ? buildAutoEntityVerificationProbes(autoAiCandidates, {
                                   playerName: getPlayerName(),
-                                  maxChecks: 4,
+                                  maxChecks: 6,
                               })
                             : { questions: {}, probeMap: {} };
                     const autoSecAiProbes = allowAutoCapture
@@ -1248,10 +1361,11 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                                       probeMap: autoAiEntityProbes.probeMap,
                                       ledger: workLedger,
                                       currentTurnIndex: latestIdx,
-                                      maxAutoCharacters: 10,
+                                      maxAutoCharacters: 48,
                                   })
                                 : null;
-                        const aiEntityChanged = applyAutoEntityVerificationOutcome(workLedger, aiEntityEval, delta, latestIdx);
+                        const aiEntityChanged =
+                            applyAutoEntityVerificationOutcome(workLedger, aiEntityEval, delta, latestIdx) || aliasMergedPost;
 
                         const autoDetAi =
                             Object.keys(autoSecAiProbes.probeMap).length > 0
@@ -1568,6 +1682,22 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     if (k.startsWith(`${charId}::`)) delete map[k];
                 }
             }
+            lastProjection = buildEpistemicProjection(currentLedger);
+            if (!isDemoSandbox) {
+                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
+                bus.update({ ledger: currentLedger });
+            }
+            notifyUI();
+        },
+
+        async updateCharacterAliases(charId, rawAliases) {
+            if (ledgerLoadState === 'LOAD_FAILED' && !isDemoSandbox) throw new Error('只读保护态无法修改，请先重试加载');
+            const ch = currentLedger.characters.find((c) => c.id === charId);
+            if (!ch) return;
+            const list = (Array.isArray(rawAliases) ? rawAliases : String(rawAliases || '').split(/[、,，/｜|]+/))
+                .map((s) => String(s || '').trim())
+                .filter((s) => s.length >= 1 && s.length <= 16 && s.toLowerCase() !== ch.name.toLowerCase());
+            ch.aliases = [...new Set(list)].slice(0, 10);
             lastProjection = buildEpistemicProjection(currentLedger);
             if (!isDemoSandbox) {
                 await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);

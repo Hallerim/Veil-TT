@@ -119,8 +119,75 @@ export function getBelief(ledger, charId, factId) {
     return normalizeBelief(raw);
 }
 
+function matchesCharacterInText(ch, text) {
+    if (!text) return false;
+    const names = [ch.name, ...(Array.isArray(ch.aliases) ? ch.aliases : [])]
+        .map((s) => String(s || '').trim())
+        .filter((s) => s.length >= 1);
+    return names.some((n) => text.includes(n));
+}
+
 /**
- * 构建带场景隔离与严格正向证据的认知更新探针
+ * 大账本热路径动态聚焦（支撑 48 人长局群像，0 延迟膨胀）：
+ *  - <= 10 人时全量探针；
+ *  - > 10 人时仅聚焦「当前在场 + 本轮正文提及（含外号/别名）+ MVU 显示同地点 + 首次未核实自动角色」，
+ *    远方休眠角色跳过本轮探针（0 题数开销），历史认知账本完整留档，再度出场瞬间唤醒！
+ */
+export function selectActiveProbeCharacters(characters = [], options = {}) {
+    if (!Array.isArray(characters) || characters.length <= 10) return characters;
+    const latestText = String(options.latestText || '');
+    const maxActiveChars = Math.max(8, Number(options.maxActiveChars) || 12);
+    const mvuPresentNames = new Set();
+    if (options.mvuDirectory?.available) {
+        for (const mc of options.mvuDirectory.characters || []) {
+            if (mc.presentHint === true && mc.name) {
+                mvuPresentNames.add(String(mc.name).trim().toLowerCase());
+                for (const a of mc.aliases || []) mvuPresentNames.add(String(a).trim().toLowerCase());
+            }
+        }
+    }
+
+    const picked = [];
+    const seen = new Set();
+    const pushIf = (ch) => {
+        if (!ch || seen.has(ch.id) || picked.length >= maxActiveChars) return;
+        seen.add(ch.id);
+        picked.push(ch);
+    };
+
+    // 优先级 1：当前在场角色
+    for (const ch of characters) {
+        if (ch.present) pushIf(ch);
+    }
+    // 优先级 2：本轮正文（含外号/别名）明确提及的角色
+    if (latestText) {
+        for (const ch of characters) {
+            if (matchesCharacterInText(ch, latestText)) pushIf(ch);
+        }
+    }
+    // 优先级 3：MVU 标记同处当前地点的角色
+    if (mvuPresentNames.size > 0) {
+        for (const ch of characters) {
+            const keys = [ch.name, ...(ch.aliases || [])].map((s) => String(s || '').trim().toLowerCase());
+            if (keys.some((k) => mvuPresentNames.has(k))) pushIf(ch);
+        }
+    }
+    // 优先级 4：尚未完成首次位置核实的自动角色
+    for (const ch of characters) {
+        if (ch.autoDiscovered && ch.presenceVerified === false) pushIf(ch);
+    }
+
+    // 兜底：若当前完全没人命中（如纯风景过渡句），保留最近活跃的前 4 人
+    if (picked.length === 0) {
+        const recentSorted = [...characters].sort((a, b) => (Number(b.lastActiveTurn) || 0) - (Number(a.lastActiveTurn) || 0));
+        for (const ch of recentSorted.slice(0, 4)) pushIf(ch);
+    }
+
+    return picked;
+}
+
+/**
+ * 构建带场景隔离、热路径动态聚焦与外号识别的认知更新探针
  */
 export function buildEpistemicUpdateProbes(ledger, options = {}) {
     const questions = {};
@@ -130,7 +197,12 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
     const taintedFactIds = options.taintedFactIds instanceof Set ? options.taintedFactIds : new Set(options.taintedFactIds || []);
     const blockedPairs = options.blockedPairs instanceof Set ? options.blockedPairs : new Set(options.blockedPairs || []);
 
-    const characters = (ledger?.characters || []).filter((c) => !c.isPlayer);
+    const allCharacters = (ledger?.characters || []).filter((c) => !c.isPlayer);
+    const characters = selectActiveProbeCharacters(allCharacters, {
+        latestText: options.latestText || '',
+        mvuDirectory: options.mvuDirectory || null,
+        maxActiveChars: options.maxActiveChars || 12,
+    });
     const facts = (ledger?.facts || []).map((f) => normalizeFact(f));
     // 即使尚无登记秘密，只要有追踪角色就构建物理在场探针（支撑全自动反全知！）
     if (characters.length === 0) {
@@ -143,7 +215,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
     for (const ch of characters) {
         if (count >= maxQuestions) break;
         const qId = `ep_pres_${safeProbeId(ch.id)}`;
-        const aliasHint = ch.aliases?.length ? `（别名：${ch.aliases.join('、')}）` : '';
+        const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
         const isUnverifiedAuto = Boolean(ch.autoDiscovered && ch.presenceVerified === false);
         const prevStateHint = isUnverifiedAuto
             ? '【新发现角色，尚无位置记录：请完全依据正文客观判断其是否亲自在主角所在的主场景现场；仅通过广播喇叭、电话、书信、监控、幻象、梦境或他人转述出声的均不算亲自在场，必须判 false】'
@@ -152,7 +224,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
               : '【当前已知状态：该角色此前处于离场状态；只有本轮明确描写其亲自来到现场、推门进入或就在门边可听见声音时，才判定为在场 (true)；仅通过广播/电话/传闻/回忆/幻象提及仍判 false】';
         questions[qId] = {
             type: 'noul',
-            instructions: `根据 <RECENT_TURNS> 与 <LATEST_ACTION>（不含 <PARALLEL_MEANWHILE_SCENE>），判断角色「${ch.name}」${aliasHint}此刻是否亲自处于主角所在主场景的物理范围内（能直接听见或看见主场景言行）？${prevStateHint}`,
+            instructions: `根据 <RECENT_TURNS>、<ACTIVE_SCENE> 与 <LATEST_ACTION>（不含 <PARALLEL_MEANWHILE_SCENE>），判断角色「${ch.name}」${aliasHint}此刻是否亲自处于主角所在主场景的物理范围内（能直接听见或看见主场景言行）？${prevStateHint}`,
             criteria: {
                 true_description: `${ch.name}亲自在主场景现场、门边/走廊门缝可直接听见看见主角，或此前已在场且双方均未离开当前场景。`,
                 false_description: `${ch.name}已离开、主角已离开原场景回到独处空间（如回房睡觉）、${ch.name}仅通过广播/电话/幻象/回忆/传闻出现、仅在平行幕后场景中，或此前已离场且本轮并未到场。`,
@@ -167,9 +239,10 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
         for (const ch of characters) {
             if (count >= maxQuestions) break;
             const qId = `ep_mw_pres_${safeProbeId(ch.id)}`;
+            const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
             questions[qId] = {
                 type: 'noul',
-                instructions: `仅针对 <PARALLEL_MEANWHILE_SCENE> 平行幕后场景：角色「${ch.name}」是否亲自在平行幕后场景的现场？`,
+                instructions: `仅针对 <PARALLEL_MEANWHILE_SCENE> 平行幕后场景：角色「${ch.name}」${aliasHint}是否亲自在平行幕后场景的现场？`,
                 criteria: {
                     true_description: `${ch.name}明确出现在 <PARALLEL_MEANWHILE_SCENE> 的现场。`,
                     false_description: `${ch.name}仅在主场景出现，或未在平行幕后场景现场。`,
@@ -221,9 +294,10 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
             if ((current.awareness === 'known' && current.knowsTruth) || current.locked) continue;
 
             const qId = `ep_lrn_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
+            const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
             questions[qId] = {
                 type: 'choice',
-                instructions: `结合角色「${ch.name}」的物理位置（如隔门偷听、离场、仅在主场景或仅在平行幕后场景），判断本轮事件让「${ch.name}」对秘密「${fact.title}」（真相：${fact.truth}）新增获得了什么程度的真实认知？注意：不能跨场景听见另一个房间的对话，也不能读懂他人内心独白。`,
+                instructions: `结合角色「${ch.name}」${aliasHint}的物理位置（如隔门偷听、离场、仅在主场景或仅在平行幕后场景），判断本轮事件让「${ch.name}」对秘密「${fact.title}」（真相：${fact.truth}）新增获得了什么程度的真实认知？注意：不能跨场景听见另一个房间的对话，也不能读懂他人内心独白。`,
                 criteria: {
                     none: '完全未听见/未看见，或仍毫不知情',
                     fragment: '只模糊听到零星只言片语或察觉表面异样，尚未拼出真相',
@@ -239,12 +313,12 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
             // 若该秘密在本条 AI 回复中被未授权角色越权说出，同时又有合法持密者存在，
             // 则为每个非泄密学习者加问一道来源归因题，精准放行从合法持密者处习得的真相、拦截从越权者处听来的污染传播！
             if (taintedFactIds.has(fact.id) && !blockedPairs.has(beliefKey(ch.id, fact.id)) && count < maxQuestions) {
-                const authorizedHolders = characters.filter((other) => {
+                const authorizedHolders = allCharacters.filter((other) => {
                     if (other.id === ch.id) return false;
                     const ob = getBelief(ledger, other.id, fact.id);
                     return ob.awareness === 'known' && ob.knowsTruth === true;
                 });
-                const illegalLeakers = characters.filter((other) => blockedPairs.has(beliefKey(other.id, fact.id)));
+                const illegalLeakers = allCharacters.filter((other) => blockedPairs.has(beliefKey(other.id, fact.id)));
                 if (authorizedHolders.length > 0 && illegalLeakers.length > 0) {
                     const srcId = `ep_src_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
                     const authNames = authorizedHolders.map((x) => x.name).join('、');
@@ -498,10 +572,14 @@ export function buildEpistemicProjection(ledger, options = {}) {
             }
 
             const safeName = sanitizeProjectionText(ch.name);
+            const aliasPart =
+                Array.isArray(ch.aliases) && ch.aliases.length > 0
+                    ? `（又名：${ch.aliases.slice(0, 4).map((a) => sanitizeProjectionText(a)).join('、')}）`
+                    : '';
             if (knownLines.length > 0) {
-                sections.push(`【${safeName} 当前认知边界】\n${knownLines.join('\n')}`);
+                sections.push(`【${safeName}${aliasPart} 当前认知边界】\n${knownLines.join('\n')}`);
             } else {
-                sections.push(`【${safeName} 当前认知边界】\n  - 仅凭眼前所见所闻做出反应，不掌握任何未公开内幕。`);
+                sections.push(`【${safeName}${aliasPart} 当前认知边界】\n  - 仅凭眼前所见所闻做出反应，不掌握任何未公开内幕。`);
             }
         }
     }
