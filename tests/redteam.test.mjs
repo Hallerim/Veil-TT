@@ -2050,3 +2050,41 @@ test('v0.6.0-1: MVU 角色名录联动（精准识别当前出场角色 + 自动
     assert.equal(ev.approvedCharacters.find((c) => c.name === '武玄霜').discoveredByMvu, true);
     assert.equal(ev.approvedCharacters.find((c) => c.name === '洛玉衡').present, false);
 });
+
+test('v0.6.1-1: 多世界书与 MOD 书联动——自动同时加载主书 + 附加 MOD 书 + 全局书 + 聊天绑定书，并支持单本追加/移除', async () => {
+    const { loadNativeWorldInfoEntries } = await import('../core/worldinfo-bridge.js');
+
+    const books = {
+        主世界书: { entries: { 0: { uid: 0, comment: '主线设定', content: 'A', key: ['主线'] } } },
+        MOD附加书A: { entries: { 1: { uid: 1, comment: 'MOD扩展A', content: 'B', key: ['modA'] } } },
+        全局MOD书B: { entries: { 2: { uid: 2, comment: '全局规则B', content: 'C', key: ['modB'] } } },
+        聊天绑定书C: { entries: { 3: { uid: 3, comment: '本局专属C', content: 'D', key: ['modC'] } } },
+        无关大书Z: { entries: { 9: { uid: 9, comment: '无关内容', content: 'Z', key: ['z'] } } },
+    };
+
+    const fakeWin = {
+        SillyTavern: {
+            getContext: () => ({
+                characterId: 0,
+                characters: [{ name: '测试卡', avatar: 'test.png', data: { extensions: { world: '主世界书' } } }],
+                worldNames: Object.keys(books),
+                world_info: {
+                    charLore: [{ name: 'test.png', extraBooks: ['MOD附加书A'] }],
+                    globalSelect: ['全局MOD书B'],
+                },
+                chatMetadata: { world_info: '聊天绑定书C' },
+                loadWorldInfo: async (name) => books[name] || null,
+            }),
+        },
+    };
+
+    const res = await loadNativeWorldInfoEntries(fakeWin);
+    assert.equal(res.available, true);
+    assert.equal(res.loadedWorlds.includes('主世界书'), true);
+    assert.equal(res.loadedWorlds.includes('MOD附加书A'), true);
+    assert.equal(res.loadedWorlds.includes('全局MOD书B'), true);
+    assert.equal(res.loadedWorlds.includes('聊天绑定书C'), true);
+    // 无关未启用大书绝不被误扫！
+    assert.equal(res.loadedWorlds.includes('无关大书Z'), false);
+    assert.equal(res.entries.length, 4);
+});

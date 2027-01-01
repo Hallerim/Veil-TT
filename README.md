@@ -1,4 +1,4 @@
-# Veil-TT (v0.6.0)
+# Veil-TT (v0.6.1)
 
 兼容 **TauriTavern（TT 酒馆）**、**原版 SillyTavern** 与 **咕咕酒馆（GuGu Universe）** 的**全自动反全知**防读心、防剧透扩展，基于 Google **Gemini Decisions API**（支持 `gemini-decision-1` 与 `gemini-decision-2`）。
 

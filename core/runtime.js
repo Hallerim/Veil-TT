@@ -448,6 +448,15 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         return loadedWiByWorld.get(clean) || [];
     }
 
+    function unloadWorldEntriesByName(worldName) {
+        const clean = String(worldName || '').trim();
+        if (!clean || !loadedWiByWorld.has(clean)) return false;
+        loadedWiByWorld.delete(clean);
+        rebuildLoadedWiEntriesList();
+        notifyUI();
+        return true;
+    }
+
     /**
      * 加载指定聊天的账本（等待在途写队列完成 + 严格区分 NOT_FOUND 与 LOAD_FAILED + 返回状态供调用方中止）
      */
@@ -1363,6 +1372,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 lastWiAudit,
                 lastWiEvaluations,
                 loadedWiEntries: loadedWiChatId === currentChatId ? loadedWiEntries : [],
+                loadedWiWorlds: loadedWiChatId === currentChatId ? [...loadedWiByWorld.keys()] : [],
                 availableWiWorlds,
                 wiSidecarMap,
                 lastError: lastError || getActiveOriginKeyWarning() || store.getLastStorageError(),
@@ -1756,6 +1766,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         async loadWorldEntriesByName(worldName) {
             return loadWorldEntriesByName(worldName);
+        },
+
+        unloadWorldEntriesByName(worldName) {
+            return unloadWorldEntriesByName(worldName);
         },
 
         async saveWiSidecar(entryKey, meta) {

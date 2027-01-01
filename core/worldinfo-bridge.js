@@ -213,18 +213,74 @@ export async function loadNativeWorldInfoEntries(win = globalThis, options = {})
         if (w && allWorlds.includes(w)) targetWorlds.add(w);
     }
 
-    // 2. 当前角色绑定的主世界书
+    // 2. 当前角色绑定的主世界书 + 附加世界书 (extraBooks / MOD)
     try {
         const ch = ctx?.characters?.[ctx?.characterId];
         const charWorld = ch?.data?.extensions?.world || ch?.extensions?.world;
         if (charWorld && allWorlds.includes(charWorld)) targetWorlds.add(charWorld);
+
+        const extraArr = ch?.data?.extensions?.extra_books || ch?.extensions?.extra_books || [];
+        if (Array.isArray(extraArr)) {
+            for (const eb of extraArr) {
+                if (eb && allWorlds.includes(eb)) targetWorlds.add(eb);
+            }
+        }
+
+        // 原版 SillyTavern / TT / 咕咕：charLore 里的附加世界书映射
+        const charLoreList = ctx?.world_info?.charLore || win?.world_info?.charLore || [];
+        if (Array.isArray(charLoreList) && ch) {
+            const matched = charLoreList.find(
+                (item) => item && (item.name === ch.avatar || item.name === ch.name || item.name === String(ch.avatar || '').replace(/\.[^.]+$/, '')),
+            );
+            for (const eb of matched?.extraBooks || []) {
+                if (eb && allWorlds.includes(eb)) targetWorlds.add(eb);
+            }
+        }
+
+        // 聊天级绑定世界书
+        const chatWorld = ctx?.chatMetadata?.world_info || ctx?.chat_metadata?.world_info;
+        if (typeof chatWorld === 'string' && allWorlds.includes(chatWorld)) {
+            targetWorlds.add(chatWorld);
+        } else if (Array.isArray(chatWorld)) {
+            for (const cw of chatWorld) {
+                if (cw && allWorlds.includes(cw)) targetWorlds.add(cw);
+            }
+        }
+
+        // 全局启用的世界书（MOD 扩展最常用的挂载方式）
+        const globalCandidates = [
+            ...(Array.isArray(ctx?.selected_global_lore) ? ctx.selected_global_lore : []),
+            ...(Array.isArray(ctx?.world_info?.globalSelect) ? ctx.world_info.globalSelect : []),
+            ...(Array.isArray(win?.selected_world_info) ? win.selected_world_info : []),
+        ];
+        for (const gw of globalCandidates) {
+            if (gw && allWorlds.includes(gw)) targetWorlds.add(gw);
+        }
+
+        // TavernHelper / 酒馆助手 API 兼容（可一次性拿到主书 + additional MOD 书 + 全局书）
+        const th = win?.TavernHelper;
+        if (th && typeof th.getCharWorldbookNames === 'function') {
+            const cwNames = th.getCharWorldbookNames('current');
+            if (cwNames?.primary && allWorlds.includes(cwNames.primary)) targetWorlds.add(cwNames.primary);
+            for (const addW of cwNames?.additional || []) {
+                if (addW && allWorlds.includes(addW)) targetWorlds.add(addW);
+            }
+        }
+        if (th && typeof th.getGlobalWorldbookNames === 'function') {
+            const gList = th.getGlobalWorldbookNames();
+            if (Array.isArray(gList)) {
+                for (const gw of gList) {
+                    if (gw && allWorlds.includes(gw)) targetWorlds.add(gw);
+                }
+            }
+        }
     } catch {
         // ignore
     }
 
     const entries = [];
     const loadedWorlds = [];
-    for (const worldName of [...targetWorlds].slice(0, 8)) {
+    for (const worldName of [...targetWorlds].slice(0, 16)) {
         const list = await loadSingleWorldEntries(worldName, win, options);
         entries.push(...list);
         loadedWorlds.push(worldName);

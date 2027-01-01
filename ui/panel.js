@@ -328,6 +328,8 @@ export function createVeilUI(controller) {
     let pendingConfirmAction = '';
     let settingsFormDirty = false;
     let lastPickedWorld = '';
+    let wiFilterWorld = '';
+    let wiSearchKeyword = '';
 
     function isUserEditingInsideModal() {
         if (!modalEl || !modalEl.classList.contains('open')) return false;
@@ -480,11 +482,11 @@ export function createVeilUI(controller) {
             el.innerHTML = `
                 <div class="veil-dialog" role="dialog" aria-label="Veil 工作台">
                     <div class="veil-header">
-                        <div style="display:flex;align-items:center;gap:10px;">
-                            <strong style="font-size:15px;">Veil 帷幕</strong>
-                            <span id="veil_modal_status_line" style="font-size:12px;color:#9eb3e0;"></span>
+                        <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+                            <strong style="font-size:15px;white-space:nowrap;flex-shrink:0;">Veil 帷幕</strong>
+                            <span id="veil_modal_status_line" style="font-size:12px;color:#9eb3e0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
                         </div>
-                        <button type="button" class="veil-btn" id="veil_wb_close">关闭</button>
+                        <button type="button" class="veil-btn" id="veil_wb_close" style="white-space:nowrap;flex-shrink:0;">关闭</button>
                     </div>
                     <div class="veil-tabs" id="veil_tabs_bar">
                         <button type="button" class="veil-tab" data-tab="overview">状态总览</button>
@@ -1031,17 +1033,46 @@ export function createVeilUI(controller) {
         const state = controller.getState();
         const availableWorlds = state.availableWiWorlds || [];
         const entries = state.loadedWiEntries || [];
+        const loadedWorlds = state.loadedWiWorlds || [...new Set(entries.map((e) => e.world))];
         const sidecarMap = state.wiSidecarMap || {};
         const facts = state.ledger?.facts || [];
         const evals = state.lastWiEvaluations || [];
 
         const worldSelectOptions =
-            '<option value="">选择一本世界书按需加载词条...</option>' +
+            '<option value="">选择世界书 / MOD 书追加加载...</option>' +
             availableWorlds
-                .map((w) => `<option value="${escHtml(w)}" ${w === lastPickedWorld ? 'selected' : ''}>${escHtml(w)}</option>`)
+                .map((w) => {
+                    const loadedMark = loadedWorlds.includes(w) ? '✓ ' : '';
+                    return `<option value="${escHtml(w)}" ${w === lastPickedWorld ? 'selected' : ''}>${loadedMark}${escHtml(w)}</option>`;
+                })
                 .join('');
 
-        const optionsHtml = entries
+        const loadedWorldChips = loadedWorlds
+            .map((w) => {
+                const cnt = entries.filter((e) => e.world === w).length;
+                return `<span class="veil-badge ok" style="display:inline-flex;align-items:center;gap:4px;padding:3px 8px;">
+                    <span>${escHtml(w)} (${cnt})</span>
+                    <button type="button" data-unload-world="${escHtml(w)}" title="移出此书" style="background:none;border:none;color:inherit;cursor:pointer;padding:0 2px;font-weight:700;line-height:1;">×</button>
+                </span>`;
+            })
+            .join('');
+
+        const worldFilterOptions =
+            '<option value="">全部已加载书</option>' +
+            loadedWorlds.map((w) => `<option value="${escHtml(w)}" ${w === wiFilterWorld ? 'selected' : ''}>仅看：${escHtml(w)}</option>`).join('');
+
+        const kwLower = String(wiSearchKeyword || '').trim().toLowerCase();
+        const filteredEntries = entries.filter((e) => {
+            if (wiFilterWorld && e.world !== wiFilterWorld) return false;
+            if (!kwLower) return true;
+            return (
+                String(e.comment || '').toLowerCase().includes(kwLower) ||
+                String(e.world || '').toLowerCase().includes(kwLower) ||
+                (Array.isArray(e.key) && e.key.some((k) => String(k).toLowerCase().includes(kwLower)))
+            );
+        });
+
+        const optionsHtml = filteredEntries
             .map((e) => {
                 const key = `${e.world}::${e.uid}`;
                 const meta = resolveSidecarMetaForChat(sidecarMap[key], state.chatId);
@@ -1092,27 +1123,42 @@ export function createVeilUI(controller) {
 
         container.innerHTML = `
             <div class="veil-box">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-                    <h4 style="margin:0;">原生世界书语义补充（发现 ${availableWorlds.length} 本书 · 已加载 ${entries.length} 条）</h4>
-                    <button type="button" class="veil-btn" id="veil_scan_wi_btn">刷新书单</button>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+                    <h4 style="margin:0;">原生世界书语义补充（共 ${availableWorlds.length} 本 · 已加载 ${loadedWorlds.length} 本 / ${entries.length} 条）</h4>
+                    <button type="button" class="veil-btn" id="veil_scan_wi_btn" style="white-space:nowrap;">同步已启用书单</button>
                 </div>
                 ${
                     state.isDemoSandbox
                         ? '<div class="veil-alert-item warn">请先退出试玩沙盒后再编辑真实世界书规则。</div>'
                         : `
                             <div class="veil-field">
-                                <label>按需加载世界书（仅在选中时读取该书，不拖慢启动）</label>
+                                <label>支持同时加载多本世界书与 MOD 书（自动读取主书 + 附加 MOD 书 + 全局书，也可继续追加）</label>
                                 <div style="display:flex;gap:6px;">
                                     <select class="veil-select" id="veil_wi_world_picker">${worldSelectOptions}</select>
-                                    <button type="button" class="veil-btn" id="veil_load_world_btn" style="white-space:nowrap;">加载此书</button>
+                                    <button type="button" class="veil-btn" id="veil_load_world_btn" style="white-space:nowrap;">追加此书</button>
                                 </div>
+                                ${
+                                    loadedWorldChips
+                                        ? `<div class="veil-mini-row" style="margin-top:8px;">${loadedWorldChips}</div>`
+                                        : ''
+                                }
                             </div>
                             ${
                                 entries.length
                                     ? `
+                                    <div class="veil-grid-2" style="margin-bottom:8px;">
+                                        <div class="veil-field" style="margin-bottom:0;">
+                                            <label>按书筛选</label>
+                                            <select class="veil-select" id="veil_wi_filter_world">${worldFilterOptions}</select>
+                                        </div>
+                                        <div class="veil-field" style="margin-bottom:0;">
+                                            <label>搜索词条（匹配 ${filteredEntries.length} / ${entries.length} 条）</label>
+                                            <input class="veil-input" id="veil_wi_search" value="${escHtml(wiSearchKeyword)}" placeholder="输入词条名或关键词快速筛选..." />
+                                        </div>
+                                    </div>
                                     <div class="veil-field">
                                         <label>选择词条</label>
-                                        <select class="veil-select" id="veil_wi_select">${optionsHtml}</select>
+                                        <select class="veil-select" id="veil_wi_select">${optionsHtml || '<option value="">无匹配词条</option>'}</select>
                                     </div>
                                     <div class="veil-field">
                                         <label>语义触发条件</label>
@@ -1184,6 +1230,49 @@ export function createVeilUI(controller) {
             lastPickedWorld = worldName;
             await controller.loadWorldEntriesByName(worldName);
             refresh(true);
+        });
+
+        container.querySelectorAll('[data-unload-world]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const w = btn.dataset.unloadWorld;
+                if (w) {
+                    if (wiFilterWorld === w) wiFilterWorld = '';
+                    controller.unloadWorldEntriesByName?.(w);
+                    refresh(true);
+                }
+            });
+        });
+
+        container.querySelector('#veil_wi_filter_world')?.addEventListener('change', (ev) => {
+            wiFilterWorld = ev.target?.value || '';
+            refresh(true);
+        });
+
+        container.querySelector('#veil_wi_search')?.addEventListener('input', (ev) => {
+            wiSearchKeyword = ev.target?.value || '';
+            const selEl = container.querySelector('#veil_wi_select');
+            if (!selEl) return;
+            const q = wiSearchKeyword.trim().toLowerCase();
+            const nextList = entries.filter((e) => {
+                if (wiFilterWorld && e.world !== wiFilterWorld) return false;
+                if (!q) return true;
+                return (
+                    String(e.comment || '').toLowerCase().includes(q) ||
+                    String(e.world || '').toLowerCase().includes(q) ||
+                    (Array.isArray(e.key) && e.key.some((k) => String(k).toLowerCase().includes(q)))
+                );
+            });
+            selEl.innerHTML =
+                nextList
+                    .map((e) => {
+                        const key = `${e.world}::${e.uid}`;
+                        const meta = resolveSidecarMetaForChat(sidecarMap[key], state.chatId);
+                        const mark = meta?.enabled ? '★ ' : '';
+                        const disTag = e.disabled ? '[原生停用] ' : '';
+                        return `<option value="${escHtml(key)}">${mark}${disTag}[${escHtml(e.world)}] ${escHtml(e.comment)}</option>`;
+                    })
+                    .join('') || '<option value="">无匹配词条</option>';
+            fillSidecarForm();
         });
 
         // 切换词条时先重置表单，修复 P2-05 残留上一个词条内容的问题
