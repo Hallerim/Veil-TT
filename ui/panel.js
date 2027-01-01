@@ -1181,6 +1181,7 @@ export function createVeilUI(controller) {
                                     <div class="veil-field">
                                         <label>选择词条</label>
                                         <select class="veil-select" id="veil_wi_select">${optionsHtml || '<option value="">无匹配词条</option>'}</select>
+                                        <div id="veil_wi_preview" style="margin-top:6px;padding:8px 10px;border-radius:8px;background:rgba(12,18,32,0.58);border:1px solid rgba(111,148,255,0.16);font-size:11.5px;line-height:1.45;color:#a9bbd9;white-space:pre-wrap;word-break:break-word;"></div>
                                     </div>
                                     <div class="veil-field">
                                         <label>语义触发条件</label>
@@ -1301,6 +1302,19 @@ export function createVeilUI(controller) {
         const fillSidecarForm = () => {
             const sel = container.querySelector('#veil_wi_select')?.value;
             const meta = resolveSidecarMetaForChat(sidecarMap[sel], state.chatId);
+            const entry = entries.find((e) => `${e.world}::${e.uid}` === sel);
+            const previewEl = container.querySelector('#veil_wi_preview');
+            if (previewEl) {
+                if (!entry) {
+                    previewEl.textContent = '未选中词条。';
+                } else {
+                    const keys = [...(entry.key || []), ...(entry.keysecondary || [])].filter(Boolean);
+                    const keyLine = keys.length ? `触发关键词：${keys.slice(0, 8).join(' / ')}${keys.length > 8 ? ` 等 ${keys.length} 项` : ''}` : '触发关键词：无（常驻或脚本控制）';
+                    const rawBody = String(entry.content || '').replace(/\s+/g, ' ').trim();
+                    const snippet = rawBody.length > 220 ? `${rawBody.slice(0, 220)}...` : rawBody || '（词条正文为空）';
+                    previewEl.textContent = `${keyLine}\n内容预览：${snippet}`;
+                }
+            }
             const iInstr = container.querySelector('#veil_wi_instr');
             if (!iInstr) return;
             iInstr.value = meta?.instructions || '';

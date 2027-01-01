@@ -38,6 +38,7 @@ import {
     createDemoMysteryPreset,
     createEmptyEpistemicLedger,
     evaluateEpistemicDelta,
+    getBelief,
 } from './epistemic-engine.js';
 import {
     NODE_STATUS,
@@ -60,7 +61,7 @@ import {
     loadNativeWorldInfoEntries,
     loadSingleWorldEntries,
 } from './worldinfo-bridge.js';
-import { normalizeBelief, normalizeFact } from './knowledge-policy.js';
+import { needsCriticAudit, normalizeBelief, normalizeFact } from './knowledge-policy.js';
 
 export const PROMPT_INJECT_KEY = 'veil_epistemic_projection';
 export const WI_AUGMENT_PROMPT_KEY = 'veil_worldinfo_augment';
@@ -104,6 +105,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     const wiProcessedNodes = new Set();
 
     let lastProjection = { text: '', includedCharacters: [], omittedPairsCount: 0 };
+    let lastProjectionAmbient = null;
+    let lastProjectionSwipeRules = [];
     let lastCritic = null;
     let lastWiAudit = null;
     let lastWiEvaluations = [];
@@ -150,6 +153,37 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             }
             postGenAbort = null;
         }
+    }
+
+    function buildSanitizedWorldInfoIsolationRules(wiAudit, ledger) {
+        const warnings = Array.isArray(wiAudit?.warnings) ? wiAudit.warnings : [];
+        if (warnings.length === 0 || !ledger) return [];
+        const facts = ledger.facts || [];
+        const presentChars = (ledger.characters || []).filter((c) => !c.isPlayer && c.present);
+        if (presentChars.length === 0) return [];
+
+        const seen = new Set();
+        const rules = [];
+        for (const w of warnings) {
+            if (rules.length >= 4) break;
+            const fact = facts.find((f) => f.id === w.factId);
+            if (!fact) continue;
+            // 按当前实时认知状态复核，若角色本轮已合法知情则不再误伤
+            const stillUnauthorized = presentChars
+                .filter((c) => needsCriticAudit(fact, getBelief(ledger, c.id, fact.id)))
+                .map((c) => c.name);
+            if (stillUnauthorized.length === 0) continue;
+
+            const comment = String(w.comment || w.uid || '敏感词条').replace(/[\r\n]+/g, ' ').slice(0, 40);
+            const publicLabel = String(w.factPublicLabel || fact.publicLabel || '某件未公开内幕')
+                .replace(/[\r\n]+/g, ' ')
+                .slice(0, 36);
+            const dedupKey = `${comment}::${fact.id}`;
+            if (seen.has(dedupKey)) continue;
+            seen.add(dedupKey);
+            rules.push(`世界书词条「${comment}」含未公开背景（${publicLabel}），严禁 ${stillUnauthorized.join('、')} 借机知晓或提前引用。`);
+        }
+        return rules;
     }
 
     function extractRecentAmbientConstraints(chatArr = [], latestEvents = [], sceneSummary = null) {
@@ -577,6 +611,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         demoLedger = null;
         lastCritic = null;
         lastWiAudit = null;
+        lastProjectionAmbient = null;
+        lastProjectionSwipeRules = [];
         lastWiEvaluations = [];
         lastUserEvents = [];
         decisionCache.clear();
@@ -981,9 +1017,13 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             }
 
             const ambient = extractRecentAmbientConstraints(chatArr, framed.events, sceneSummary);
+            lastProjectionAmbient = ambient;
+            lastProjectionSwipeRules = activeSwipeRules;
+            const wiIsolationRules = buildSanitizedWorldInfoIsolationRules(lastWiAudit, workLedger);
             lastProjection = buildEpistemicProjection(workLedger, {
                 ambientConstraints: ambient,
                 swipeCorrectionRules: activeSwipeRules,
+                worldInfoIsolationRules: wiIsolationRules,
             });
             if (!settings.shadowMode && settings.enableEpistemicProjection) {
                 applyEpistemicPromptInjection(lastProjection.text);
@@ -1452,6 +1492,18 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         rebuildLoadedWiEntriesList();
         loadedWiChatId = currentChatId;
         lastWiAudit = auditNativeWorldInfoActivation(batch, currentLedger, wiSidecarMap, currentChatId, loadedWiEntries);
+        const wiIsolationRules = buildSanitizedWorldInfoIsolationRules(lastWiAudit, currentLedger);
+        const hadGuard = Boolean(lastProjection?.text && lastProjection.text.includes('<WORLDINFO_ISOLATION_GUARD>'));
+        if (wiIsolationRules.length > 0 || hadGuard) {
+            lastProjection = buildEpistemicProjection(currentLedger, {
+                ambientConstraints: lastProjectionAmbient || {},
+                swipeCorrectionRules: lastProjectionSwipeRules,
+                worldInfoIsolationRules: wiIsolationRules,
+            });
+            if (settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection) {
+                applyEpistemicPromptInjection(lastProjection.text);
+            }
+        }
         bus.update({ lastWiAudit });
         notifyUI();
     }

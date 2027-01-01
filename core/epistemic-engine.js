@@ -211,11 +211,30 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
 
     let count = 0;
 
-    // 1. 主场景物理在场探针（三态区分：首次自动发现无偏置 / 此前在场带场景切换退出 / 此前离场需明确到场）
+    // 1. 主场景物理在场探针（三态区分 + MVU 空间位置实时对照）
+    const mvuCurLoc = String(options.mvuDirectory?.currentLocation || '').trim();
+    const mvuLocByCharName = new Map();
+    if (options.mvuDirectory?.available) {
+        for (const mc of options.mvuDirectory.characters || []) {
+            if (!mc.location) continue;
+            mvuLocByCharName.set(String(mc.name || '').trim().toLowerCase(), mc.location);
+            for (const a of mc.aliases || []) {
+                mvuLocByCharName.set(String(a || '').trim().toLowerCase(), mc.location);
+            }
+        }
+    }
+
     for (const ch of characters) {
         if (count >= maxQuestions) break;
         const qId = `ep_pres_${safeProbeId(ch.id)}`;
         const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
+        const mvuCharLoc =
+            mvuLocByCharName.get(String(ch.name || '').trim().toLowerCase()) ||
+            (ch.aliases || []).map((a) => mvuLocByCharName.get(String(a || '').trim().toLowerCase())).find(Boolean) ||
+            '';
+        const mvuSpatialHint = mvuCharLoc
+            ? `【MVU空间参考：${mvuCurLoc ? `主角在「${mvuCurLoc}」，` : ''}该角色在「${mvuCharLoc}」】`
+            : '';
         const isUnverifiedAuto = Boolean(ch.autoDiscovered && ch.presenceVerified === false);
         const prevStateHint = isUnverifiedAuto
             ? '【新发现角色，尚无位置记录：请完全依据正文客观判断其是否亲自在主角所在的主场景现场；仅通过广播喇叭、电话、书信、监控、幻象、梦境或他人转述出声的均不算亲自在场，必须判 false】'
@@ -224,10 +243,10 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
               : '【当前已知状态：该角色此前处于离场状态；只有本轮明确描写其亲自来到现场、推门进入或就在门边可听见声音时，才判定为在场 (true)；仅通过广播/电话/传闻/回忆/幻象提及仍判 false】';
         questions[qId] = {
             type: 'noul',
-            instructions: `根据 <RECENT_TURNS>、<ACTIVE_SCENE> 与 <LATEST_ACTION>（不含 <PARALLEL_MEANWHILE_SCENE>），判断角色「${ch.name}」${aliasHint}此刻是否亲自处于主角所在主场景的物理范围内（能直接听见或看见主场景言行）？${prevStateHint}`,
+            instructions: `根据 <RECENT_TURNS>、<ACTIVE_SCENE> 与 <LATEST_ACTION>（不含 <PARALLEL_MEANWHILE_SCENE>），判断角色「${ch.name}」${aliasHint}此刻是否亲自处于主角所在主场景的物理范围内（能直接听见或看见主场景言行）？${mvuSpatialHint}${prevStateHint}`,
             criteria: {
                 true_description: `${ch.name}亲自在主场景现场、门边/走廊门缝可直接听见看见主角，或此前已在场且双方均未离开当前场景。`,
-                false_description: `${ch.name}已离开、主角已离开原场景回到独处空间（如回房睡觉）、${ch.name}仅通过广播/电话/幻象/回忆/传闻出现、仅在平行幕后场景中，或此前已离场且本轮并未到场。`,
+                false_description: `${ch.name}已离开、身处与主角不同的遥远地点、主角已离开原场景回到独处空间（如回房睡觉）、${ch.name}仅通过广播/电话/幻象/回忆/传闻出现、仅在平行幕后场景中，或此前已离场且本轮并未到场。`,
             },
         };
         probeMap[qId] = { kind: 'presence', charId: ch.id };
@@ -542,12 +561,15 @@ export function buildEpistemicProjection(ledger, options = {}) {
     const swipeCorrectionRules = Array.isArray(options.swipeCorrectionRules)
         ? options.swipeCorrectionRules.map((r) => sanitizeProjectionText(r)).filter(Boolean)
         : [];
+    const worldInfoIsolationRules = Array.isArray(options.worldInfoIsolationRules)
+        ? options.worldInfoIsolationRules.map((r) => sanitizeProjectionText(r)).filter(Boolean)
+        : [];
 
     const focusChars = options.povCharacterId
         ? characters.filter((c) => c.id === options.povCharacterId)
         : characters.filter((c) => c.present);
 
-    if (focusChars.length === 0 && ambientLines.length === 0 && swipeCorrectionRules.length === 0) {
+    if (focusChars.length === 0 && ambientLines.length === 0 && swipeCorrectionRules.length === 0 && worldInfoIsolationRules.length === 0) {
         return {
             text: '',
             includedCharacters: [],
@@ -582,6 +604,12 @@ export function buildEpistemicProjection(ledger, options = {}) {
                 sections.push(`【${safeName}${aliasPart} 当前认知边界】\n  - 仅凭眼前所见所闻做出反应，不掌握任何未公开内幕。`);
             }
         }
+    }
+
+    if (worldInfoIsolationRules.length > 0) {
+        sections.push(
+            `<WORLDINFO_ISOLATION_GUARD>\n以下世界书设定仅作上帝视角背景参考，严禁未获知情权的在场角色将其当作自身记忆直接提及或暗示：\n${worldInfoIsolationRules.map((r) => `  - ${r}`).join('\n')}\n</WORLDINFO_ISOLATION_GUARD>`,
+        );
     }
 
     if (swipeCorrectionRules.length > 0) {

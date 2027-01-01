@@ -1,15 +1,15 @@
-# Veil-TT (v0.7.0)
+# Veil-TT (v0.8.0)
 
 兼容 **TauriTavern（TT 酒馆）**、**原版 SillyTavern** 与 **咕咕酒馆（GuGu Universe）** 的**全自动反全知**防读心、防剧透扩展，基于 Google **Gemini Decisions API**（支持 `gemini-decision-1` 与 `gemini-decision-2`）。
 
 ## 主要功能
-1. **开箱即自动反全知（支持 MVU 变量联动）**：默认开启自动发现，无需手动填表——自动读取 MVU 角色名录、主角自称与当前所在地点（无 MVU 卡则走「本地粗召回 + 决策模型语义核验」），精准识别真实 NPC 并区分本人在场与广播/电话/梦境/异地，长局自动淘汰冷门龙套不卡槽位，随 Swipe / 删除 / 编辑无损回滚。
+1. **开箱即自动反全知（支持 MVU 角色/外号/空间联动）**：默认开启自动发现，无需手动填表——自动读取 MVU 角色名录、外号/马甲、主角与 NPC 实时所在地点（无 MVU 卡则走「本地粗召回 + 决策模型语义核验」），支持 48 人大账本热路径动态聚焦、外号分身自动合并与智能秘密生命周期管理（近重复去重 + 优先淘汰已公开旧事），随 Swipe / 删除 / 编辑无损回滚。
 2. **防读心与 Swipe 自动纠偏闭环**：AI 回复完成后自动检查越权泄密、偷听玩家内心独白与平行场景串台；抓到严重越权时发出轻量提示，并在你点击刷卡（Swipe）重生成时自动注入脱敏纠偏约束，压制重复穿帮。
 3. **三端自适应存储与网络路由**：
    - **TauriTavern**：使用原生扩展存储与 `/proxy/` 通道；
    - **原版 SillyTavern**：使用原生 IndexedDB 持久化账本与独立凭据仓（不占 `localStorage` 配额），网络默认优先直连，自动对接 `worldNames` / `loadWorldInfo` 与 `WORLD_INFO_ACTIVATED`；
    - **咕咕酒馆（GuGu Universe）**：使用原生 IndexedDB + 移动端全屏响应式面板 + `/proxy/` 转发与 `registerSlashCommand` / `generate_interceptor` 原生挂载。
-4. **可视化知情权矩阵 & 原生世界书防泄密**：支持手动微调角色知情阶段、单格锁定、JSON 备份导入导出、按需单本加载世界书与原生激活泄密审计。
+4. **可视化知情权矩阵 & 原生世界书防泄密隔离盾**：支持手动微调角色知情阶段、编辑角色外号、单格锁定、多世界书与 MOD 书自动加载与词条内容预览；原生世界书激活若触发未公开敏感设定（含换词表述检测），实时自动注入脱敏 `<WORLDINFO_ISOLATION_GUARD>` 隔离约束，不剧透真相也能拦住角色借世界书全知。
 5. **统一只读语义总线 (`window.VEIL` / `veil`)**：供 EJS 模板与 MVU 脚本读取脱敏后的实时状态（`VEIL.knows()`、`VEIL.knowsTruth()`、`VEIL.suspects()`、`VEIL.isCombatActive()`）。
 
 ## 安装

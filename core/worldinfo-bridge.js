@@ -443,9 +443,56 @@ export function evaluateWorldInfoProbes({
     };
 }
 
+const WI_STOP_TOKENS = new Set([
+    '已经', '正在', '曾经', '并且', '但是', '不过', '因为', '所以', '如果', '其实', '确实', '亲自', '暗中', '悄悄', '偷偷', '私下', '没有', '不是', '不能', '不会', '自己', '他们', '她们', '我们', '你们', '那个', '这个', '一个', '一些', '事情', '真相', '秘密',
+]);
+
+function extractFactCoreTokens(text) {
+    const clean = String(text || '')
+        .replace(/[“”"‘’'《》「」『』（）()【】\[\]，,。！？!?：:；;\s]+/g, ' ')
+        .trim();
+    if (clean.length < 4) return [];
+    const tokens = new Set();
+    // 提取英文词（长度 >= 3）
+    for (const m of clean.matchAll(/[A-Za-z][A-Za-z0-9_-]{2,}/g)) {
+        tokens.add(m[0].toLowerCase());
+    }
+    // 按常见汉语虚词先切开实词片段，再做滑动 2-gram，避免步进 2 把“毒酒/国王”切散
+    const splitByFunc = clean.replace(/[的了是在并把被将向对与和给让说称道已曾为于着过这那之其]/g, ' ');
+    for (const m of splitByFunc.matchAll(/[一-龥]{2,}/g)) {
+        const seg = m[0];
+        if (seg.length === 2) {
+            if (!WI_STOP_TOKENS.has(seg)) tokens.add(seg);
+            continue;
+        }
+        for (let i = 0; i <= seg.length - 2; i += 1) {
+            const bi = seg.slice(i, i + 2);
+            if (!WI_STOP_TOKENS.has(bi)) tokens.add(bi);
+        }
+    }
+    return [...tokens];
+}
+
+function doesContentRevealFact(content, fact) {
+    const text = String(content || '');
+    const truth = String(fact?.truth || '').trim();
+    if (!text || truth.length < 4) return false;
+    // 1. 直接子串命中（兼容短真相与原句引用）
+    if (text.includes(truth.slice(0, Math.min(10, truth.length)))) return true;
+    // 2. 换词表述的关键词重叠检测（命中 >= 3 个核心词块，或命中 >= 2 且占比 >= 0.40）
+    const tokens = extractFactCoreTokens(truth);
+    if (tokens.length < 2) return false;
+    const lowerText = text.toLowerCase();
+    let hitCount = 0;
+    for (const tok of tokens) {
+        if (lowerText.includes(tok)) hitCount += 1;
+    }
+    return hitCount >= 2 && (hitCount >= 3 || hitCount / tokens.length >= 0.4);
+}
+
 /**
- * 审计 TT 原生世界书实际激活批次是否存在泄密风险
- * （TT 推送的 WorldInfoActivationEntry 仅含 world/uid/displayName 不含 content，自动从 loadedEntries 补齐正文！）
+ * 审计原生世界书实际激活批次是否存在泄密风险（兼容 TT / 原版 ST / 咕咕酒馆）
+ * 支持显式绑定命中 + 关键词重叠防换词漏检，并自动从 loadedEntries 补齐正文！
  */
 export function auditNativeWorldInfoActivation(activationBatch, ledger, sidecarMap = {}, chatId = 'default', loadedEntries = []) {
     const warnings = [];
@@ -477,7 +524,7 @@ export function auditNativeWorldInfoActivation(activationBatch, ledger, sidecarM
 
         for (const fact of facts) {
             const linked = meta?.linkedFactId && meta.linkedFactId === fact.id;
-            const truthHit = fact.truth && fact.truth.length >= 4 && content.includes(fact.truth.slice(0, Math.min(10, fact.truth.length)));
+            const truthHit = doesContentRevealFact(content, fact);
             if (!linked && !truthHit) continue;
 
             const unauthorized = presentChars.filter((c) => needsCriticAudit(fact, getBelief(ledger, c.id, fact.id)));
@@ -493,7 +540,8 @@ export function auditNativeWorldInfoActivation(activationBatch, ledger, sidecarM
                     comment: displayTitle,
                     factId: fact.id,
                     factTitle: fact.title,
-                    unauthorizedNames: unauthorized.map((c) => c.name),
+                    factPublicLabel: fact.publicLabel || '某件未公开内幕',
+                    unauthorizedNames: unauthorized.map((u) => u.name),
                     reason: `词条包含秘密「${fact.title}」，但当前在场的 ${blockedDetails.join('、')} 尚未掌握完整真相。`,
                 });
             }

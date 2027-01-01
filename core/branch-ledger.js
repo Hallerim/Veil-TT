@@ -411,8 +411,26 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
                     }
                     activeFactsMap.set(nf.id, nf);
                 }
-                while (autoFactOrder.length > 12) {
-                    const oldestId = autoFactOrder.shift();
+                // 活跃自动秘密上限扩容至 16 条：超限时优先淘汰“已几乎全员公开”的旧秘密，死保仍有角色不知情的核心秘密！
+                while (autoFactOrder.length > 16) {
+                    const trackedChars = (ledger.characters || []).filter((c) => !c.isPlayer);
+                    let victimIdx = 0;
+                    if (trackedChars.length > 0) {
+                        let bestEvictScore = -1;
+                        for (let ai = 0; ai < autoFactOrder.length; ai++) {
+                            const candId = autoFactOrder[ai];
+                            const knownCnt = trackedChars.filter((c) => beliefs[`${c.id}::${candId}`]?.knowsTruth).length;
+                            const knownRatio = knownCnt / trackedChars.length;
+                            // 越接近全员公开（无信息不对称）且越老，越优先淘汰
+                            const ageBonus = (autoFactOrder.length - ai) / autoFactOrder.length;
+                            const evictScore = knownRatio * 2 + ageBonus * 0.5;
+                            if (evictScore > bestEvictScore) {
+                                bestEvictScore = evictScore;
+                                victimIdx = ai;
+                            }
+                        }
+                    }
+                    const [oldestId] = autoFactOrder.splice(victimIdx, 1);
                     if (oldestId && activeFactsMap.get(oldestId)?.autoDiscovered) {
                         activeFactsMap.delete(oldestId);
                     }

@@ -286,25 +286,41 @@ export function summarizeCoreSceneAnswers(answers = {}, activeEvents = [], optio
     const hostilityEval = evaluateScoreDistribution(answers.sc_hostility, 3);
     const deceptionProb = clampProb(answers.sc_deception?.noul);
 
+    const hasStrongNonRealEvent = eventAssessments.some((ev) => ev.nowReal <= 0.25 && ev.nowRealStatus === 'ok');
+    const hasStrongRealEvent = eventAssessments.some((ev) => ev.nowReal >= 0.70 && ev.nowRealStatus === 'ok');
+    // 只有当所有事件都发生冲突或缺少清晰现实事件兜底时，才因单条无关句的轻微冲突否定整回合现实层
+    const fatalConflict = conflictCount > 0 && !hasStrongRealEvent;
+
     let realityLayer = realityEval.choice || 'main_reality';
     let realityConfidence = realityEval.confidence;
-    let realityAccepted = realityEval.accepted && conflictCount === 0;
+    let realityAccepted = realityEval.accepted && !fatalConflict;
+
+    // 5 分类协同确认：若 sc_reality 首选为 main_reality 且大幅领先次选 (margin >= 0.20, conf >= 0.42)，
+    // 无任何非现实事件 (nowReal <= 0.25)，且至少一条主场景事件经正反双验确认为此刻现实 (nowReal >= 0.70)，则认可为当下现实
+    if (
+        !realityAccepted &&
+        !fatalConflict &&
+        realityLayer === 'main_reality' &&
+        realityConfidence >= 0.42 &&
+        realityEval.margin >= 0.20 &&
+        !hasStrongNonRealEvent &&
+        hasStrongRealEvent
+    ) {
+        realityAccepted = true;
+    }
 
     // 跨层双保险：若场景级暂判 main_reality，但存在经正反双向校验明确为非现实的核心事件 (nowReal <= 0.25)，
     // 且场景概率分布已给出明确非现实信号，则自动将现实层级升级为最高非现实层，防止“入睡→梦境泄密→惊醒”穿透！
-    if (realityLayer === 'main_reality') {
-        const hasStrongNonRealEvent = eventAssessments.some((ev) => ev.nowReal <= 0.25 && ev.nowRealStatus === 'ok');
-        if (hasStrongNonRealEvent) {
-            const probs = answers.sc_reality?.probabilities || {};
-            const nonRealCandidates = ['dream_illusion', 'flashback', 'hypothetical']
-                .map((k) => ({ key: k, prob: clampProb(probs[k]) }))
-                .sort((a, b) => b.prob - a.prob);
-            const nonRealSum = nonRealCandidates.reduce((acc, item) => acc + item.prob, 0);
-            if (nonRealCandidates[0].prob >= 0.15 || nonRealSum >= 0.20) {
-                realityLayer = nonRealCandidates[0].key;
-                realityConfidence = Math.max(realityConfidence, nonRealCandidates[0].prob);
-                realityAccepted = conflictCount === 0;
-            }
+    if (realityLayer === 'main_reality' && hasStrongNonRealEvent) {
+        const probs = answers.sc_reality?.probabilities || {};
+        const nonRealCandidates = ['dream_illusion', 'flashback', 'hypothetical']
+            .map((k) => ({ key: k, prob: clampProb(probs[k]) }))
+            .sort((a, b) => b.prob - a.prob);
+        const nonRealSum = nonRealCandidates.reduce((acc, item) => acc + item.prob, 0);
+        if (nonRealCandidates[0].prob >= 0.15 || nonRealSum >= 0.20) {
+            realityLayer = nonRealCandidates[0].key;
+            realityConfidence = Math.max(realityConfidence, nonRealCandidates[0].prob);
+            realityAccepted = conflictCount === 0;
         }
     }
 

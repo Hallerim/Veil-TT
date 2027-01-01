@@ -609,6 +609,31 @@ export function buildAutoSecretProbes(events = [], options = {}) {
     return { questions, probeMap };
 }
 
+function buildCharBigrams(str) {
+    const clean = String(str || '').replace(/[“”"‘’'《》「」『』（）()，,。！？!?：:；;\s]+/g, '').toLowerCase();
+    const set = new Set();
+    for (let i = 0; i < clean.length - 1; i++) {
+        set.add(clean.slice(i, i + 2));
+    }
+    return set;
+}
+
+function isNearDuplicateTruth(a, b) {
+    const sa = String(a || '').trim();
+    const sb = String(b || '').trim();
+    if (!sa || !sb) return false;
+    if (sa.includes(sb.slice(0, 18)) || sb.includes(sa.slice(0, 18))) return true;
+    const ba = buildCharBigrams(sa);
+    const bb = buildCharBigrams(sb);
+    if (ba.size < 4 || bb.size < 4) return false;
+    let inter = 0;
+    for (const g of ba) {
+        if (bb.has(g)) inter += 1;
+    }
+    const union = ba.size + bb.size - inter;
+    return union > 0 && inter / union >= 0.55;
+}
+
 /**
  * 评估自动私密事件探针，生成可随分支账本回滚的 autoFacts 与初始知情权分配
  */
@@ -641,27 +666,47 @@ export function evaluateAutoSecretDetections({
         const p = answers?.[qId]?.noul;
         if (typeof p !== 'number' || !Number.isFinite(p) || p < threshold) continue;
 
-        // 对主场景事件额外检查公开可见性（若本轮有对应的 ev_XXX_public 探针且明确低于 0.55，说明属于未公开心理/隐秘动作，不授给在场他人！）
+        // 事件级现实核验：若该主场景事件自身在正反核验中发生冲突或已被判为非现实 (< 0.50)，绝不注册为自动秘密
+        if (info.scene === 'main' && info.eventId && Array.isArray(sceneSummary?.events)) {
+            const evEval = sceneSummary.events.find((e) => e.id === info.eventId);
+            if (evEval && (evEval.nowRealStatus === 'conflict' || evEval.nowReal < 0.5)) {
+                continue;
+            }
+        }
+
+        // 对主场景事件检查公开可见性：
+        // 1) ev_XXX_public < 0.55：决策模型直接判定为非公开隐秘动作；
+        // 2) ev_XXX_public < 0.72 且文本含明确“偷偷/悄悄/趁人转身/偷藏”等背身隐蔽动作词：保守视为隐秘动作；
+        // 这类事件照常登记为自动秘密，但绝不能因为“在场”就把真相误授给在场旁观者！
+        let isCovertMain = false;
         if (info.scene === 'main' && info.eventId) {
             const pubAns = answers?.[`ev_${info.eventId}_public`]?.noul;
-            if (typeof pubAns === 'number' && Number.isFinite(pubAns) && pubAns < 0.55) {
-                continue;
+            const hasCovertCue =
+                /(?:偷偷|悄悄|暗中|背着|趁.{0,12}(?:不注意|不备|转身|背身|离开|没看|没注意)|没人看见|无人看见|偷藏|暗自藏|藏进)/i.test(
+                    String(info.text || ''),
+                );
+            if (typeof pubAns === 'number' && Number.isFinite(pubAns)) {
+                if (pubAns < 0.55 || (pubAns < 0.72 && hasCovertCue)) {
+                    isCovertMain = true;
+                }
+            } else if (hasCovertCue) {
+                isCovertMain = true;
             }
         }
 
         const cleanTruth = String(info.text || '').trim().slice(0, 120);
         if (cleanTruth.length < 8) continue;
 
-        // 幂等去重：已有相同或高度重叠的秘密则不重复创建
+        // 幂等去重：已有相同或高相似度 (2-gram Jaccard >= 0.55) 秘密则不重复创建
         const factId = `auto_f_${shortHash(cleanTruth).slice(0, 8)}`;
         if (ignoredSet.has(factId) || existingFactIds.has(factId)) continue;
-        if (existingTruths.some((t) => t && (t.includes(cleanTruth.slice(0, 18)) || cleanTruth.includes(t.slice(0, 18))))) {
+        if (existingTruths.some((t) => isNearDuplicateTruth(t, cleanTruth))) {
             continue;
         }
 
         const isMw = info.scene === 'meanwhile';
 
-        // 只有当存在信息不对称（平行场景，或者主场景确实有离场角色，或者明确属于私下秘密）时注册
+        // 只有当存在信息不对称（平行场景、背身隐秘动作、主场景有离场角色，或高置信私密事件）时注册
         const hasAbsentChar = characters.some((ch) => {
             const pr = isMw
                 ? mwPresenceMap.has(ch.id) ? mwPresenceMap.get(ch.id) : 0
@@ -669,8 +714,8 @@ export function evaluateAutoSecretDetections({
             return pr < 0.45;
         });
 
-        // 即使当前所有已追踪角色都在场，高置信私密事件 (>= 0.85) 也值得记录，以便后续新入场角色自动受防全知保护
-        if (!isMw && !hasAbsentChar && p < 0.85) continue;
+        // 即使当前所有已追踪角色都在场，高置信私密事件 (>= 0.85) 或背身隐秘动作 (isCovertMain) 也值得记录，以防在场或新入场角色全知读心
+        if (!isMw && !isCovertMain && !hasAbsentChar && p < 0.85) continue;
 
         // 自动清理前导时间/过渡状语，让面板标题一眼能看懂具体发生了什么秘密
         const titleBody = cleanTruth
@@ -687,6 +732,7 @@ export function evaluateAutoSecretDetections({
             sensitivity: 'secret',
         });
         fact.autoDiscovered = true;
+        fact.covert = isCovertMain;
         fact.originNodeKey = originNodeKey;
         fact.originScene = info.scene;
 
@@ -694,23 +740,27 @@ export function evaluateAutoSecretDetections({
         existingFactIds.add(factId);
         existingTruths.push(cleanTruth);
 
-        // 自动分配知情权：当下身处对应场景的角色自动获知，未在场角色保持 unaware！
-        for (const ch of characters) {
-            const pr = isMw
-                ? mwPresenceMap.has(ch.id) ? mwPresenceMap.get(ch.id) : 0
-                : presenceMap.has(ch.id) ? presenceMap.get(ch.id) : ch.present ? 0.85 : 0.1;
+        // 自动分配知情权：
+        // - 背身隐秘动作 (isCovertMain)：现场旁观者并未看见，绝不因在场而误授 known！
+        // - 公开可见的现场密谋/平行幕后事件：当下身处对应场景的角色自动获知，未在场角色保持 unaware！
+        if (!isCovertMain) {
+            for (const ch of characters) {
+                const pr = isMw
+                    ? mwPresenceMap.has(ch.id) ? mwPresenceMap.get(ch.id) : 0
+                    : presenceMap.has(ch.id) ? presenceMap.get(ch.id) : ch.present ? 0.85 : 0.1;
 
-            if (pr >= 0.65) {
-                beliefUpdates[`${ch.id}::${factId}`] = {
-                    awareness: 'known',
-                    maxClueLevel: -1,
-                    acquiredClueIds: [],
-                    knowsTruth: true,
-                    falseText: '',
-                    evidence: `自动捕获：事件发生时身处${isMw ? '平行场景' : '现场'}`,
-                    locked: false,
-                    updatedAt: Date.now(),
-                };
+                if (pr >= 0.65) {
+                    beliefUpdates[`${ch.id}::${factId}`] = {
+                        awareness: 'known',
+                        maxClueLevel: -1,
+                        acquiredClueIds: [],
+                        knowsTruth: true,
+                        falseText: '',
+                        evidence: `自动捕获：事件发生时身处${isMw ? '平行场景' : '现场'}`,
+                        locked: false,
+                        updatedAt: Date.now(),
+                    };
+                }
             }
         }
     }

@@ -1499,14 +1499,17 @@ test('v0.3.1-1: 回归测试——检查点保留自动秘密 + 投影 XML 逃�
     });
     assert.equal(ghostCheck.some((c) => c.name.includes('亲口')), false);
 
-    // 5. ATK-5: 主场景非公开隐秘动作 (ev_E01_public=0.15) 绝不误捕成新秘密授给刚进门的旁观者
+    // 5. ATK-5: 主场景非公开隐秘动作 (ev_E01_public=0.15) 可登记为隐秘秘密，但绝不因“在场”而误授给在场旁观者！
     const detNonPublic = evaluateAutoSecretDetections({
         answers: { as_sec_E01: { noul: 0.92 }, ev_E01_public: { noul: 0.15 } },
         probeMap: { as_sec_E01: { kind: 'auto_secret_main', eventId: 'E01', text: '蕾娜塔悄悄捏紧了口袋里的糖果。', scene: 'main' } },
         ledger: l1,
+        presenceMap: new Map([['c1', 0.95]]),
         sceneSummary: { realityLayer: 'main_reality', realityAccepted: true },
     });
-    assert.equal(detNonPublic.addedFacts.length, 0);
+    assert.equal(detNonPublic.addedFacts.length, 1);
+    assert.equal(detNonPublic.addedFacts[0].covert, true);
+    assert.equal(Object.keys(detNonPublic.beliefUpdates).length, 0, '背身隐秘动作绝不能授给在场旁观者！');
 });
 
 test('v0.3.2-1: 回归测试——短<story>标题不吞正文 + 梦境首尾过渡跨层双保险 + 群像卡名/玩家自称过滤 + 新发现角色无虚假在场惯性 + 长文中段秘密采样', async () => {
@@ -2209,4 +2212,217 @@ test('v0.7.0-1: 48 人大账本热路径动态聚焦 + MVU 外号/表层姓名/�
     // 投影文本携带外号，防主 LLM 借外号绕过认知限制
     const proj = buildEpistemicProjection(mergedLed);
     assert.equal(proj.text.includes('陈墨瞳（又名：诺诺'), true);
+});
+
+test('v0.8.0-1: 原生世界书换词防泄密隔离盾 + 自动秘密近重复去重 + 16 条智能淘汰 + MVU 空间参考探针', async () => {
+    const { auditNativeWorldInfoActivation } = await import('../core/worldinfo-bridge.js');
+    const { evaluateAutoSecretDetections } = await import('../core/auto-discovery.js');
+
+    // 1. 原生世界书换词泄密检测 + runtime 实时注入脱敏 <WORLDINFO_ISOLATION_GUARD>（绝不泄露真相！）
+    const demoLed = createDemoMysteryPreset('chat_wi_guard_v080');
+    const wiLeakContent = '档案记载：当年亚瑟公爵暗中调配了一壶毒酒，在宴席上借机毒死了国王。';
+    const auditRes = auditNativeWorldInfoActivation(
+        {
+            entries: [
+                {
+                    world: '宫廷密档',
+                    uid: '99',
+                    comment: '先王驾崩内幕',
+                    // 刻意换词改写，与真相原文“公爵亲自准备了毒酒并毒死了国王”无 10 字连续子串，但核心词重叠
+                    content: wiLeakContent,
+                },
+            ],
+        },
+        demoLed,
+        {},
+        'chat_wi_guard_v080',
+        [],
+    );
+    assert.equal(auditRes.warnings.length, 1);
+    assert.equal(auditRes.warnings[0].comment, '先王驾崩内幕');
+    assert.equal(auditRes.warnings[0].unauthorizedNames.includes('王后'), true);
+    assert.equal(auditRes.warnings[0].unauthorizedNames.includes('公爵'), false);
+
+    const injectedPrompts = [];
+    const ttStore = createMockTTStore();
+    const rt = createVeilRuntime({
+        store: createVeilStore({ win: {}, ttStore }),
+        client: createDecisionsClient({
+            fetch: async () => new Response(JSON.stringify({ answers: {} }), { status: 200 }),
+        }),
+        bus: createSemanticBus({}),
+        host: {
+            getChatId: () => 'chat_wi_guard_v080',
+            getChatArray: () => [{ is_user: true, name: 'Player', mes: '宫殿里灯火通明。', swipe_id: 0 }],
+            setExtensionPrompt: (key, text) => injectedPrompts.push({ key, text }),
+            loadWorldInfoEntries: async () => ({ available: false, entries: [], worlds: [] }),
+        },
+    });
+    await rt.controller.updateSettings(
+        { enabled: true, shadowMode: false, enableEpistemicProjection: true, endpoint: 'https://gw.test/v1beta/decisions', proxyMode: 'direct' },
+        'test-key',
+    );
+    await rt.loadLedgerForChat('chat_wi_guard_v080');
+    await rt.controller.importLedgerJson(JSON.stringify(demoLed));
+
+    injectedPrompts.length = 0;
+    await rt.handleNativeWorldInfoBatch({
+        entries: [
+            {
+                world: '宫廷密档',
+                uid: '99',
+                comment: '先王驾崩内幕',
+                content: wiLeakContent,
+            },
+        ],
+    });
+    const guardInject = injectedPrompts.find((p) => p.key === 'veil_epistemic_projection');
+    assert.ok(guardInject, '检测到世界书泄密后应立刻注入隔离投影');
+    assert.equal(guardInject.text.includes('<WORLDINFO_ISOLATION_GUARD>'), true);
+    const guardBlock = guardInject.text.match(/<WORLDINFO_ISOLATION_GUARD>[\s\S]*?<\/WORLDINFO_ISOLATION_GUARD>/)?.[0] || '';
+    assert.equal(guardBlock.includes('先王驾崩内幕'), true);
+    assert.equal(guardBlock.includes('王后'), true);
+    assert.equal(guardBlock.includes('毒酒'), false, '隔离盾严禁直接把秘密真相关键词泄漏给未授权角色！');
+
+    // 新一轮原生世界书无泄密时，旧的 <WORLDINFO_ISOLATION_GUARD> 应立即自动清除
+    injectedPrompts.length = 0;
+    await rt.handleNativeWorldInfoBatch({
+        entries: [{ world: '宫廷密档', uid: '100', comment: '宫廷礼仪', content: '晚宴七点准时开席，宾客需着正装。' }],
+    });
+    const clearedInject = injectedPrompts.find((p) => p.key === 'veil_epistemic_projection');
+    assert.ok(clearedInject);
+    assert.equal(clearedInject.text.includes('<WORLDINFO_ISOLATION_GUARD>'), false);
+
+    // 2. 自动秘密近重复去重（2-gram Jaccard 拦截换词重复入账）
+    const dedupLed = createEmptyBranchLedger('dedup_secret_test');
+    dedupLed.facts = [
+        normalizeFact({
+            id: 'auto_fact_exist',
+            title: '陆明非深夜悄悄在密室销毁了实验档案',
+            publicLabel: '某件未公开私事',
+            truth: '陆明非深夜悄悄在密室里烧毁了全部实验档案',
+            autoDiscovered: true,
+        }),
+    ];
+    const dupDet = evaluateAutoSecretDetections({
+        answers: { as_sec_E01: { noul: 0.94 } },
+        probeMap: {
+            as_sec_E01: {
+                kind: 'auto_secret_main',
+                eventId: 'E01',
+                text: '陆明非深夜悄悄在密室里烧毁了实验档案和记录',
+                scene: 'main',
+            },
+        },
+        ledger: dedupLed,
+        sceneSummary: { realityLayer: 'main_reality', realityAccepted: true },
+    });
+    assert.equal(dupDet.addedFacts.length, 0, '近重复表述的同一秘密不应被重复登记为新秘密');
+
+    // 3. 自动秘密容量提升至 16 条，且淘汰优先清理“已公开旧秘密”而非“仍严格保密的早期核心秘密”
+    const smartLed = createEmptyBranchLedger('smart_evict_16');
+    smartLed.characters = [
+        { id: 'c1', name: '甲', aliases: [], isPlayer: false, present: true, initialPresent: true },
+        { id: 'c2', name: '乙', aliases: [], isPlayer: false, present: true, initialPresent: true },
+    ];
+    const chatSeq = [];
+    for (let i = 0; i < 17; i++) {
+        const msg = { is_user: true, name: 'Player', mes: `第 ${i} 回合发生隐秘事件编号${i}`, swipe_id: 0 };
+        chatSeq.push(msg);
+        const nodeKey = makeMessageNodeKey(msg, i, chatSeq);
+        const factId = `auto_f_${i}`;
+        const beliefUpdates = {};
+        if (i === 1) {
+            // 让第 1 号较早秘密变成“在场所有人都已知真相”（广为人知）
+            beliefUpdates[`c1::${factId}`] = { awareness: 'known', knowsTruth: true, maxClueLevel: -1 };
+            beliefUpdates[`c2::${factId}`] = { awareness: 'known', knowsTruth: true, maxClueLevel: -1 };
+        }
+        commitNodeDelta(
+            smartLed,
+            nodeKey,
+            {
+                messageIndex: i,
+                swipeId: 0,
+                source: 'user',
+                addedFacts: [
+                    normalizeFact({
+                        id: factId,
+                        title: `隐秘事件${i}`,
+                        publicLabel: '某件隐秘事',
+                        truth: `隐秘真相内容${i}`,
+                        autoDiscovered: true,
+                    }),
+                ],
+                beliefUpdates,
+            },
+            { chatArr: chatSeq },
+        );
+    }
+    syncLedgerWithChat(smartLed, chatSeq);
+    const activeIds = smartLed.facts.map((f) => f.id);
+    assert.equal(activeIds.length, 16, '自动秘密活跃容量应为 16 条');
+    assert.equal(activeIds.includes('auto_f_0'), true, '仍处于严格保密状态的早期核心秘密应优先保留');
+    assert.equal(activeIds.includes('auto_f_1'), false, '已被全体知晓的旧秘密应优先淘汰让位');
+
+    // 4. ep_pres_* 在场探针融入 MVU 空间参考
+    const locLed = createEmptyBranchLedger('mvu_loc_probe_test');
+    locLed.characters = [
+        { id: 'c_chen', name: '陈墨瞳', aliases: ['诺诺'], isPlayer: false, present: true, initialPresent: true },
+    ];
+    const locProbes = buildEpistemicUpdateProbes(locLed, {
+        latestText: '陈墨瞳在电话里笑了笑。',
+        mvuDirectory: {
+            available: true,
+            currentLocation: '仕兰中学操场',
+            characters: [{ name: '陈墨瞳', aliases: ['诺诺'], location: '卡塞尔学院图书馆', present: false }],
+        },
+    });
+    const presQ = Object.values(locProbes.questions).find((q) => q.instructions.includes('陈墨瞳'));
+    assert.ok(presQ);
+    assert.equal(presQ.instructions.includes('MVU空间参考'), true);
+    assert.equal(presQ.instructions.includes('仕兰中学操场'), true);
+    assert.equal(presQ.instructions.includes('卡塞尔学院图书馆'), true);
+
+    // 5. 5 分类 sc_reality 协同确认 & 事件级去连坐：E01 闲聊轻微 conflict 不应连坐杀掉 E02 清晰现实隐秘动作，且背身偷藏不误授在场旁观者
+    const { summarizeCoreSceneAnswers } = await import('../core/probe-engine.js');
+    const mixedScene = summarizeCoreSceneAnswers(
+        {
+            ev_E01_now_real: { noul: 0.38 },
+            ev_E01_nonreal_chk: { noul: 0.28 },
+            ev_E01_public: { noul: 0.8 },
+            ev_E01_attack: { noul: 0.02 },
+            ev_E02_now_real: { noul: 0.76 },
+            ev_E02_nonreal_chk: { noul: 0.1 },
+            ev_E02_public: { noul: 0.63 },
+            ev_E02_attack: { noul: 0.02 },
+            sc_reality: {
+                choice: 'main_reality',
+                confidence: 0.49,
+                probabilities: { main_reality: 0.49, hypothetical: 0.21, flashback: 0.21, dream_illusion: 0.05, ooc_meta: 0.04 },
+            },
+            sc_tension: { score: 1, probabilities: [0.2, 0.7, 0.1, 0, 0], confidence: 0.7 },
+            sc_hostility: { score: 0, probabilities: [0.8, 0.2, 0, 0, 0], confidence: 0.8 },
+            sc_deception: { noul: 0.3 },
+        },
+        [
+            { id: 'E01', scene: 'main', channel: 'dialogue', text: '我在操场边听电话里的转述。' },
+            { id: 'E02', scene: 'main', channel: 'action', text: '趁楚子航转身拿水瓶，我偷偷把钥匙藏进鞋夹层。' },
+        ],
+    );
+    assert.equal(mixedScene.realityAccepted, true, 'E02 清晰现实时不应被 E01 轻度冲突连坐否定');
+    const covertLed = createEmptyBranchLedger('covert_secret_test');
+    covertLed.characters = [{ id: 'chu', name: '楚子航', aliases: [], isPlayer: false, present: true, initialPresent: true }];
+    const covertDet = evaluateAutoSecretDetections({
+        answers: { as_sec_E01: { noul: 0.9 }, as_sec_E02: { noul: 0.97 }, ev_E02_public: { noul: 0.63 } },
+        probeMap: {
+            as_sec_E01: { kind: 'auto_secret_main', eventId: 'E01', text: '我在操场边听电话里的转述。', scene: 'main' },
+            as_sec_E02: { kind: 'auto_secret_main', eventId: 'E02', text: '趁楚子航转身拿水瓶，我偷偷把钥匙藏进鞋夹层。', scene: 'main' },
+        },
+        ledger: covertLed,
+        presenceMap: new Map([['chu', 0.9]]),
+        sceneSummary: mixedScene,
+    });
+    assert.equal(covertDet.addedFacts.length, 1, '冲突句 E01 被拦截，清晰现实隐秘句 E02 应正常注册');
+    assert.equal(covertDet.addedFacts[0].covert, true);
+    assert.equal(Object.keys(covertDet.beliefUpdates).length, 0, '趁人转身偷藏动作绝不误授给在场的楚子航');
 });
