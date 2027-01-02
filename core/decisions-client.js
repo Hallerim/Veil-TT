@@ -169,133 +169,117 @@ export function buildOpenAIChatDecisionPayload({ model, input, questions = {}, i
 }
 
 function extractJsonObjectFromText(rawText) {
-    let text = String(rawText || '').trim();
-    if (!text) return null;
-    // 剥离推理模型可能输出的 <think>...</think>
-    text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-    // 剥离 ```json ... ``` 围栏
-    const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fence?.[1]) text = fence[1].trim();
+    const text = rawText.replace(/"(?:\\[\s\S]|[^"\\])*"|<(think|thought)>[\s\S]*?<\/\1>/gi,
+        (part, tag) => tag ? '' : part).trim();
+    const fence = text.match(/^```(?:json)?\s*([\s\S]*?)```$/i);
+    const body = fence ? fence[1].trim() : text;
     try {
-        const direct = JSON.parse(text);
-        return direct && typeof direct === 'object' && !Array.isArray(direct) ? direct : null;
+        const parsed = JSON.parse(body);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
     } catch {
-        // continue to brace scan
-    }
-    const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start >= 0 && end > start) {
+        // 兼容正文前后的说明文字，拒绝由数组或损坏的 JSON 包住的对象。
+        const wrapper = body.match(/^([^{}\[\]`]*)(\{[\s\S]*\})([^{}\[\]`]*)$/);
+        if (fence || !wrapper || !(wrapper[1].trim() || wrapper[3].trim())) return null;
         try {
-            const sliced = JSON.parse(text.slice(start, end + 1));
-            if (sliced && typeof sliced === 'object' && !Array.isArray(sliced)) return sliced;
+            return JSON.parse(wrapper[2]);
         } catch {
             return null;
         }
     }
+}
+
+function readChatNumber(value) {
+    if (typeof value === 'string' && /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) {
+        value = Number(value);
+    }
+    return isStrictFiniteNumber(value) ? value : null;
+}
+
+function readChatBoolean(value) {
+    if (typeof value === 'string') value = value.trim().toLowerCase();
+    if (value === true || value === 'true') return true;
+    if (value === false || value === 'false') return false;
     return null;
 }
 
+function firstAnswerField(answer, ...fields) {
+    const field = fields.find((key) => Object.hasOwn(answer, key));
+    return field === undefined ? undefined : answer[field];
+}
+
 /**
- * 将 OpenAI Chat 兼容响应解析并规整为与原生 Decisions API 完全一致的 rawAnswers 结构
+ * 将 OpenAI Chat 兼容响应解析并规整为与原生 Decisions API 一致的 rawAnswers 结构
  */
 export function parseOpenAIChatAnswers(chatResponse, requestedQuestions = {}) {
+    requestedQuestions = requestedQuestions || {};
     const choice0 = Array.isArray(chatResponse?.choices) ? chatResponse.choices[0] : null;
     if (choice0?.finish_reason === 'length' || choice0?.finish_reason === 'content_filter' || choice0?.message?.refusal) return null;
     let rawContent = choice0?.message?.content;
     if (Array.isArray(rawContent)) {
-        rawContent = rawContent.map((part) => (typeof part === 'string' ? part : part?.text || '')).join('\n');
+        rawContent = rawContent.map((part) => {
+            if (typeof part === 'string') return part;
+            return (part?.type == null || part.type === 'text' || part.type === 'output_text') && typeof part?.text === 'string' ? part.text : '';
+        }).join('');
     }
     if (typeof rawContent !== 'string' || !rawContent.trim()) return null;
 
     const parsed = extractJsonObjectFromText(rawContent);
     if (!parsed) return null;
+    const wrapped = !Object.hasOwn(requestedQuestions, 'answers') && Object.hasOwn(parsed, 'answers');
+    const root = wrapped ? parsed.answers : parsed;
+    if (!root || typeof root !== 'object' || Array.isArray(root)) return null;
 
-    const root = parsed.answers && typeof parsed.answers === 'object' && !Array.isArray(parsed.answers) ? parsed.answers : parsed;
     const normalized = {};
-
-    for (const [qId, spec] of Object.entries(requestedQuestions || {})) {
+    for (const [qId, spec] of Object.entries(requestedQuestions)) {
+        if (!Object.hasOwn(root, qId)) continue;
         const val = root[qId];
-        if (val === undefined || val === null) continue;
-
+        if (val == null || Array.isArray(val)) continue;
+        const record = typeof val === 'object';
         if (spec?.type === 'noul') {
-            let p = null;
-            if (typeof val === 'number' && Number.isFinite(val)) p = val;
-            else if (typeof val === 'boolean') p = val ? 0.95 : 0.05;
-            else if (val && typeof val === 'object') {
-                if (typeof val.noul === 'number' && Number.isFinite(val.noul)) p = val.noul;
-                else if (typeof val.probability === 'number' && Number.isFinite(val.probability)) p = val.probability;
-                else if (typeof val.prob === 'number' && Number.isFinite(val.prob)) p = val.prob;
-                else if (typeof val.value === 'boolean') p = val.value ? 0.92 : 0.08;
-                else if (typeof val.answer === 'boolean') p = val.answer ? 0.92 : 0.08;
-            }
-            if (p !== null && p >= 0 && p <= 1) {
-                normalized[qId] = {
-                    type: 'noul',
-                    noul: p,
-                    confidence: Number(Math.abs(p * 2 - 1).toFixed(4)),
-                };
-            }
-        } else if (spec?.type === 'choice') {
-            const criteriaMap = spec.criteria && typeof spec.criteria === 'object' ? spec.criteria : spec.choices;
-            const allowed = criteriaMap && typeof criteriaMap === 'object' ? Object.keys(criteriaMap) : [];
-            let ch = '';
-            let conf = 0.82;
-            let probs = null;
-            if (typeof val === 'string') {
-                ch = val.trim();
-            } else if (val && typeof val === 'object') {
-                ch = String(val.choice || val.value || val.answer || '').trim();
-                if (Object.hasOwn(val, 'confidence')) {
-                    if (!isProbability(val.confidence)) continue;
-                    conf = val.confidence;
-                }
-                if (Object.hasOwn(val, 'probabilities')) probs = val.probabilities;
-            }
-            if (ch && (allowed.length === 0 || allowed.includes(ch))) {
-                if (probs === null && allowed.length > 0) {
-                    probs = {};
-                    const rest = allowed.length > 1 ? Math.max(0, (1 - conf) / (allowed.length - 1)) : 0;
-                    for (const k of allowed) probs[k] = k === ch ? conf : Number(rest.toFixed(4));
-                }
-                normalized[qId] = {
-                    type: 'choice',
-                    choice: ch,
-                    confidence: conf,
-                    ...(probs !== null ? { probabilities: probs } : {}),
-                };
-            }
-        } else if (spec?.type === 'score') {
+            const input = record ? firstAnswerField(val, 'noul', 'probability', 'prob', 'value', 'answer') : val;
+            const bool = readChatBoolean(input);
+            const p = bool === null ? readChatNumber(input) : bool ? (record ? 0.92 : 0.95) : (record ? 0.08 : 0.05);
+            if (!isProbability(p)) continue;
+            const conf = record && Object.hasOwn(val, 'confidence')
+                ? readChatNumber(val.confidence) : Number(Math.abs(p * 2 - 1).toFixed(4));
+            if (isProbability(conf)) normalized[qId] = { type: 'noul', noul: p, confidence: conf };
+        } else if (spec?.type === 'choice' || spec?.type === 'score') {
+            const isChoice = spec.type === 'choice';
+            const conf = record && Object.hasOwn(val, 'confidence')
+                ? readChatNumber(val.confidence) : isChoice ? 0.82 : 0.8;
+            if (!isProbability(conf)) continue;
+            const allowed = isChoice ? Object.keys(spec.criteria || spec.choices || {}) : [];
             const maxLevel = Array.isArray(spec.criteria) && spec.criteria.length > 0 ? spec.criteria.length - 1 : 4;
-            let sc = null;
-            let conf = 0.8;
-            let probs = null;
-            if (typeof val === 'number' && Number.isFinite(val)) sc = val;
-            else if (val && typeof val === 'object') {
-                if (typeof val.score === 'number' && Number.isFinite(val.score)) sc = val.score;
-                else if (typeof val.level === 'number' && Number.isFinite(val.level)) sc = val.level;
-                if (Object.hasOwn(val, 'confidence')) {
-                    if (!isProbability(val.confidence)) continue;
-                    conf = val.confidence;
+            const input = record ? (isChoice ? firstAnswerField(val, 'choice', 'value', 'answer') :
+                firstAnswerField(val, 'score', 'level')) : val;
+            const choice = typeof input === 'string' ? input.trim() : '';
+            const score = isChoice ? null : readChatNumber(input);
+            if (isChoice ? !choice || (allowed.length && !allowed.includes(choice)) :
+                !Number.isInteger(score) || score < 0 || score > maxLevel) continue;
+
+            let probabilities;
+            if (record && Object.hasOwn(val, 'probabilities')) {
+                const raw = val.probabilities;
+                if (isChoice ? !raw || typeof raw !== 'object' || Array.isArray(raw) : !Array.isArray(raw)) continue;
+                if (isChoice) {
+                    probabilities = Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, readChatNumber(value)]));
+                } else {
+                    probabilities = raw.map(readChatNumber);
                 }
-                if (Object.hasOwn(val, 'probabilities')) probs = val.probabilities;
+            } else if (isChoice && allowed.length) {
+                const rest = allowed.length > 1 ? (1 - conf) / (allowed.length - 1) : 0;
+                probabilities = Object.fromEntries(allowed.map((key) =>
+                    [key, key === choice ? conf : Number(rest.toFixed(4))]));
+            } else if (!isChoice) {
+                const rest = maxLevel > 0 ? (1 - conf) / maxLevel : 0;
+                probabilities = Array.from({ length: maxLevel + 1 }, (_, index) =>
+                    index === score ? conf : Number(rest.toFixed(4)));
             }
-            if (Number.isInteger(sc) && sc >= 0 && sc <= maxLevel) {
-                if (probs === null) {
-                    const totalLevels = maxLevel + 1;
-                    const rest = totalLevels > 1 ? Math.max(0, (1 - conf) / (totalLevels - 1)) : 0;
-                    probs = Array.from({ length: totalLevels }, (_, idx) => (idx === sc ? conf : Number(rest.toFixed(4))));
-                }
-                normalized[qId] = {
-                    type: 'score',
-                    score: sc,
-                    confidence: conf,
-                    probabilities: probs,
-                };
-            }
+            const answer = isChoice ? { type: 'choice', choice } : { type: 'score', score };
+            normalized[qId] = { ...answer, confidence: conf, ...(probabilities === undefined ? {} : { probabilities }) };
         }
     }
-
-    return normalized;
+    return validateAndNormalizeAnswers(normalized, requestedQuestions).answers;
 }
 
 /**
@@ -826,7 +810,7 @@ export function createDecisionsClient(options = {}) {
                         const rawAnswers =
                             protocol === 'openai_chat' ? parseOpenAIChatAnswers(data, questions) : data?.answers;
                         const validated = validateAndNormalizeAnswers(rawAnswers, questions);
-                        if (!validated.ok) {
+                        if (!validated.ok || (protocol === 'openai_chat' && validated.validCount !== validated.expectedCount)) {
                             lastErrType = 'invalid_response';
                             lastErrMsg =
                                 protocol === 'openai_chat'

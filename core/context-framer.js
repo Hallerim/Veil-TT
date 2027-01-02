@@ -564,6 +564,10 @@ function extractLocationFromObject(obj) {
 
 function extractCurrentLocationFromStatData(statData) {
     if (!statData || typeof statData !== 'object') return '';
+    for (const key of ['playerLocation', 'player_location', '主角地点', '主角当前位置']) {
+        const value = Object.getOwnPropertyDescriptor(statData, key)?.value;
+        if (typeof value === 'string' && value.trim()) return sanitizeForXmlContainer(value.trim().slice(0, 60));
+    }
     const direct = extractLocationFromObject(statData);
     if (direct) return direct;
     for (const key of ['时空', '世界状态', '当前场景', '北征态势', 'world', 'scene', 'state', '场景信息']) {

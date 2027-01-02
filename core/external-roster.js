@@ -45,8 +45,8 @@ function cleanCell(raw) {
 
 function ownField(record, keys) {
     for (const key of keys) {
-        if (!record || !Object.hasOwn(record, key)) continue;
-        const value = record[key];
+        if (!record) continue;
+        const value = Object.getOwnPropertyDescriptor(record, key)?.value;
         if (value != null && value !== '') return value;
     }
     return undefined;
@@ -57,12 +57,21 @@ const ALIAS_FIELDS = ['alias', 'aliases', 'nickname', 'nicknames', 'aka', '称�
 const LOCATION_FIELDS = ['location', 'Location', 'currentLocation', 'current_location', 'place', '当前地点', '所在地点', '位置', '地点'];
 const PRESENCE_FIELDS = ['present', 'inScene', 'in_scene', 'presence', 'isPresent', 'status', '在场', '是否在场', '随行'];
 
-function readLocation(record) {
-    const raw = ownField(record, LOCATION_FIELDS);
+function readLocation(record, fields = LOCATION_FIELDS) {
+    const raw = ownField(record, fields);
     const label = typeof raw === 'object' ? ownField(raw, ['name', 'label', '地点']) : raw;
     const path = ownField(record, ['locationPath', 'location_path', '地点路径']);
     const location = cleanCell(label) || (Array.isArray(path) ? cleanCell(path.at(-1)) : '');
+    return cleanRosterLocation(location);
+}
+
+export function cleanRosterLocation(raw) {
+    const location = cleanCell(raw);
     return location.length <= 60 && !isPlaceholder(location) && !/[<>{}。！？]/u.test(location) ? location : '';
+}
+
+function readPlayerLocation(record) {
+    return readLocation(record, ['playerLocation', 'player_location', '主角地点', '主角当前位置']) || readLocation(record);
 }
 
 function readRosterRows(container) {
@@ -176,13 +185,13 @@ function unpackRosterTables(raw, depth = 0) {
     return sheets;
 }
 
-function inferSpatialPresence(currentLocation, charLocation) {
-    const cur = cleanCell(currentLocation);
-    const loc = cleanCell(charLocation);
-    if (!cur || !loc || isPlaceholder(cur) || isPlaceholder(loc)) return null;
+export function inferSpatialPresence(currentLocation, charLocation) {
+    const cur = cleanRosterLocation(currentLocation);
+    const loc = cleanRosterLocation(charLocation);
+    if (!cur || !loc) return null;
     const normCur = cur.replace(/[·\s\-—/\\>→>·,，。()（）\[\]【】]/g, '').toLowerCase();
     const normChar = loc.replace(/[·\s\-—/\\>→>·,，。()（）\[\]【】]/g, '').toLowerCase();
-    if (normCur.length < 2 || normChar.length < 2) return null;
+    if (!normCur || !normChar) return null;
     if (normCur === normChar) return true;
     if (normCur.includes(normChar) || normChar.includes(normCur)) return null;
     return false;
@@ -205,14 +214,16 @@ export function extractBaiBaiBookDirectory(win = globalThis, options = {}) {
     const empty = { available: false, source: 'baibai', currentLocation: '', playerAliases: [], characters: [] };
     const read = (snapshot) => {
         if (!snapshot || typeof snapshot !== 'object') return empty;
-        const layers = [snapshot, snapshot.data, snapshot.summary, snapshot.data?.summary];
+        const data = ownField(snapshot, ['data']);
+        const layers = [snapshot, data, ownField(snapshot, ['summary']), ownField(data, ['summary'])];
         const people = new Map();
         const playerName = cleanCell(options.playerName).toLowerCase();
         const playerNames = new Set();
         let currentLocation = '';
         for (const layer of layers) {
             if (!layer || typeof layer !== 'object') continue;
-            currentLocation ||= readLocation(layer.state) || readLocation(layer.scene) || readLocation(layer);
+            currentLocation ||= readPlayerLocation(layer) || readPlayerLocation(ownField(layer, ['state'])) ||
+                readPlayerLocation(ownField(layer, ['scene']));
             for (const field of ['npcs', 'characters', 'npcList', 'roster', '人物', '角色']) {
                 addRosterPeople(people, ownField(layer, [field]), { source: 'baibai', playerName, playerAliases: playerNames });
             }
@@ -224,11 +235,11 @@ export function extractBaiBaiBookDirectory(win = globalThis, options = {}) {
             ...person,
             presentHint: person.presentHint ?? (options.inferPresence !== false ? inferSpatialPresence(currentLocation, person.location) : null),
         }));
-        const snap = snapshot.data?.vars ? snapshot.data : snapshot;
+        const vars = ownField(data, ['vars']) || ownField(snapshot, ['vars']);
 
         // 若柏宝书还挂载了自定义变量树 (snap.vars)，顺手用安全只读白名单补扫一遍
-        if (snap.vars && typeof snap.vars === 'object' && !Array.isArray(snap.vars) && Object.keys(snap.vars).length > 0) {
-            const fakeWin = { SillyTavern: { getContext: () => ({ chatMetadata: { variables: { stat_data: snap.vars } } }) } };
+        if (vars && typeof vars === 'object' && !Array.isArray(vars) && Object.keys(vars).length > 0) {
+            const fakeWin = { SillyTavern: { getContext: () => ({ chatMetadata: { variables: { stat_data: vars } } }) } };
             const fromVars = readOptional(() => extractMvuCharacterDirectory(fakeWin, [], { inferPresence: options.inferPresence }));
             if (fromVars?.available) {
                 currentLocation ||= fromVars.currentLocation;
@@ -283,12 +294,16 @@ export function extractDirectoryFromTableSheets(sheets = [], sourceTag = 'table_
         const columns = embeddedHeader ? rows[0] : sheet.columns ?? sheet.headers ??
             (rows[0] && typeof rows[0] === 'object' ? Object.keys(rows[0]) : []);
         if (!Array.isArray(columns) || !columns.length) continue;
-        const columnKey = (column) => typeof column === 'string' ? column : column?.key || column?.name || column?.id;
-        const header = columns.map((column) => cleanCell(typeof column === 'string' ? column : column?.label || column?.name || columnKey(column)));
+        const columnKey = (column) => typeof column === 'string' ? column : ownField(column, ['key', 'name', 'id']);
+        const header = columns.map((column) => {
+            const key = columnKey(column);
+            if (typeof key === 'string' && PRIVATE_FIELD_RE.test(key)) return '';
+            return cleanCell(typeof column === 'string' ? column : ownField(column, ['label', 'name']) || key);
+        });
         const readCell = (row, idx) => {
-            if (Array.isArray(row)) return row[idx];
-            const key = columnKey(columns[idx]);
-            return key && !PRIVATE_FIELD_RE.test(key) ? ownField(row, [key]) : undefined;
+            const key = Array.isArray(row) ? idx : columnKey(columns[idx]);
+            return (typeof key === 'number' || (typeof key === 'string' && !PRIVATE_FIELD_RE.test(key)))
+                ? ownField(row, [key]) : undefined;
         };
         const start = embeddedHeader ? 1 : 0;
 
@@ -444,7 +459,8 @@ export function extractWTrackerDirectory(win = globalThis, chat = [], options = 
                 try { raw = JSON.parse(raw); } catch { return []; }
             }
             if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
-            return [raw.snapshot, raw.data, raw.tracker, raw.scene, raw].filter((layer) => layer && typeof layer === 'object');
+            return [...['snapshot', 'data', 'tracker', 'scene'].map((key) => ownField(raw, [key])), raw]
+                .filter((layer) => layer && typeof layer === 'object');
         };
         const candidates = [];
         for (let i = chat.length - 1; i >= Math.max(0, chat.length - 10); i--) {
@@ -460,7 +476,7 @@ export function extractWTrackerDirectory(win = globalThis, chat = [], options = 
         for (const candidate of candidates) {
             const layers = readOptional(() => readTracker(candidate())) || [];
             for (const layer of layers) {
-                currentLocation ||= readLocation(layer) || readLocation(layer.scene);
+                currentLocation ||= readPlayerLocation(layer);
                 for (const field of ['present', 'Present', 'charactersPresent', 'presentCharacters', '在场人物', '在场角色']) {
                     addRosterPeople(people, ownField(layer, [field]), { source: 'wtracker', playerName, present: true });
                 }
@@ -489,10 +505,10 @@ export function extractWTrackerDirectory(win = globalThis, chat = [], options = 
 export function extractExternalCharacterDirectory(win = globalThis, chat = [], options = {}) {
     const mvu = readOptional(() => extractMvuCharacterDirectory(win, chat, { inferPresence: false }));
     const sourceOptions = { ...options, inferPresence: false };
-    const baibai = extractBaiBaiBookDirectory(win, sourceOptions);
-    const acu = extractAcuDatabaseDirectory(win, sourceOptions);
-    const memTable = extractMemoryTableDirectory(win, chat, sourceOptions);
-    const wt = extractWTrackerDirectory(win, chat, sourceOptions);
+    const baibai = readOptional(() => extractBaiBaiBookDirectory(win, sourceOptions));
+    const acu = readOptional(() => extractAcuDatabaseDirectory(win, sourceOptions));
+    const memTable = readOptional(() => extractMemoryTableDirectory(win, chat, sourceOptions));
+    const wt = readOptional(() => extractWTrackerDirectory(win, chat, sourceOptions));
 
     const packs = [
         { tag: 'mvu', label: 'MVU', dir: mvu },
@@ -512,10 +528,8 @@ export function extractExternalCharacterDirectory(win = globalThis, chat = [], o
     // 主角当前地点按权威度优先取非空：MVU > 柏宝书 > ACU > 记忆表格
     let currentLocation = '';
     for (const p of packs) {
-        if (p.dir.currentLocation && !isPlaceholder(p.dir.currentLocation)) {
-            currentLocation = p.dir.currentLocation;
-            break;
-        }
+        currentLocation = cleanRosterLocation(p.dir.currentLocation);
+        if (currentLocation) break;
     }
 
     // 汇总主角自称集合，过滤跨源残留的主角条目
@@ -546,7 +560,7 @@ export function extractExternalCharacterDirectory(win = globalThis, chat = [], o
             const aliases = (ch.aliases || []).map(cleanCell).filter((a) => a && !playerLowerSet.has(a.toLowerCase()) && !PROTAGONIST_MARKER_RE.test(a));
             const existing = findExisting(cleanName, aliases, p.tag);
             if (!existing) {
-                const loc = isPlaceholder(ch.location) ? '' : cleanCell(ch.location);
+                const loc = cleanRosterLocation(ch.location);
                 const hint = typeof ch.presentHint === 'boolean' ? ch.presentHint : null;
                 mergedList.push({
                     name: cleanName,
@@ -569,9 +583,7 @@ export function extractExternalCharacterDirectory(win = globalThis, chat = [], o
                 ]);
                 aliasSet.delete(existing.name);
                 existing.aliases = [...aliasSet].filter(Boolean).slice(0, 8);
-                if (!existing.location && ch.location && !isPlaceholder(ch.location)) {
-                    existing.location = cleanCell(ch.location);
-                }
+                existing.location ||= cleanRosterLocation(ch.location);
                 if (existing.presentHint === null && typeof ch.presentHint === 'boolean') {
                     existing.presentHint = ch.presentHint;
                 }

@@ -173,9 +173,8 @@ function isValidEntityName(name, playerAliases = new Set(), ignoredSet = new Set
     if (isLikelyNonPersonNoise(clean)) return false;
     const lower = normalizeCharacterName(clean);
     if (playerAliases.has(lower)) return false;
-    for (const pa of playerAliases) {
-        if (pa.length >= 2 && (lower.startsWith(pa) || pa.startsWith(lower))) return false;
-    }
+    const strippedTitle = lower.replace(/(?:先生|女士|小姐|姑娘|公子|大人|殿下)$/u, '');
+    if (strippedTitle !== lower && playerAliases.has(strippedTitle)) return false;
     if (ignoredSet.has(lower)) return false;
     return true;
 }
@@ -362,9 +361,10 @@ export function proposeEntityCandidates({
         CN_SUBJECT_ACTION_RE.lastIndex = 0;
         const subjectSpans = [];
         while ((m = CN_SUBJECT_ACTION_RE.exec(folded)) !== null) {
-            const timePrefix = TIME_SUBJECT_PREFIX_RE.exec(m[1])?.[0] || '';
-            const name = originalName(m, m[1]).slice(timePrefix.length);
-            const start = nameOffset(m, m[1]) + timePrefix.length;
+            const prefix = TIME_SUBJECT_PREFIX_RE.exec(m[1])?.[0] || '';
+            const skip = m[1].length - prefix.length >= 2 ? prefix.length : 0;
+            const name = originalName(m, m[1]).slice(skip);
+            const start = nameOffset(m, m[1]) + skip;
             if (addScore(name, 2, start)) subjectSpans.push({ start, end: start + name.length });
         }
 
@@ -776,30 +776,37 @@ function isNearDuplicateTruth(a, b) {
 
 function formatAutoSecretTitle(truth) {
     const leadingPunctuation = /^[\p{P}\s]+/u;
-    const body = truth.replace(leadingPunctuation, '')
+    const trailingPunctuation = /[\p{P}\s]+$/u;
+    const original = truth.replace(leadingPunctuation, '').replace(/\s+/g, ' ').trim();
+    const afterIntro = original
         .replace(/^(?:(?:就在|正值|正当)[^，,。]{2,16}[，,]|(?:与此同时|沉默(?:了)?许久后|过了一会儿|片刻之后|没过多久|几乎同一刻|紧接着|随后|突然|忽然)[，,]\s*)+/u, '')
-        .replace(leadingPunctuation, '')
-        .replace(/\s+/g, ' ')
-        .trim();
+        .replace(leadingPunctuation, '');
+    const body = /[\p{L}\p{N}]/u.test(afterIntro) ? afterIntro : original;
     const chars = Array.from(body);
     const maxLength = 24;
-    if (chars.length <= 16) return body.replace(/[\p{P}\s]+$/u, '');
+    const minPause = 12;
+    if (chars.length <= 16) return body.replace(trailingPunctuation, '');
 
-    const isPause = (ch) => /[，,。！？!?；;：:、…]/u.test(ch);
-    const cut = chars.findIndex((ch, i) => i >= 6 && i <= maxLength && isPause(ch));
+    const cut = chars.findIndex((ch, i) => {
+        if (i < minPause || i > maxLength || !/[，,.。！？!?；;：:、…]/u.test(ch)) return false;
+        const next = chars[i + 1] || '';
+        if (ch === '.') return (!next || /\s/.test(next)) &&
+            !/\b(?:[a-z]|mr|mrs|ms|dr|st|vs)$/i.test(chars.slice(0, i).join(''));
+        return !(/[,，:：]/u.test(ch) && /\d/.test(chars[i - 1]) && /\d/.test(next));
+    });
     if (cut >= 0) {
         const rest = chars.slice(cut).join('').replace(leadingPunctuation, '');
-        return chars.slice(0, cut).join('').replace(/[\p{P}\s]+$/u, '') + (rest ? '…' : '');
+        return chars.slice(0, cut).join('').replace(trailingPunctuation, '') + (rest ? '…' : '');
     }
-    if (chars.length <= maxLength) return body.replace(/[\p{P}\s]+$/u, '');
+    if (chars.length <= maxLength) return body.replace(trailingPunctuation, '');
     const prefix = chars.slice(0, maxLength).join('');
     let wordEnd = prefix.lastIndexOf(' ');
     for (const { index, segment, isWordLike } of WORD_SEGMENTER?.segment(body) || []) {
         const end = index + segment.length;
         if (end > prefix.length) break;
-        if (isWordLike) wordEnd = end;
+        if (isWordLike && !/^(?:a|an|the|of|to|and|or|in|at|on|for|with|by)$/i.test(segment)) wordEnd = end;
     }
-    return (wordEnd >= 8 ? body.slice(0, wordEnd) : prefix).trimEnd() + '…';
+    return (wordEnd >= minPause ? body.slice(0, wordEnd) : prefix).replace(trailingPunctuation, '') + '…';
 }
 
 /**

@@ -117,7 +117,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     let isDemoSandbox = false;
     let savedRealLedgerRef = null;
     let savedRealLoadState = 'READY';
-    let demoLedger = null;
+    let demoUndoLedgerBackup = null;
 
     let wiSidecarMap = {};
     let availableWiWorlds = [];
@@ -893,7 +893,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         availableWiWorlds = [];
         isDemoSandbox = false;
         savedRealLedgerRef = null;
-        demoLedger = null;
+        demoUndoLedgerBackup = null;
         lastCritic = null;
         lastWiAudit = null;
         lastProjectionAmbient = null;
@@ -975,13 +975,14 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         }
         const prepared = structuredClone(nextLedger);
         prepared.chatId = isDemoSandbox ? 'demo_sandbox' : currentChatId;
-        syncLedgerWithChat(prepared, getChatArray());
+        syncLedgerWithChat(prepared, isDemoSandbox ? [] : getChatArray());
         const projection = buildProjection(prepared);
         sessionEpoch += 1;
         cancelAllInFlightTasks();
 
-        if (!isDemoSandbox && options.saveUndo !== false) {
-            undoLedgerBackup = structuredClone(currentLedger);
+        if (options.saveUndo !== false) {
+            if (isDemoSandbox) demoUndoLedgerBackup = structuredClone(currentLedger);
+            else undoLedgerBackup = structuredClone(currentLedger);
         }
 
         ledgerRevision += 1;
@@ -994,11 +995,13 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         swipeCorrections.clear();
         lastCritic = null;
         lastProjection = projection;
-        applyWorldInfoAugmentInjection('');
-        applyEpistemicPromptInjection(
-            !isDemoSandbox && settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
-        );
-        bus.resetForChat(currentChatId, currentLedger);
+        if (!isDemoSandbox) {
+            applyWorldInfoAugmentInjection('');
+            applyEpistemicPromptInjection(
+                settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
+            );
+            bus.resetForChat(currentChatId, currentLedger);
+        }
 
         const persisted = !isDemoSandbox ? await enqueuePersistLedger(currentChatId, currentLedger, myRev) : { ok: true };
         notifyUI();
@@ -2082,7 +2085,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 chatId: isDemoSandbox ? '独立试玩沙盒' : currentChatId,
                 isDemoSandbox,
                 ledgerLoadState,
-                canUndoLedger: Boolean(undoLedgerBackup && !isDemoSandbox),
+                canEditLedger: isDemoSandbox || canReadRoster(),
+                canUndoLedger: Boolean(isDemoSandbox ? demoUndoLedgerBackup : undoLedgerBackup),
                 ledger: currentLedger,
                 scene: bus.getSnapshot().scene,
                 lastProjection,
@@ -2224,6 +2228,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
          * 进入/退出独立试玩沙盒（绝不触碰真实账本、真实宿主 Prompt 或真实 Sidecar，P1-T / R48）
          */
         async enterDemoSandbox() {
+            if (!isDemoSandbox && (ledgerLoadState === 'LOADING' || getChatId() !== currentChatId)) return;
             sessionEpoch += 1;
             cancelAllInFlightTasks();
             if (!isDemoSandbox) {
@@ -2231,8 +2236,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 savedRealLoadState = ledgerLoadState;
                 isDemoSandbox = true;
             }
-            demoLedger = createDemoMysteryPreset('demo_sandbox');
-            currentLedger = demoLedger;
+            demoUndoLedgerBackup = null;
+            currentLedger = createDemoMysteryPreset('demo_sandbox');
             lastProjection = buildProjection(currentLedger);
             clearAllPromptInjections();
             notifyUI();
@@ -2240,13 +2245,18 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         async exitDemoSandbox() {
             if (!isDemoSandbox) return;
+            const chatId = getChatId();
+            if (chatId !== currentChatId) {
+                await loadLedgerForChat(chatId);
+                return;
+            }
             sessionEpoch += 1;
             cancelAllInFlightTasks();
             isDemoSandbox = false;
             currentLedger = savedRealLedgerRef || createEmptyEpistemicLedger(currentChatId || 'default');
             ledgerLoadState = savedRealLoadState;
             savedRealLedgerRef = null;
-            demoLedger = null;
+            demoUndoLedgerBackup = null;
             syncLedgerWithChat(currentLedger, getChatArray());
             lastProjection = buildProjection(currentLedger);
             applyEpistemicPromptInjection(
@@ -2261,12 +2271,13 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         },
 
         async undoLastLedgerReplace() {
-            if (!undoLedgerBackup || isDemoSandbox) return false;
+            const backup = isDemoSandbox ? demoUndoLedgerBackup : undoLedgerBackup;
+            if (!backup) return false;
             assertLedgerEditable();
-            const backup = undoLedgerBackup;
             const saved = await replaceActiveLedger(backup, { saveUndo: false });
             if (!saved?.ok) throw new Error(saved?.error || '撤销未保存');
             if (undoLedgerBackup === backup) undoLedgerBackup = null;
+            if (demoUndoLedgerBackup === backup) demoUndoLedgerBackup = null;
             notifyUI();
             return true;
         },
@@ -2388,6 +2399,33 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 bus.update({ ledger: currentLedger });
             }
             notifyUI();
+        },
+
+        async markAllCharactersAbsent() {
+            assertLedgerEditable();
+            const targets = currentLedger.characters.filter((ch) => !ch.isPlayer &&
+                (ch.present || currentLedger.manualPresenceOverrides?.[ch.id]?.present === true));
+            if (!targets.length) return 0;
+
+            const next = structuredClone(currentLedger);
+            const targetIds = new Set(targets.map((ch) => ch.id));
+            const { lastChainKey } = materializeLedgerState(next, isDemoSandbox ? [] : getChatArray());
+            const overrides = next.manualPresenceOverrides ||= {};
+            const updatedAt = Date.now();
+            for (const ch of next.characters) {
+                if (!targetIds.has(ch.id)) continue;
+                ch.present = false;
+                // 在当前分支末尾记录离场，允许后续正文重新确认到场。
+                if (lastChainKey === 'ROOT') {
+                    ch.initialPresent = false;
+                    delete overrides[ch.id];
+                } else {
+                    overrides[ch.id] = { present: false, locked: false, appliedAtChainKey: lastChainKey, updatedAt };
+                }
+            }
+            const saved = await replaceActiveLedger(next);
+            if (!saved?.ok) throw new Error(saved?.error || '全部离场保存失败');
+            return targets.length;
         },
 
         async togglePresence(charId) {

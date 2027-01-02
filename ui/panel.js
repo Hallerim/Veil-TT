@@ -433,6 +433,7 @@ export function createVeilUI(controller) {
     let renderedLedger;
     let renderedChatId;
     let renderedLoadState;
+    let matrixScope;
 
     function isUserEditingInsideModal() {
         if (!modalEl || !modalEl.classList.contains('open')) return false;
@@ -706,24 +707,32 @@ export function createVeilUI(controller) {
         });
     }
 
-    function renderRosterPreview(state) {
-        if (!controller.previewExternalRoster) return '';
-        const preview = state.rosterPreview;
-        const ready = state.ledgerLoadState === 'READY' && !state.isDemoSandbox;
-        return `<div class="veil-roster-preview">
-            <button type="button" class="veil-btn" data-sync-roster ${ready ? '' : 'disabled'}>同步外部名录预览</button>
-            ${preview ? `<details open>
+    function renderRosterPreviewResult(preview) {
+        return preview ? `<details open>
                 <summary>${escHtml(preview.sources.join(' · ') || '未检测到外部名录')} · ${preview.names.length} 人</summary>
                 <div>${escHtml(preview.names.join('、') || '暂无可用角色')}</div>
-            </details>` : ''}
+            </details>` : '';
+    }
+
+    function renderRosterPreview(state) {
+        if (!controller.previewExternalRoster) return '';
+        const ready = state.ledgerLoadState === 'READY' && !state.isDemoSandbox && state.canEditLedger !== false;
+        return `<div class="veil-roster-preview">
+            <button type="button" class="veil-btn" data-sync-roster ${ready ? '' : 'disabled'}>同步外部名录预览</button>
+            <div data-roster-preview-result>${renderRosterPreviewResult(state.rosterPreview)}</div>
         </div>`;
     }
 
-    function bindRosterPreview(container) {
+    function bindRosterPreview(container, state) {
         container.querySelector('[data-sync-roster]')?.addEventListener('click', () => {
-            controller.previewExternalRoster();
-            refresh(true);
-            container.querySelector('[data-sync-roster]')?.focus();
+            const before = controller.getState();
+            if (before.chatId !== state.chatId || before.isDemoSandbox || before.ledgerLoadState !== 'READY') return;
+            if (!controller.previewExternalRoster()) return;
+            const current = controller.getState();
+            const result = container.querySelector('[data-roster-preview-result]');
+            if (result && current.chatId === state.chatId && !current.isDemoSandbox) {
+                result.innerHTML = renderRosterPreviewResult(current.rosterPreview);
+            }
         });
     }
 
@@ -821,7 +830,7 @@ export function createVeilUI(controller) {
             </div>
         `;
 
-        bindRosterPreview(container);
+        bindRosterPreview(container, state);
         container.querySelector('#veil_copy_diagnostics')?.addEventListener('click', async (ev) => {
             const status = container.querySelector('#veil_diagnostics_status');
             try {
@@ -874,7 +883,10 @@ export function createVeilUI(controller) {
         const ledger = state.ledger;
         const chars = ledger?.characters || [];
         const facts = ledger?.facts || [];
-        const scrollLeft = container.querySelector('.veil-matrix-scroll')?.scrollLeft || 0;
+        const sameMatrixScope = matrixScope?.chatId === state.chatId && matrixScope?.demo === state.isDemoSandbox &&
+            matrixScope?.loadState === state.ledgerLoadState;
+        const scrollLeft = sameMatrixScope ? container.querySelector('.veil-matrix-scroll')?.scrollLeft || 0 : 0;
+        matrixScope = { chatId: state.chatId, demo: state.isDemoSandbox, loadState: state.ledgerLoadState };
         const readOnly = state.ledgerLoadState === 'LOAD_FAILED' && !state.isDemoSandbox;
         const mergeableChars = chars.filter((ch) => !ch.isPlayer);
         const mergeDisabled = readOnly || mergeableChars.length < 2;
@@ -986,6 +998,7 @@ export function createVeilUI(controller) {
                         <button type="button" class="veil-btn" id="veil_import_btn" ${readOnly ? 'disabled' : ''}>导入备份</button>
                         <input type="file" id="veil_import_file" accept=".json,application/json" style="display:none;" />
                         ${state.prunableCharacterCount ? `<button type="button" class="veil-btn" id="veil_prune_noise_chars" ${readOnly ? 'disabled' : ''}>清理 ${state.prunableCharacterCount} 个疑似误抓词</button>` : ''}
+                        ${mergeableChars.some((ch) => ch.present) && controller.markAllCharactersAbsent ? `<button type="button" class="veil-btn" id="veil_mark_all_absent" ${state.canEditLedger ? '' : 'disabled'}>${pendingConfirmAction === 'mark_all_absent' ? '确认全离场？' : '全部离场'}</button>` : ''}
                         ${state.canUndoLedger ? '<button type="button" class="veil-btn primary" id="veil_undo_ledger">撤销上次账本操作</button>' : ''}
                         <button type="button" class="veil-btn danger" id="veil_clear_ledger" ${readOnly ? 'disabled' : ''}>${pendingConfirmAction === 'clear_ledger' ? '确认清空？' : '清空当前'}</button>
                     </div>
@@ -1062,7 +1075,7 @@ export function createVeilUI(controller) {
 
         const matrix = container.querySelector('.veil-matrix-scroll');
         if (matrix) matrix.scrollLeft = scrollLeft;
-        bindRosterPreview(container);
+        bindRosterPreview(container, state);
         container.querySelector('#veil_retry_load_ep')?.addEventListener('click', async () => {
             await controller.retryLoadLedger();
             refresh(true);
@@ -1111,6 +1124,23 @@ export function createVeilUI(controller) {
             } catch (err) {
                 alert(`导入失败：${err?.message || err}`);
             }
+        });
+        container.querySelector('#veil_mark_all_absent')?.addEventListener('click', async () => {
+            const current = controller.getState();
+            if (!current.canEditLedger || current.ledger !== state.ledger || current.chatId !== state.chatId) return;
+            if (pendingConfirmAction !== 'mark_all_absent') {
+                pendingConfirmAction = 'mark_all_absent';
+                renderModalBody();
+                container.querySelector('#veil_mark_all_absent')?.focus();
+                return;
+            }
+            pendingConfirmAction = '';
+            try {
+                await controller.markAllCharactersAbsent();
+            } catch (error) {
+                alert(error.message);
+            }
+            refresh(true);
         });
         container.querySelector('#veil_clear_ledger')?.addEventListener('click', async () => {
             const current = controller.getState();

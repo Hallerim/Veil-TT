@@ -9,6 +9,8 @@
  */
 
 import { shortHash } from './store.js';
+import { normalizeCharacterName } from './auto-discovery.js';
+import { cleanRosterLocation, inferSpatialPresence } from './external-roster.js';
 import {
     AWARENESS_STATES,
     PRESENCE_MARK_ABSENT,
@@ -125,27 +127,79 @@ function matchesCharacterInText(ch, text) {
     const names = [ch.name, ...(Array.isArray(ch.aliases) ? ch.aliases : [])]
         .map((s) => String(s || '').trim())
         .filter((s) => s.length >= 1);
-    return names.some((n) => text.includes(n));
+    const haystack = normalizeCharacterName(text);
+    return names.some((name) => {
+        const needle = normalizeCharacterName(name);
+        if (!/[a-z0-9]/i.test(needle) || /\p{Script=Han}/u.test(needle)) return haystack.includes(needle);
+        let start = haystack.indexOf(needle);
+        while (start !== -1) {
+            const end = start + needle.length;
+            if (!/[a-z0-9_]/i.test(haystack[start - 1] || '') && !/[a-z0-9_]/i.test(haystack[end] || '')) return true;
+            start = haystack.indexOf(needle, start + 1);
+        }
+        return false;
+    });
+}
+
+function rosterLookup(directory) {
+    const names = new Map();
+    const aliases = new Map();
+    const index = (map, key, entry) => {
+        if (!key) return;
+        map.set(key, map.has(key) && map.get(key) !== entry ? null : entry);
+    };
+    if (directory?.available) {
+        for (const entry of directory.characters || []) {
+            if (!entry || entry.archived) continue;
+            index(names, normalizeCharacterName(entry.name), entry);
+            for (const alias of entry.aliases || []) index(aliases, normalizeCharacterName(alias), entry);
+        }
+    }
+    return (ch) => {
+        const name = normalizeCharacterName(ch.name);
+        if (names.has(name)) return names.get(name);
+        const matches = new Set([aliases.get(name)]);
+        for (const alias of [...(ch.aliases || []), ...(ch.mergedAliases || [])]) {
+            const key = normalizeCharacterName(alias);
+            matches.add(names.has(key) ? names.get(key) : aliases.get(key));
+        }
+        if (matches.has(null)) return null;
+        matches.delete(undefined);
+        return matches.size === 1 ? matches.values().next().value : null;
+    };
+}
+
+function externalAbsences(characters, options, findRosterEntry) {
+    const directory = options.mvuDirectory;
+    const playerLocation = cleanRosterLocation(directory?.playerLocation) || cleanRosterLocation(directory?.currentLocation);
+    const latestText = normalizeCharacterName(options.latestText);
+    const conflicts = new Set();
+    if (!playerLocation) return conflicts;
+    for (const ch of characters) {
+        if (ch.isPlayer || options.manualPresenceOverrides?.[ch.id]?.locked) continue;
+        const entry = findRosterEntry(ch);
+        if (entry?.presentHint !== false || inferSpatialPresence(playerLocation, entry.location) !== false) continue;
+        const aliases = [...(ch.aliases || []), ...(ch.mergedAliases || []), entry.name, ...(entry.aliases || [])];
+        if (!matchesCharacterInText({ name: ch.name, aliases }, latestText)) conflicts.add(ch.id);
+    }
+    return conflicts;
 }
 
 /**
  * 大账本热路径动态聚焦（支撑 48 人长局群像，0 延迟膨胀）：
  *  - <= 10 人时全量探针；
- *  - > 10 人时仅聚焦「当前在场 + 本轮正文提及（含外号/别名）+ MVU 显示同地点 + 首次未核实自动角色」，
+ *  - > 10 人时仅聚焦「异地仍在场 + 本轮正文提及（含外号/别名）+ 当前在场 + 名录标记同场 + 首次未核实自动角色」，
  *    远方休眠角色跳过本轮探针（0 题数开销），历史认知账本完整留档，再度出场瞬间唤醒！
  */
 export function selectActiveProbeCharacters(characters = [], options = {}) {
-    if (!Array.isArray(characters) || characters.length <= 10) return characters;
+    if (!Array.isArray(characters)) return characters;
     const latestText = String(options.latestText || '');
     const maxActiveChars = Math.max(8, Number(options.maxActiveChars) || 12);
-    const mvuPresentNames = new Set();
-    if (options.mvuDirectory?.available) {
-        for (const mc of options.mvuDirectory.characters || []) {
-            if (mc.presentHint === true && mc.name) {
-                mvuPresentNames.add(String(mc.name).trim().toLowerCase());
-                for (const a of mc.aliases || []) mvuPresentNames.add(String(a).trim().toLowerCase());
-            }
-        }
+    const findRosterEntry = options.findRosterEntry || rosterLookup(options.mvuDirectory);
+    const conflicts = options.externalAbsences || externalAbsences(characters, options, findRosterEntry);
+    const needsRecheck = (ch) => ch.present && conflicts.has(ch.id);
+    if (characters.length <= 10) {
+        return conflicts.size ? [...characters].sort((a, b) => Number(needsRecheck(b)) - Number(needsRecheck(a))) : characters;
     }
 
     const picked = [];
@@ -156,24 +210,25 @@ export function selectActiveProbeCharacters(characters = [], options = {}) {
         picked.push(ch);
     };
 
-    // 优先级 1：本轮正文（含外号/别名）明确提及的角色
+    // 换场时优先复核仍在场、外部名录显示已在异地的角色。
+    for (const ch of characters) {
+        if (needsRecheck(ch)) pushIf(ch);
+    }
+    // 本轮正文（含外号/别名）明确提及的角色
     if (latestText) {
         for (const ch of characters) {
             if (matchesCharacterInText(ch, latestText)) pushIf(ch);
         }
     }
-    // 优先级 2：当前在场角色
+    // 当前在场角色
     for (const ch of characters) {
         if (ch.present) pushIf(ch);
     }
-    // 优先级 3：MVU 标记同处当前地点的角色
-    if (mvuPresentNames.size > 0) {
-        for (const ch of characters) {
-            const keys = [ch.name, ...(ch.aliases || [])].map((s) => String(s || '').trim().toLowerCase());
-            if (keys.some((k) => mvuPresentNames.has(k))) pushIf(ch);
-        }
+    // 外部名录标为同场的角色。
+    for (const ch of characters) {
+        if (findRosterEntry(ch)?.presentHint === true) pushIf(ch);
     }
-    // 优先级 4：尚未完成首次位置核实的自动角色
+    // 尚未完成首次位置核实的自动角色
     for (const ch of characters) {
         if (ch.autoDiscovered && ch.presenceVerified === false) pushIf(ch);
     }
@@ -201,10 +256,12 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
     const candidates = options.candidateCharacters || [];
     const candidateIds = new Set(candidates.map((c) => c.id));
     const allCharacters = [...(ledger?.characters || []), ...candidates].filter((c) => !c.isPlayer);
+    const findRosterEntry = rosterLookup(options.mvuDirectory);
+    const conflicts = externalAbsences(allCharacters.filter((ch) => !candidateIds.has(ch.id)), {
+        ...options, manualPresenceOverrides: ledger?.manualPresenceOverrides,
+    }, findRosterEntry);
     const characters = selectActiveProbeCharacters(allCharacters, {
-        latestText: options.latestText || '',
-        mvuDirectory: options.mvuDirectory || null,
-        maxActiveChars: options.maxActiveChars || 12,
+        ...options, findRosterEntry, externalAbsences: conflicts,
     });
     const privateFacts = (ledger?.facts || []).filter((f) => f.sensitivity !== 'public');
     const recent = [options.latestText, ...(options.recentTexts || [])].map((text) => String(text || '').normalize('NFKC').toLowerCase());
@@ -248,36 +305,25 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
     let count = 0;
 
     // 1. 主场景物理在场探针（三态区分 + MVU 空间位置实时对照）
-    const mvuCurLoc = String(options.mvuDirectory?.currentLocation || '').trim();
-    const mvuLocByCharName = new Map();
-    if (options.mvuDirectory?.available) {
-        for (const mc of options.mvuDirectory.characters || []) {
-            if (!mc.location) continue;
-            mvuLocByCharName.set(String(mc.name || '').trim().toLowerCase(), mc.location);
-            for (const a of mc.aliases || []) {
-                mvuLocByCharName.set(String(a || '').trim().toLowerCase(), mc.location);
-            }
-        }
-    }
+    const directory = options.mvuDirectory;
+    const mvuCurLoc = cleanRosterLocation(directory?.playerLocation) || cleanRosterLocation(directory?.currentLocation);
+    const spatialSourceLabel = directory?.sourceLabels?.length ? directory.sourceLabels.join('/') : 'MVU';
 
     for (const ch of characters) {
         if (count >= maxQuestions) break;
         if (candidateIds.has(ch.id)) continue;
         const qId = `ep_pres_${safeProbeId(ch.id)}`;
         const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
-        const mvuCharLoc =
-            mvuLocByCharName.get(String(ch.name || '').trim().toLowerCase()) ||
-            (ch.aliases || []).map((a) => mvuLocByCharName.get(String(a || '').trim().toLowerCase())).find(Boolean) ||
-            '';
-        const spatialSourceLabel =
-            Array.isArray(options.mvuDirectory?.sourceLabels) && options.mvuDirectory.sourceLabels.length > 0
-                ? options.mvuDirectory.sourceLabels.join('/')
-                : 'MVU';
+        const lockedPresence = ledger?.manualPresenceOverrides?.[ch.id];
+        const mvuCharLoc = lockedPresence?.locked && lockedPresence.present ? '' : cleanRosterLocation(findRosterEntry(ch)?.location);
+        const spatialConflict = conflicts.has(ch.id);
         const mvuSpatialHint = mvuCharLoc
             ? `【${spatialSourceLabel}空间参考：${mvuCurLoc ? `主角在「${mvuCurLoc}」，` : ''}该角色在「${mvuCharLoc}」】`
             : '';
         const isUnverifiedAuto = Boolean(ch.autoDiscovered && ch.presenceVerified === false);
-        const prevStateHint = isUnverifiedAuto
+        const prevStateHint = spatialConflict
+            ? '【名录明确标记异地，本轮正文未提及该角色，且没有手动锁定。旧的在场记录可能属于上一场景；除非正文明确证实其已到场，否则按离场 (false) 判定】'
+            : isUnverifiedAuto
             ? '【新发现角色，尚无位置记录：请完全依据正文客观判断其是否亲自在主角所在的主场景现场；仅通过广播喇叭、电话、书信、监控、幻象、梦境或他人转述出声的均不算亲自在场，必须判 false】'
             : ch.present
               ? '【当前已知状态：该角色此前在场；若本轮明确描写其已离开、或主角本人离开原场景/回宿舍独处/切换地点、或该角色仅通过广播/电话/幻象出声，均应判定为离场 (false)；否则继续判定为在场 (true)】'
@@ -286,7 +332,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
             type: 'noul',
             instructions: `根据 <RECENT_TURNS>、<ACTIVE_SCENE> 与 <LATEST_ACTION>（不含 <PARALLEL_MEANWHILE_SCENE>），判断角色「${ch.name}」${aliasHint}此刻是否亲自处于主角所在主场景的物理范围内（能直接听见或看见主场景言行）？${mvuSpatialHint}${prevStateHint}`,
             criteria: {
-                true_description: `${ch.name}亲自在主场景现场、门边/走廊门缝可直接听见看见主角，或此前已在场且双方均未离开当前场景。`,
+                true_description: `${ch.name}亲自在主场景现场、门边/走廊门缝可直接听见看见主角${spatialConflict ? '' : '，或此前已在场且双方均未离开当前场景'}。`,
                 false_description: `${ch.name}已离开、身处与主角不同的遥远地点、主角已离开原场景回到独处空间（如回房睡觉）、${ch.name}仅通过广播/电话/幻象/回忆/传闻出现、仅在平行幕后场景中，或此前已离场且本轮并未到场。`,
             },
         };
