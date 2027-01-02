@@ -1,5 +1,5 @@
 /**
- * Veil-TT Event-Sourced Branch Ledger (v0.2.1)
+ * Veil-TT Event-Sourced Branch Ledger
  *
  * 根因解决：
  *  - P0-D (R30/R31/R32)：引入父链哈希与有效因果前驱，编辑历史父消息自动失效后续增量，
@@ -267,7 +267,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
                 nf.covert = Boolean(f.covert);
                 nf.originNodeKey = f.originNodeKey || '';
                 nf.originScene = f.originScene || 'main';
-                if (!activeFactsMap.has(nf.id)) autoFactOrder.push(nf.id);
+                if (!autoFactOrder.includes(nf.id) && !nf.archived) autoFactOrder.push(nf.id);
                 activeFactsMap.set(nf.id, nf);
             }
             for (const [k, v] of Object.entries(ledger.checkpoint.beliefs || {})) {
@@ -350,17 +350,23 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
 
     const trackedNpcIds = (ledger.characters || []).filter((c) => !c.isPlayer).map((c) => c.id);
     const enforceAutoFactLimit = () => {
+        for (let i = autoFactOrder.length - 1; i >= 0; i--) {
+            if (activeFactsMap.get(autoFactOrder[i])?.archived) autoFactOrder.splice(i, 1);
+        }
         while (autoFactOrder.length > 16) {
             let victimIdx = 0;
-            let bestEvictScore = -1;
+            let bestEvictScore = -Infinity;
+            let oldestRestoration = Infinity;
             for (const [index, factId] of autoFactOrder.entries()) {
                 const knownCount = trackedNpcIds.filter((charId) => {
                     const key = charId + '::' + factId;
                     return beliefs[key]?.knowsTruth;
                 }).length;
                 const knownRatio = trackedNpcIds.length ? knownCount / trackedNpcIds.length : 0;
+                const restoredAt = activeFactsMap.get(factId)?.restoredAt || 0;
                 const score = knownRatio * 2 + (1 - index / autoFactOrder.length) * 0.5;
-                if (score > bestEvictScore) {
+                if (restoredAt < oldestRestoration || (restoredAt === oldestRestoration && score > bestEvictScore)) {
+                    oldestRestoration = restoredAt;
                     bestEvictScore = score;
                     victimIdx = index;
                 }
@@ -458,9 +464,8 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
                     nf.covert = Boolean(rawF.covert);
                     nf.originNodeKey = rawF.originNodeKey || delta.nodeKey;
                     nf.originScene = rawF.originScene || 'main';
-                    if (!activeFactsMap.has(nf.id)) {
-                        autoFactOrder.push(nf.id);
-                    }
+                    nf.originTurn ??= i;
+                    if (!autoFactOrder.includes(nf.id) && !nf.archived) autoFactOrder.push(nf.id);
                     activeFactsMap.set(nf.id, nf);
                 }
             }

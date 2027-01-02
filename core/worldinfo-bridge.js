@@ -1,5 +1,5 @@
 /**
- * Veil-TT Native World Info Bridge & Sidecar (v0.2.1)
+ * Veil-TT Native World Info Bridge & Sidecar
  *
  * 根因修复：
  *  - P0-I (R42)：敏感词条曾在聊天 A 绑定秘密，切到聊天 B 未绑定时标为 sensitive_unbound 并默认拒绝；
@@ -308,13 +308,14 @@ export function buildWorldInfoSemanticProbes(entries = [], sidecarMap = {}, opti
     const probeMap = {};
     const maxProbes = Number(options.maxProbes) || 12;
     const chatId = options.chatId || 'default';
+    const archivedIds = new Set((options.ledger?.facts || []).filter((fact) => fact.archived).map((fact) => fact.id));
     let count = 0;
 
     for (const entry of entries) {
         if (count >= maxProbes) break;
         const entryKey = `${entry.world}::${entry.uid}`;
         const meta = resolveSidecarMetaForChat(sidecarMap[entryKey], chatId);
-        if (!meta || !meta.enabled || !meta.instructions) continue;
+        if (!meta || !meta.enabled || !meta.instructions || archivedIds.has(meta.linkedFactId)) continue;
 
         const qId = `wi_${shortHash(entryKey)}`;
         questions[qId] = {
@@ -475,49 +476,68 @@ function extractFactCoreTokens(text) {
     return [...tokens];
 }
 
-function doesContentRevealFact(content, fact) {
-    const text = String(content || '').normalize('NFKC').toLowerCase();
-    const truth = String(fact?.truth || '').normalize('NFKC').trim().toLowerCase();
-    if (!text || truth.length < 2) return false;
-    const words = new Set(text.match(/[a-z][a-z0-9_-]*/g) || []);
-    const literal = truth.replace(/[\p{P}\s]+/gu, '');
-    if (literal.length >= 2 && (!/^[a-z][a-z0-9_-]*$/.test(truth) || words.has(truth)) &&
-        text.replace(/[\p{P}\s]+/gu, '').includes(literal)) return true;
-    // 2. 换词表述的关键词重叠检测（命中 >= 3 个核心词块，或命中 >= 2 且占比 >= 0.40）
-    const tokens = extractFactCoreTokens(truth);
-    if (tokens.length < 2) return false;
-    const lowerText = text.toLowerCase();
-    let hitCount = 0;
-    for (const tok of tokens) {
-        if (/^[a-z]/.test(tok) ? words.has(tok) : lowerText.includes(tok)) hitCount += 1;
+function normalizeSpoilerText(value) {
+    return String(value ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, ' ').trim();
+}
+
+function indexSpoilerText(values) {
+    const texts = values.map(normalizeSpoilerText).filter(Boolean);
+    const words = new Set();
+    const hanPairs = new Set();
+    for (const text of texts) {
+        for (const word of text.matchAll(/[\p{Script=Latin}\p{N}_-]+/gu)) words.add(word[0]);
+        for (const run of text.matchAll(/\p{Script=Han}{2,}/gu)) {
+            const chars = Array.from(run[0]);
+            for (let i = 1; i < chars.length; i++) hanPairs.add(chars[i - 1] + chars[i]);
+        }
     }
-    return hitCount >= 2 && hitCount / tokens.length >= 0.4;
+    return (term) => {
+        if (/^\p{Script=Latin}[\p{Script=Latin}\p{N}_-]*$/u.test(term)) return words.has(term);
+        if (/^\p{Script=Han}{2}$/u.test(term)) return hanPairs.has(term);
+        if (!term) return false;
+        if (!/[\p{Script=Latin}\p{N}_]/u.test(term)) return texts.some((text) => text.includes(term));
+        const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const pattern = new RegExp(`(?<![\\p{Script=Latin}\\p{N}_-])${escaped}(?![\\p{Script=Latin}\\p{N}_-])`, 'u');
+        return texts.some((text) => pattern.test(text));
+    };
+}
+
+function spoilerProfile(fact) {
+    return {
+        fact,
+        title: normalizeSpoilerText(fact.title),
+        truth: normalizeSpoilerText(fact.truth),
+        core: extractFactCoreTokens(normalizeSpoilerText(fact.summary || fact.truth)),
+        truthCore: extractFactCoreTokens(normalizeSpoilerText(fact.truth)),
+        entities: [...new Set(Array.isArray(fact.entities) ? fact.entities.map(normalizeSpoilerText).filter((x) => x.length >= 2) : [])],
+    };
+}
+
+function doesContentRevealFact(contains, profile) {
+    if (profile.truth.length >= 2 && contains(profile.truth)) return true;
+    const hits = profile.truthCore.filter(contains).length;
+    return hits >= 2 && hits / profile.truthCore.length >= 0.4;
 }
 
 export function scanWorldInfoSpoilerRisks(entries = [], facts = [], sidecarMap = {}, chatId = 'default') {
-    const secretFacts = facts.filter((fact) => fact.sensitivity !== 'public' && fact.truth);
-    const describe = (value) => String(value || '').normalize('NFKC').toLowerCase().trim();
-    const profiles = secretFacts.map((fact) => ({
-        fact,
-        title: describe(fact.title),
-        core: extractFactCoreTokens(describe(fact.summary || fact.truth)),
-        entities: Array.isArray(fact.entities) ? fact.entities.map(describe).filter((x) => x.length >= 2) : [],
-    }));
+    const profiles = facts.filter((fact) => fact && fact.sensitivity !== 'public' && fact.truth && !fact.archived).map(spoilerProfile);
     const risks = [];
     for (const entry of entries) {
+        if (!entry) continue;
         const key = `${entry.world}::${entry.uid}`;
         const meta = resolveSidecarMetaForChat(sidecarMap[key], chatId);
-        if (meta?.bindingState === 'sensitive_unbound' ||
-            (meta?.linkedFactId && secretFacts.some((fact) => fact.id === meta.linkedFactId))) continue;
-
-        const labels = [entry.comment, ...(entry.key || []), ...(entry.keysecondary || [])].map(describe);
-        const combined = [describe(entry.content), ...labels].join(' ');
-        const words = new Set(combined.match(/[a-z][a-z0-9_-]*/g) || []);
-        const contains = (text) => /^[a-z][a-z0-9_-]*$/.test(text) ? words.has(text) : combined.includes(text);
+        if (meta?.bindingState === 'sensitive_unbound') continue;
+        const keys = Array.isArray(entry.key) ? entry.key : [];
+        const secondary = Array.isArray(entry.keysecondary) ? entry.keysecondary : [];
+        const contains = indexSpoilerText([entry.content, entry.comment, ...keys, ...secondary]);
         let best = null;
-        for (const { fact, title, core, entities } of profiles) {
-            const titleHit = title.length >= 4 && !WI_STOP_TOKENS.has(title) && contains(title);
-            const truthHit = doesContentRevealFact(combined, fact);
+        for (const profile of profiles) {
+            const { fact, title, core, entities } = profile;
+            if (meta?.linkedFactId === fact.id && (!meta.sourceFingerprint ||
+                meta.sourceFingerprint === (entry.fingerprint || computeWiFingerprint(entry)))) continue;
+            const titleHit = title.length >= (/^\p{Script=Han}+$/u.test(title) ? 2 : 4) &&
+                !WI_STOP_TOKENS.has(title) && contains(title);
+            const truthHit = doesContentRevealFact(contains, profile);
             const coreHits = core.filter(contains).length;
             const overlap = coreHits / Math.max(1, core.length);
             const entityHits = entities.filter(contains).length;
@@ -543,9 +563,9 @@ export function auditNativeWorldInfoActivation(activationBatch, ledger, sidecarM
           ? activationBatch
           : [];
 
-    const facts = ledger?.facts || [];
+    const profiles = (ledger?.facts || []).filter((fact) => fact.sensitivity !== 'public').map(spoilerProfile);
     const presentChars = (ledger?.characters || []).filter((c) => !c.isPlayer && c.present);
-    if (entries.length === 0 || facts.length === 0 || presentChars.length === 0) {
+    if (entries.length === 0 || profiles.length === 0 || presentChars.length === 0) {
         return { warnings, checkedEntries: entries.length, timestamp: Date.now() };
     }
 
@@ -564,9 +584,11 @@ export function auditNativeWorldInfoActivation(activationBatch, ledger, sidecarM
         const displayTitle = String(item.displayName || item.comment || item.name || loaded?.comment || `UID ${uid}`);
         const meta = resolveSidecarMetaForChat(sidecarMap[entryKey], chatId);
 
-        for (const fact of facts) {
+        const contains = indexSpoilerText([content]);
+        for (const profile of profiles) {
+            const { fact } = profile;
             const linked = meta?.linkedFactId && meta.linkedFactId === fact.id;
-            const truthHit = doesContentRevealFact(content, fact);
+            const truthHit = doesContentRevealFact(contains, profile);
             if (!linked && !truthHit) continue;
 
             const unauthorized = presentChars.filter((c) => needsCriticAudit(fact, getBelief(ledger, c.id, fact.id)));

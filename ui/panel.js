@@ -1,9 +1,10 @@
 /**
- * Veil-TT 工作台界面 (v0.2.1)
- * 严禁向 #chat 注入任何 DOM，仅挂在右侧扩展抽屉与独立浮层弹窗。
+ * Veil-TT 工作台界面
+ * 界面挂载到扩展抽屉、魔术棒菜单和独立工作台浮层。
  */
 
 import { getBelief } from '../core/epistemic-engine.js';
+import { isLikelyNonPersonNoise } from '../core/auto-discovery.js';
 import { openWorldInfoEntryInTT, resolveSidecarMetaForChat, scanWorldInfoSpoilerRisks } from '../core/worldinfo-bridge.js';
 import { isLocalEndpoint, RECOMMENDED_DECISION_MODELS, resolveActualRequestTarget } from '../core/decisions-client.js';
 
@@ -379,11 +380,13 @@ function injectStyles() {
         }
     `;
     document.head.appendChild(style);
+    return style;
 }
 
 export function createVeilUI(controller) {
     let activeTab = 'overview';
     let modalEl = null;
+    let styleEl = null;
     let drawerEl = null;
     let lastLabOutput = '点击下方按钮，使用当前表单配置直接测试接口连通性与反全知判别（不会覆盖已保存设置）。';
     let pendingConfirmAction = '';
@@ -406,10 +409,11 @@ export function createVeilUI(controller) {
     }
 
     function mount() {
-        injectStyles();
+        styleEl ??= injectStyles();
         mountDrawer();
         mountWandMenuItem();
         mountModal();
+        ensureDeferredMountObserver();
         refresh();
     }
 
@@ -426,31 +430,20 @@ export function createVeilUI(controller) {
 
     function ensureDeferredMountObserver() {
         if (drawerMountObserver || typeof MutationObserver !== 'function' || !document.body) return;
-        drawerMountObserver = new MutationObserver(() => {
+        const observer = new MutationObserver(() => {
+            if (drawerMountObserver !== observer) return;
             const target = findPreferredDrawerContainer();
-            if (target && (!drawerEl || drawerEl.parentElement !== target)) {
+            if (target && drawerEl?.parentElement !== target) {
                 mountDrawer();
                 renderDrawer();
             }
             const extMenu = document.getElementById('extensionsMenu');
-            if (extMenu && !extMenu.querySelector(`#${WAND_ITEM_ID}`)) {
+            if (extMenu && (wandMenuEl?.parentElement !== extMenu || !extMenu.querySelector(`#${WAND_ITEM_ID}`))) {
                 mountWandMenuItem();
             }
-            const drawerDone = Boolean(target && drawerEl && drawerEl.parentElement === target);
-            const wandDone = Boolean(extMenu && extMenu.querySelector(`#${WAND_ITEM_ID}`));
-            if (drawerDone && wandDone && drawerMountObserver) {
-                drawerMountObserver.disconnect();
-                drawerMountObserver = null;
-            }
         });
-        const observer = drawerMountObserver;
+        drawerMountObserver = observer;
         observer.observe(document.body, { childList: true, subtree: true });
-        setTimeout(() => {
-            if (drawerMountObserver === observer) {
-                observer.disconnect();
-                drawerMountObserver = null;
-            }
-        }, 15000);
     }
 
     function mountDrawer() {
@@ -483,6 +476,10 @@ export function createVeilUI(controller) {
             return;
         }
         let item = document.getElementById(WAND_ITEM_ID);
+        if (item && item.parentElement !== extMenu) {
+            item.remove();
+            item = null;
+        }
         if (!item) {
             item = document.createElement('div');
             item.id = WAND_ITEM_ID;
@@ -496,17 +493,7 @@ export function createVeilUI(controller) {
             `;
             const onActivate = (ev) => {
                 ev.preventDefault();
-                ev.stopPropagation();
                 openModal('overview');
-                try {
-                    const isGugu = Boolean(window.__dlHostDomCompatInstalled || window.__dlExtDynamicImport);
-                    if (!isGugu && extMenu && getComputedStyle(extMenu).display !== 'none') {
-                        extMenu.style.display = 'none';
-                        extMenu.classList.remove('open');
-                    }
-                } catch {
-                    // ignore
-                }
             };
             item.addEventListener('click', onActivate);
             item.addEventListener('keydown', (ev) => {
@@ -544,6 +531,8 @@ export function createVeilUI(controller) {
         drawerEl = null;
         modalEl?.remove();
         modalEl = null;
+        styleEl?.remove();
+        styleEl = null;
     }
 
     function mountModal() {
@@ -689,6 +678,7 @@ export function createVeilUI(controller) {
         const sc = state.scene;
         const m = state.metrics;
         const proj = state.lastProjection;
+        const diagnostics = controller.buildDiagnosticsReport?.();
         const isPreviewOnly = !state.settings.enabled || state.settings.shadowMode || !state.settings.enableEpistemicProjection || state.isDemoSandbox;
 
         const meter = (label, ratio, valText, hot = false) => `
@@ -738,15 +728,20 @@ export function createVeilUI(controller) {
                 <div class="veil-box">
                     <h4>运行状态</h4>
                     <div style="line-height:1.8;font-size:12.5px;">
-                        主模型 / 精审模型: <code>${escHtml(state.settings.model)}</code> / <code>${escHtml(state.settings.criticModel || '跟随主模型')}</code><br/>
+                        主模型 / 精审模型: <code>${escHtml(diagnostics?.models.main || '—')}</code> / <code>${escHtml(diagnostics?.models.critic || '—')}</code><br/>
                         名录联动来源: <b>${escHtml(Array.isArray(state.linkedSources) && state.linkedSources.length ? state.linkedSources.join(' · ') : '纯剧情自动发现')}</b><br/>
                         成功 / 超时 / 过滤 / 取消: <b>${m.successCalls || 0}</b> / <b>${m.timeoutCalls || 0}</b> / <b>${m.blockedCalls || 0}</b> / <b>${m.abortedCalls || 0}</b><br/>
                         最近延迟 / 输入 Token: <b>${m.lastLatencyMs || 0} ms</b> / <b>${m.lastInputTokens || 0}</b><br/>
-                        最近异常: <span style="color:#ff9aa8;">${escHtml(state.lastError || '无')}</span>
+                        最近事件: <code>${escHtml(diagnostics?.recentEvents.at(-1)?.reason || '—')}</code>
                     </div>
                     <div class="veil-mini-row" style="margin-top:10px;">
                         <button type="button" class="veil-btn" id="veil_btn_reset_breaker">重置熔断</button>
+                        ${diagnostics ? '<button type="button" class="veil-btn" id="veil_copy_diagnostics">复制诊断信息</button>' : ''}
                     </div>
+                    ${diagnostics ? `<div class="veil-mini-row" style="margin-top:8px;">
+                        <span>协议 ${escHtml(diagnostics.connection.protocolMode)} · 秘密 ${diagnostics.ledger.activeFacts} 活跃 / ${diagnostics.ledger.archivedFacts} 已归档 · 世界书 ${diagnostics.worldInfo.worlds} 本</span>
+                        <span id="veil_diagnostics_status" role="status"></span>
+                    </div>` : ''}
                 </div>
             </div>
 
@@ -771,6 +766,31 @@ export function createVeilUI(controller) {
             </div>
         `;
 
+        container.querySelector('#veil_copy_diagnostics')?.addEventListener('click', async (ev) => {
+            const status = container.querySelector('#veil_diagnostics_status');
+            try {
+                const report = JSON.stringify(controller.buildDiagnosticsReport(), null, 2);
+                if (navigator.clipboard?.writeText) {
+                    await navigator.clipboard.writeText(report);
+                } else {
+                    const field = document.createElement('textarea');
+                    field.value = report;
+                    field.readOnly = true;
+                    field.style.cssText = 'position:absolute;opacity:0;pointer-events:none;';
+                    container.appendChild(field);
+                    try {
+                        field.select();
+                        if (!document.execCommand?.('copy')) throw new Error('剪贴板不可用');
+                    } finally {
+                        field.remove();
+                        ev.currentTarget?.focus?.();
+                    }
+                }
+                status.textContent = '已复制诊断信息';
+            } catch {
+                status.textContent = '复制失败';
+            }
+        });
         container.querySelector('#veil_copy_proj_btn')?.addEventListener('click', async (ev) => {
             const btn = ev.currentTarget;
             try {
@@ -800,6 +820,11 @@ export function createVeilUI(controller) {
         const facts = ledger?.facts || [];
         const readOnly = state.ledgerLoadState === 'LOAD_FAILED' && !state.isDemoSandbox;
         const mergeableChars = chars.filter((ch) => !ch.isPlayer);
+        const noiseChars = chars.filter((ch) => {
+            if (!ch.autoDiscovered || ch.isPlayer || !isLikelyNonPersonNoise(ch.name)) return false;
+            const maps = [ledger?.beliefs, ledger?.manualOverrides];
+            return !maps.some((map) => Object.entries(map || {}).some(([k, b]) => k.startsWith(`${ch.id}::`) && b?.locked));
+        });
         const mergeDisabled = readOnly || mergeableChars.length < 2;
         const mergeOptions = mergeableChars.map((ch) =>
             `<option value="${escHtml(ch.id)}">${escHtml(ch.name)}${ch.aliases?.length ? `（${escHtml(ch.aliases.slice(0, 2).join('、'))}）` : ''}</option>`
@@ -873,12 +898,16 @@ export function createVeilUI(controller) {
                             <div style="display:flex;justify-content:space-between;gap:6px;align-items:flex-start;">
                                 <div>
                                     <strong>${escHtml(f.title)}</strong>
+                                    ${f.archived ? '<span class="veil-badge">已归档</span>' : ''}
                                     ${f.autoDiscovered ? '<span style="font-size:10.5px;color:#8ec5ff;margin-left:4px;">自动捕获</span>' : ''}
                                     ${f.publicLabel ? `<span style="font-size:11px;color:#8ec5ff;"> · 公开代称：${escHtml(f.publicLabel)}</span>` : ''}
                                     <div style="font-size:11.5px;color:#9eb0d8;margin-top:2px;">真相：${escHtml(f.truth)}</div>
                                     ${f.clues?.length ? `<div style="font-size:11px;color:#7e93bf;">${f.clues.length} 级线索</div>` : ''}
                                 </div>
-                                <button type="button" class="veil-btn danger" style="padding:2px 6px;font-size:11px;" data-del-fact="${escHtml(f.id)}" ${readOnly ? 'disabled' : ''}>删</button>
+                                <div class="veil-mini-row">
+                                    <button type="button" class="veil-btn" data-archive-fact="${escHtml(f.id)}" ${readOnly ? 'disabled' : ''}>${f.archived ? '恢复' : '归档'}</button>
+                                    <button type="button" class="veil-btn danger" style="padding:2px 6px;font-size:11px;" data-del-fact="${escHtml(f.id)}" ${readOnly ? 'disabled' : ''}>删</button>
+                                </div>
                             </div>
                         </td>
                         ${cells}
@@ -907,6 +936,7 @@ export function createVeilUI(controller) {
                         <button type="button" class="veil-btn" id="veil_export_json">导出备份</button>
                         <button type="button" class="veil-btn" id="veil_import_btn" ${readOnly ? 'disabled' : ''}>导入备份</button>
                         <input type="file" id="veil_import_file" accept=".json,application/json" style="display:none;" />
+                        ${noiseChars.length ? `<button type="button" class="veil-btn" id="veil_prune_noise_chars" ${readOnly ? 'disabled' : ''}>清理 ${noiseChars.length} 个疑似误抓词</button>` : ''}
                         ${state.canUndoLedger ? '<button type="button" class="veil-btn primary" id="veil_undo_ledger">撤销上次账本操作</button>' : ''}
                         <button type="button" class="veil-btn danger" id="veil_clear_ledger" ${readOnly ? 'disabled' : ''}>${pendingConfirmAction === 'clear_ledger' ? '确认清空？' : '清空当前'}</button>
                     </div>
@@ -982,6 +1012,10 @@ export function createVeilUI(controller) {
 
         container.querySelector('#veil_retry_load_ep')?.addEventListener('click', async () => {
             await controller.retryLoadLedger();
+            refresh(true);
+        });
+        container.querySelector('#veil_prune_noise_chars')?.addEventListener('click', async () => {
+            await controller.pruneNoiseCharacters?.();
             refresh(true);
         });
         container.querySelector('#veil_load_demo')?.addEventListener('click', async () => {
@@ -1102,6 +1136,21 @@ export function createVeilUI(controller) {
                 if (!confirm('确认删除该追踪角色？')) return;
                 await controller.removeCharacter(btn.dataset.delChar);
                 refresh(true);
+            });
+        });
+
+        container.querySelectorAll('[data-archive-fact]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+                const fact = facts.find((item) => item.id === btn.dataset.archiveFact);
+                if (!fact) return;
+                btn.disabled = true;
+                try {
+                    await controller.setFactArchived(fact.id, !fact.archived);
+                    refresh(true);
+                } catch (err) {
+                    alert(err?.message || err);
+                    btn.disabled = false;
+                }
             });
         });
 
@@ -1276,26 +1325,22 @@ export function createVeilUI(controller) {
             '<option value="">全部已加载书</option>' +
             loadedWorlds.map((w) => `<option value="${escHtml(w)}" ${w === wiFilterWorld ? 'selected' : ''}>仅看：${escHtml(w)}</option>`).join('');
 
-        const kwLower = String(wiSearchKeyword || '').trim().toLowerCase();
-        const filteredEntries = entries.filter((e) => {
-            if (wiFilterWorld && e.world !== wiFilterWorld) return false;
-            if (!kwLower) return true;
-            return (
-                String(e.comment || '').toLowerCase().includes(kwLower) ||
-                String(e.world || '').toLowerCase().includes(kwLower) ||
-                (Array.isArray(e.key) && e.key.some((k) => String(k).toLowerCase().includes(kwLower)))
-            );
-        });
-
-        const optionsHtml = filteredEntries
-            .map((e) => {
-                const key = `${e.world}::${e.uid}`;
-                const meta = resolveSidecarMetaForChat(sidecarMap[key], state.chatId);
-                const mark = meta?.enabled ? '★ ' : '';
-                const disTag = e.disabled ? '[原生停用] ' : '';
-                return `<option value="${escHtml(key)}"${key === selectedWiEntry ? ' selected' : ''}>${mark}${disTag}[${escHtml(e.world)}] ${escHtml(e.comment)}</option>`;
-            })
-            .join('');
+        const filterEntries = () => {
+            const q = wiSearchKeyword.trim().toLowerCase();
+            return entries.filter((e) => (!wiFilterWorld || e.world === wiFilterWorld) && (!q ||
+                String(e.comment || '').toLowerCase().includes(q) ||
+                String(e.world || '').toLowerCase().includes(q) ||
+                (Array.isArray(e.key) && e.key.some((k) => String(k).toLowerCase().includes(q)))));
+        };
+        const renderEntryOptions = (list) => list.map((e) => {
+            const key = `${e.world}::${e.uid}`;
+            const meta = resolveSidecarMetaForChat(sidecarMap[key], state.chatId);
+            const mark = meta?.enabled ? '★ ' : '';
+            const disTag = e.disabled ? '[原生停用] ' : '';
+            return `<option value="${escHtml(key)}"${key === selectedWiEntry ? ' selected' : ''}>${mark}${disTag}[${escHtml(e.world)}] ${escHtml(e.comment)}</option>`;
+        }).join('') || '<option value="">无匹配词条</option>';
+        const filteredEntries = filterEntries();
+        const optionsHtml = renderEntryOptions(filteredEntries);
 
         const factOptions =
             '<option value="">不绑定秘密（公开词条）</option>' +
@@ -1468,34 +1513,20 @@ export function createVeilUI(controller) {
             refresh(true);
         });
 
-        container.querySelector('#veil_wi_search')?.addEventListener('input', (ev) => {
-            wiSearchKeyword = ev.target?.value || '';
-            const selEl = container.querySelector('#veil_wi_select');
-            if (!selEl) return;
-            const previousSelection = selEl.value;
-            const q = wiSearchKeyword.trim().toLowerCase();
-            const nextList = entries.filter((e) => {
-                if (wiFilterWorld && e.world !== wiFilterWorld) return false;
-                if (!q) return true;
-                return (
-                    String(e.comment || '').toLowerCase().includes(q) ||
-                    String(e.world || '').toLowerCase().includes(q) ||
-                    (Array.isArray(e.key) && e.key.some((k) => String(k).toLowerCase().includes(q)))
-                );
-            });
-            selEl.innerHTML =
-                nextList
-                    .map((e) => {
-                        const key = `${e.world}::${e.uid}`;
-                        const meta = resolveSidecarMetaForChat(sidecarMap[key], state.chatId);
-                        const mark = meta?.enabled ? '★ ' : '';
-                        const disTag = e.disabled ? '[原生停用] ' : '';
-                        return `<option value="${escHtml(key)}"${key === selectedWiEntry ? ' selected' : ''}>${mark}${disTag}[${escHtml(e.world)}] ${escHtml(e.comment)}</option>`;
-                    })
-                    .join('') || '<option value="">无匹配词条</option>';
+        const rebuildEntrySelect = () => {
+            const selection = container.querySelector('#veil_wi_select');
+            if (!selection) return;
+            const nextList = filterEntries();
+            selection.innerHTML = renderEntryOptions(nextList);
             const label = container.querySelector('#veil_wi_search_count');
             if (label) label.textContent = `搜索词条（匹配 ${nextList.length} / ${entries.length} 条）`;
-            if (selEl.value !== previousSelection) fillSidecarForm();
+        };
+        container.querySelector('#veil_wi_search')?.addEventListener('input', (ev) => {
+            wiSearchKeyword = ev.target?.value || '';
+            const selection = container.querySelector('#veil_wi_select');
+            const previous = selection?.value;
+            rebuildEntrySelect();
+            if (selection?.value !== previous) fillSidecarForm();
         });
 
         // 切换词条时先重置表单，修复 P2-05 残留上一个词条内容的问题
@@ -1547,16 +1578,18 @@ export function createVeilUI(controller) {
                     const search = container.querySelector('#veil_wi_search');
                     if (!selection || !worldFilter || !search) return;
                     wiFilterWorld = worldFilter.value = '';
-                    search.value = '';
-                    search.dispatchEvent(new Event('input'));
+                    wiSearchKeyword = search.value = '';
+                    selectedWiEntry = risk.key;
+                    rebuildEntrySelect();
                     selection.value = risk.key;
+                    if (selection.value !== risk.key) return;
                     fillSidecarForm();
                     const factSelect = container.querySelector('#veil_wi_fact');
                     if (factSelect) {
                         factSelect.value = risk.factId;
                         modalDraftDirty = true;
                     }
-                    selection.focus();
+                    (factSelect || selection).focus?.();
                 });
             });
         });

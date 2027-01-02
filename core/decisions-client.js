@@ -1,5 +1,5 @@
 /**
- * Veil-TT Decisions API Client (v0.2.1)
+ * Veil-TT Decisions API Client
  *
  * 根因修复：
  *  - P1-I (R39)：严格字段类型与范围校验，杜绝 Number(null)===0 伪造有效答卷；

@@ -1,11 +1,11 @@
 /**
- * Veil-TT · 通用反全知认知与防泄密引擎入口 (v0.5.0)
+ * Veil-TT · 通用反全知认知与防泄密引擎入口
  * 兼容：TauriTavern / 原版 SillyTavern / 咕咕酒馆 (GuGu Universe)
  */
 
 import { createVeilStore, detectHostPlatform } from './core/store.js';
 import { createDecisionsClient } from './core/decisions-client.js';
-import { createSemanticBus } from './core/semantic-bus.js';
+import { createSemanticBus, VEIL_VERSION } from './core/semantic-bus.js';
 import { createVeilRuntime } from './core/runtime.js';
 import { createVeilUI } from './ui/panel.js';
 import { computeChatChain } from './core/branch-ledger.js';
@@ -96,11 +96,19 @@ function setHostExtensionPrompt(key, text, depth = 1) {
     }
 }
 
-export async function requestHostRegeneration(ctx, doc) {
+export async function requestHostRegeneration(ctx, doc, isCurrent = () => true) {
     try {
-        if (!ctx || ctx.isGenerating?.()) return false;
+        if (!ctx) return false;
+        const originalReply = ctx.chat?.at(-1);
+        for (const field of ['isGenerating', 'isGroupGenerating', 'is_send_press']) {
+            const state = ctx[field];
+            if ((typeof state === 'function' ? await state.call(ctx) : state) === true) return false;
+        }
+        const stop = doc?.querySelector?.('#mes_stop');
+        if (stop?.getClientRects?.().length && !stop.disabled && stop.getAttribute?.('aria-hidden') !== 'true') return false;
         const reply = ctx.chat?.at(-1);
-        if (!reply || reply.is_user || reply.is_system) return false;
+        if (!isCurrent() || reply !== originalReply || !reply || reply.is_user || reply.is_system ||
+            reply.extra?.api_error || reply.extra?.is_error || !String(reply.mes ?? reply.content ?? '').trim()) return false;
         const button = doc?.getElementById?.('option_regenerate');
         if (ctx.groupId == null || ctx.groupId === '') {
             if (typeof ctx.generate === 'function') return await ctx.generate('regenerate') !== false;
@@ -148,10 +156,10 @@ const runtime = createVeilRuntime({
         setExtensionPrompt: setHostExtensionPrompt,
         emitWorldInfoExtra: emitHostWorldInfoExtra,
         retryGeneration: ({ chatId, nodeKey }) => {
-            const chat = getSafeChatArray();
-            if (disposed || stoppedChatId === chatId || chatId !== getActiveChatId() ||
-                computeChatChain(chat).at(-1)?.nodeKey !== nodeKey) return false;
-            return requestHostRegeneration(getSTContext(), globalThis.document);
+            const isCurrent = () => !disposed && stoppedChatId !== chatId && chatId === getActiveChatId() &&
+                computeChatChain(getSafeChatArray()).at(-1)?.nodeKey === nodeKey;
+            if (!isCurrent()) return false;
+            return requestHostRegeneration(getSTContext(), globalThis.document, isCurrent);
         },
         onStateChange: () => ui?.refresh?.(),
         notifyUser: (level, message) => {
@@ -317,6 +325,7 @@ async function initOnce() {
                 stoppedChatId = '';
                 lastPreGenTailKey = '';
                 lastPreGenAt = 0;
+                generationTailKey = undefined;
                 const result = await runtime.loadLedgerForChat(getActiveChatId());
                 if (!disposed && result.status === 'loaded') await runtime.reloadWorldInfoEntries();
             });
@@ -343,7 +352,7 @@ async function initOnce() {
                     clearPostGenTimer();
                     lastPreGenTailKey = '';
                     lastPreGenAt = 0;
-                    runtime.handleHistoryStructureChanged();
+                    runtime.handleHistoryStructureChanged(evName);
                 });
             }
         }
@@ -398,7 +407,7 @@ async function initOnce() {
     if (disposed) return;
     if (!et?.WORLD_INFO_ACTIVATED) void bindTTWorldInfoAudit();
     ui.refresh();
-    console.info(`[Veil-TT] Initialized successfully (v1.3.0, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
+    console.info(`[Veil-TT] Initialized successfully (v${VEIL_VERSION}, host=${detectHostPlatform(globalThis)}, store=${store.getStorageBackend()}).`);
 }
 
 function disposeVeil() {

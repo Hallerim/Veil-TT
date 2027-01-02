@@ -1,5 +1,5 @@
 /**
- * Veil-TT Zero-Config Auto-Discovery Engine (v0.3.0)
+ * Veil-TT Zero-Config Auto-Discovery Engine
  *
  * 实现“开箱即自动反全知”：
  *  1) 自动从宿主角色卡、群聊成员与近期对话中发现活跃 NPC 候选并追踪在场/离场状态；
@@ -77,6 +77,10 @@ const STOP_ENTITY_WORDS = new Set([
     '其实', '确实', '果然', '已经', '依然', '还是', '只是', '不是', '没有', '不能', '不会', '应该', '必须', '需要', '可以', '可能',
     '知道', '听见', '看见', '发现', '以为', '觉得', '认为', '想起', '记得', '明白', '了解', '相信', '怀疑', '担心', '害怕', '希望', '想要',
     '起身', '站起', '坐下', '咧嘴', '蹙眉', '皱眉', '挑眉', '快步', '慢步', '力道', '变化', '漫天', '绯红', '一双', '半步', '转身', '抬头', '低头',
+    '重新', '再次', '自然', '连忙', '急忙', '赶紧', '赶忙', '干脆', '索性', '直接', '顺手', '随手', '刻意', '故意', '无意', '悄然', '猛然', '骤然', '陡然', '倏然', '忽而',
+    '下意识', '忍不住', '顺势', '反手', '随口', '脱口', '试探', '犹豫', '迟疑', '勉强', '沉默', '停顿', '开口', '闭口', '叹气', '喘息', '咽下', '吐出',
+    '仰头', '仰面', '侧头', '歪头', '偏头', '垂眸', '抬眸', '垂眼', '抬眼', '眯眼', '闭眼', '睁眼', '眨眼', '抿唇', '咬唇', '撇嘴',
+    '耸肩', '摊手', '摆手', '挥手', '招手', '抬手', '伸出', '收回', '攥紧', '握紧', '松开', '俯身', '弯腰', '侧身', '颔首', '踱步', '迈步', '停步', '驻足', '僵住', '怔住', '愣住',
     '孤儿', '孩童', '孩子', '女孩', '男孩', '姑娘', '丫头', '少年', '少女', '女人', '男人', '大人', '老人', '家伙', '醉鬼', '人群', '众人', '后勤', '厨房', '宿舍', '禁闭室', '值班室', '礼拜堂', '黑天鹅港',
 ]);
 
@@ -96,10 +100,13 @@ const CN_DE_ENTITY_RE =
 const CN_OBJECT_ADDRESSEE_RE =
     /(?:(?:对|向|朝|给|和|与|跟)(?:身旁的|身边的|面前的|眼前的|一旁的|角落里的)?([一-龥]{2,4}?)(?=(?:(?:亲口|亲自|偷偷|悄悄|暗自|私下|低声|轻声|冷声|沉声|大声|微微|缓缓)?(?:说道|说了一|说了声|说[：:“"「『]|低语|承认|耳语|招手|摇头|点头|笑道|问道|提醒|保证|解释|递给|塞给|示意)))|(?:告诉|提醒|警告|询问|质问|交给|塞给|递给)([一-龥]{2,4}?)(?=[，,。！？!?\s：:的说一那这把]))/g;
 
-const MODIFIER_NOISE_RE = /(?:亲口|亲自|低声|轻声|冷声|沉声|大声|暗自|偷偷|悄悄|私下|突然|忽然|微微|缓缓|轻轻|静静|淡淡|转身|回头|走远|离开|原本|终于|立刻|猛地|淡金|深蓝|苍白|瘦削|细瘦|宽大|厚重|冰冷|温热|起身|咧嘴|蹙眉|快步|慢步|一双|绯红|像是|仿佛|漫天|炼制|自创|百倍)/;
+const MODIFIER_NOISE_RE = /(?:亲口|亲自|低声|轻声|冷声|沉声|大声|暗自|偷偷|悄悄|私下|突然|忽然|微微|缓缓|轻轻|静静|淡淡|转身|回头|走远|离开|原本|终于|立刻|猛地|淡金|深蓝|苍白|瘦削|细瘦|宽大|厚重|冰冷|温热|起身|咧嘴|蹙眉|快步|慢步|一双|绯红|像是|仿佛|漫天|炼制|自创|百倍|重新|再次|连忙|赶紧|顺手|随手|干脆|索性|下意识|忍不住|一下|一声|一步|一眼|一口|一阵|一会|起来|下去|出来|进去|过来|过去|不住|不由|不禁|没能|无法|只能|只好|却是|便是|则是)/;
 
-// 绝对非单个具名人物的尾字（复数“们”、介词及纯空间/器物/物理量尾字，注意保留“衣/雪/风/光/影”等常见人名尾字）
-const NON_PERSON_SUFFIX_RE = /[们的了着吗呢吧啊哦嘛啦压被把将向对从往在处里外内旁边间廊厅室房门窗墙灯罐瓶杯棍靴鞋服帽味感气雾声迎传刺]$/;
+// 含动态助词（了/着/过）或叠字动补（如“折了一下”“仰着头”“看一看”）的短语绝非中文具名人物
+const CLAUSE_PHRASE_NOISE_RE = /[了着过]|^([一-龥])一\1$/;
+
+// 绝对非单个具名人物的尾字（复数“们”、副词/动补助词、介词及纯空间/器物/物理量尾字，注意保留“衣/雪/风/光/影”等常见人名尾字）
+const NON_PERSON_SUFFIX_RE = /[们的了着地得过下起完住掉来去吗呢吧啊哦嘛啦压被把将向对从往在处里外内旁边间廊厅室房门窗墙灯罐瓶杯棍靴鞋服帽味感气雾声迎传刺]$/;
 
 const EN_STOP_WORDS = new Set([
     'the', 'he', 'she', 'they', 'we', 'you', 'it', 'this', 'that', 'these', 'those', 'there', 'here',
@@ -145,25 +152,35 @@ function extractPlayerSelfAliases(chat = [], playerName = '') {
     return aliases;
 }
 
+/**
+ * 判断名称是否明显属于非人名噪声（副词、动补短语、虚词、场景物体等），供候选过滤与旧账本一键清理共用
+ */
+export function isLikelyNonPersonNoise(name) {
+    const clean = String(name || '').trim();
+    if (!clean || clean.length < 2 || clean.length > 16) return true;
+    const lower = normalizeCharacterName(clean);
+    if (NARRATOR_NAMES.has(lower)) return true;
+    if (/^[a-zA-Z]+$/.test(clean)) {
+        return clean.length < 3 || EN_STOP_WORDS.has(lower);
+    }
+    if (STOP_ENTITY_WORDS.has(lower)) return true;
+    if (MODIFIER_NOISE_RE.test(lower)) return true;
+    if (CLAUSE_PHRASE_NOISE_RE.test(clean)) return true;
+    // 剔除以代词、数词、虚词或明显动作副词开头的伪主语（如“我压”“他轻”“五转剑”“地提醒”）
+    if (/^[我你他她它咱俺的了着在把被对向从与和将不没很太更最也又都就还却只才已仍再正地得一二三四五六七八九十百千万半带]/.test(clean)) return true;
+    if (NON_PERSON_SUFFIX_RE.test(clean)) return true;
+    return false;
+}
+
 function isValidEntityName(name, playerAliases = new Set(), ignoredSet = new Set()) {
     const clean = String(name || '').trim();
-    if (!clean || clean.length < 2 || clean.length > 16) return false;
+    if (isLikelyNonPersonNoise(clean)) return false;
     const lower = normalizeCharacterName(clean);
-    if (NARRATOR_NAMES.has(lower)) return false;
     if (playerAliases.has(lower)) return false;
     for (const pa of playerAliases) {
         if (pa.length >= 2 && (lower.startsWith(pa) || pa.startsWith(lower))) return false;
     }
     if (ignoredSet.has(lower)) return false;
-    if (/^[a-zA-Z]+$/.test(clean)) {
-        if (clean.length < 3 || EN_STOP_WORDS.has(lower)) return false;
-        return true;
-    }
-    if (STOP_ENTITY_WORDS.has(lower)) return false;
-    if (MODIFIER_NOISE_RE.test(lower)) return false;
-    // 剔除以代词、数词、虚词或明显动作副词开头的伪主语（如“我压”“他轻”“五转剑”“地提醒”）
-    if (/^[我你他她它咱俺的了着在把被对向从与和将不没很太更最也又都就还却只才已仍再正地一二三四五六七八九十百千万半带]/.test(clean)) return false;
-    if (NON_PERSON_SUFFIX_RE.test(clean)) return false;
     return true;
 }
 
@@ -463,10 +480,10 @@ export function buildAutoEntityVerificationProbes(candidates = [], options = {})
         } else {
             questions[entQId] = {
                 type: 'noul',
-                instructions: `判断「${cand.name}」在当前剧情里是否是一位独立具名的 NPC 角色（真实存在的人物/智慧个体，且不是玩家主角本人${playerName ? `「${playerName}」` : ''}）？注意：作品/世界观标题、地点名词、招式/功法/流派、物品、身体部位、动作动词或复数泛指词，一律判 false。`,
+                instructions: `判断「${cand.name}」在当前剧情里是否是一位独立具名的 NPC 角色（真实存在的人物/智慧个体，且不是玩家主角本人${playerName ? `「${playerName}」` : ''}）？注意：副词/状语（如「自然地」「重新」「连忙」）、动作或动补短语（如「折了一下」「仰着头」「顿了顿」）、作品/世界观标题、地点名词、招式/功法/流派、物品、身体部位或复数泛指词，一律判 false。`,
                 criteria: {
                     true_description: `「${cand.name}」是故事中除玩家主角之外的一位独立具名角色/NPC。`,
-                    false_description: `「${cand.name}」是作品/卡片标题、场景地点、招式/流派/物品、身体部位、动作形容词、复数群体，或玩家主角本人。`,
+                    false_description: `「${cand.name}」是副词/状语、动作/动补短语、作品/卡片标题、场景地点、招式/流派/物品、身体部位、复数群体，或玩家主角本人。`,
                 },
             };
             probeMap[entQId] = { kind: 'auto_entity_verify', candId: cand.id, name: cand.name, aliases: cand.aliases || [], presQId };
@@ -495,7 +512,7 @@ export function evaluateAutoEntityVerifications({
     ledger = null,
     currentTurnIndex = 0,
     maxAutoCharacters = 48,
-    approveThreshold = 0.72,
+    approveThreshold = 0.84,
     rejectThreshold = 0.45,
     presentThreshold = 0.65,
     absentThreshold = 0.40,

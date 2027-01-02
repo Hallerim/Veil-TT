@@ -1,5 +1,5 @@
 /**
- * Veil-TT Post-Generation Critic Engine (v0.2.1)
+ * Veil-TT Post-Generation Critic Engine
  *
  * 根因修复：
  *  - P1-I (R14/R39)：任何关键泄密题缺答/无效或有效覆盖率 < 0.80 必判 INCONCLUSIVE，绝不伪装 L0；
@@ -10,7 +10,7 @@
 
 import { cleanMessageText, sanitizeForXmlContainer } from './context-framer.js';
 import { getBelief, safeProbeId } from './epistemic-engine.js';
-import { getApprovedCluesTextForCritic, needsCriticAudit } from './knowledge-policy.js';
+import { getAllowedProjectionForCharacter, getApprovedCluesTextForCritic, needsCriticAudit } from './knowledge-policy.js';
 
 function isCharacterMentionedInReply(ch, cleanReply) {
     const candidates = [ch.name, ...(Array.isArray(ch.aliases) ? ch.aliases : [])]
@@ -126,7 +126,7 @@ export function buildPostGenerationCriticProbes({
 
     // 2. 越权泄密审计（优先保障在正文明确出场的角色 + 公平轮转分配预算，修复 P1-J / R40）
     const allChars = (ledger?.characters || []).filter((c) => !c.isPlayer);
-    const facts = ledger?.facts || [];
+    const facts = (ledger?.facts || []).filter((fact) => !fact.archived);
 
     const mentionedInReply = allChars.filter((c) => isCharacterMentionedInReply(c, cleanReply));
     const mentionedSet = new Set(mentionedInReply);
@@ -194,7 +194,7 @@ export function buildPostGenerationCriticProbes({
 
         const stateDesc =
             belief.awareness === 'false_belief'
-                ? `目前误信错误版本（${belief.falseText || fact.falseNarrative || '掩盖说辞'}）`
+                ? getAllowedProjectionForCharacter(fact, belief, { privateFacts: ledger.facts }).text
                 : belief.awareness === 'known'
                   ? '仅掌握浅层阶段线索、尚未获知完整真相'
                   : belief.awareness === 'suspect'

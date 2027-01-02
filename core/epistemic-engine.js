@@ -1,5 +1,5 @@
 /**
- * Veil-TT Epistemic Engine (v0.2.1)
+ * Veil-TT Epistemic Engine
  *
  * 根因修复：
  *  - P0-B (R26/R27)：支持 taintedFactIds（当 AI 回复发生越权泄密时，阻断旁听者借非法来源升级）；
@@ -15,7 +15,7 @@ import {
     PRESENCE_MARK_PRESENT,
     evaluateLearningAuthorization,
     getAllowedProjectionForCharacter,
-    isTextLeakingTruth,
+    isSafeFalseNarrative,
     normalizeBelief,
     normalizeFact,
 } from './knowledge-policy.js';
@@ -206,23 +206,38 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
         mvuDirectory: options.mvuDirectory || null,
         maxActiveChars: options.maxActiveChars || 12,
     });
-    const facts = (ledger?.facts || []).map((f) => ({
+    const privateFacts = (ledger?.facts || []).filter((f) => f.sensitivity !== 'public');
+    const recent = [options.latestText, ...(options.recentTexts || [])].map((text) => String(text || '').normalize('NFKC').toLowerCase());
+    const turn = Number(options.messageIndex);
+    const rank = (fact) => {
+        let score = fact.autoDiscovered ? 0 : 12;
+        const evidence = String(fact.summary || fact.truth || '').split(/[，。！？：；,.;!?]+/u)
+            .map((part) => part.trim()).filter((part) => part.length >= 4 && part.length <= 40);
+        const labels = [fact.title, fact.publicLabel, ...(fact.entities || []), ...evidence]
+            .map((label) => String(label || '').normalize('NFKC').toLowerCase().trim())
+            .filter((label) => label.length >= 2);
+        const mention = recent.findIndex((text) => labels.some((label) => matchesCharacterInText({ name: label }, text)));
+        if (mention >= 0) score += Math.max(4, 24 - mention * 4);
+        if (Number.isSafeInteger(fact.originTurn) && Number.isFinite(turn)) {
+            score += Math.max(0, 12 - Math.max(0, turn - fact.originTurn) * 2);
+        }
+        return score;
+    };
+    const facts = (ledger?.facts || []).filter((f) => !f.archived).map((f) => ({
         ...normalizeFact(f),
         autoDiscovered: f.autoDiscovered === true,
-    }));
-    // 只从已有主场景事件中取完整的短台词，判别模型只能选择锚点。
+    })).map((fact) => ({ fact, score: rank(fact) })).sort((a, b) => b.score - a.score).map(({ fact }) => fact);
+    const coverFacts = facts.filter((fact) => fact.sensitivity !== 'public' && !taintedFactIds.has(fact.id));
     const coverQuotes = new Map();
-    const privateTruths = facts.filter((f) => f.sensitivity !== 'public').map((f) => f.truth);
-    for (const ev of options.autoEpistemic ? options.events || [] : []) {
+    for (const ev of options.autoEpistemic && coverFacts.length ? options.events || [] : []) {
         if (coverQuotes.size >= 4) break;
-        if (ev.scene !== 'main' || ev.channel !== 'dialogue') continue;
+        if (ev.scene !== 'main' || ev.channel !== 'dialogue' || ev.truncated || typeof ev.text !== 'string') continue;
         const quotes = [...ev.text.matchAll(/「([^」]+)」|『([^』]+)』|“([^”]+)”|"([^"]+)"/gu)];
         if (quotes.length !== 1) continue;
         const text = quotes[0].slice(1).find(Boolean).replace(/\s+/gu, ' ').trim();
-        if (text.length < 8 || text.length > 120 || /[<>{}\p{Cc}]|https?:\/\/|(?:实情|真相|内幕)是/u.test(text)) continue;
-        const revealsTruth = privateTruths.some((truth) => isTextLeakingTruth(text, truth) ||
-            truth.split(/[，。！？：；,.;!?]+/u).some((part) => part.trim().length >= 6 && isTextLeakingTruth(text, part)));
-        if (!revealsTruth) coverQuotes.set(`misled_${ev.id}`, { eventId: ev.id, text });
+        if (text.length < 8 || text.length > 120 || /(?:实情|真相|内幕)是/u.test(text) ||
+            !isSafeFalseNarrative(text, privateFacts)) continue;
+        coverQuotes.set(`misled_${ev.id}`, { eventId: ev.id, text });
     }
     const coverEventIds = new Set();
     // 即使尚无登记秘密，只要有追踪角色就构建物理在场探针（支撑全自动反全知！）
@@ -307,8 +322,11 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
     };
 
     const mentionedFacts = new Set();
+    const remaining = maxQuestions - count;
+    const mentionLimit = Math.max(0, remaining - Math.floor(remaining / 2));
+    const mentionEnd = count + mentionLimit;
     for (const fact of facts) {
-        if (count >= maxQuestions) break;
+        if (count >= mentionEnd) break;
         if (fact.autoDiscovered && allCharacters.every((ch) => {
             const belief = getBelief(ledger, ch.id, fact.id);
             return belief.awareness === 'known' && belief.knowsTruth === true;
@@ -325,7 +343,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
         mentionedFacts.add(fact.id);
         count += 1;
 
-        if (hasMeanwhile && count < maxQuestions) {
+        if (hasMeanwhile && count < mentionEnd) {
             const mwId = `ep_mw_fact_${safeProbeId(fact.id)}`;
             questions[mwId] = {
                 type: 'choice',
@@ -337,16 +355,39 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
         }
     }
 
-    // 3. 逐人分级知情权变化探针
-    for (const ch of characters) {
-        for (const fact of facts) {
+    const attributedQuotes = {};
+    const probedCovers = coverFacts.filter((fact) => mentionedFacts.has(fact.id));
+    const factChoices = Object.fromEntries(probedCovers.map((fact, index) => [
+        `topic_${index}`, { id: fact.id, label: `${fact.title}（真相：${fact.truth}）` },
+    ]));
+    // 为每句托词指定唯一主题。预算不足时保守跳过自动误信。
+    for (const [choice, cover] of coverQuotes) {
+        if (coverFacts.length === 1) {
+            attributedQuotes[choice] = cover;
+            continue;
+        }
+        if (count >= maxQuestions - 1 || !probedCovers.length) break;
+        const questionId = `ep_cover_${safeProbeId(cover.eventId)}`;
+        questions[questionId] = {
+            type: 'choice',
+            instructions: `主场景 [${cover.eventId}] 的这句台词是在为哪一个秘密编造直接掩饰？若未指向唯一主题、夹带真话或只是普通台词，选择 none。`,
+            criteria: { none: '没有唯一明确的虚假掩饰对象', ...Object.fromEntries(Object.entries(factChoices).map(([id, f]) => [id, f.label])) },
+        };
+        probeMap[questionId] = { kind: 'cover_topic' };
+        attributedQuotes[choice] = { ...cover, questionId, factChoices };
+        count += 1;
+    }
+
+    // 3. 逐秘密优先分配知情权变化探针。
+    for (const fact of facts) {
+        for (const ch of characters) {
             if (count >= maxQuestions) break;
             const current = getBelief(ledger, ch.id, fact.id);
             if (!mentionedFacts.has(fact.id)) continue;
             if ((current.awareness === 'known' && current.knowsTruth) || current.locked) continue;
 
             const covers = fact.sensitivity !== 'public' && !taintedFactIds.has(fact.id) &&
-                ['unaware', 'fragment'].includes(current.awareness) ? Object.fromEntries(coverQuotes) : {};
+                ['unaware', 'fragment'].includes(current.awareness) ? attributedQuotes : {};
             for (const cover of Object.values(covers)) coverEventIds.add(cover.eventId);
             const qId = `ep_lrn_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
             const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
@@ -360,7 +401,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
                     full_truth: '清晰听见完整坦白或亲眼见到确凿实证，已确信完整真相',
                     ...Object.fromEntries(Object.entries(covers).map(([key, cover]) => [
                         key,
-                        `仅当 [${cover.eventId}] 在主场景说出了针对该秘密的明确虚假托词，且有证据表明该角色亲耳听见并相信这句表面说辞；仅在场、客套、沉默、猜测或态度伪装都不算`,
+                        `仅当 [${cover.eventId}] 在主场景说出了针对该秘密的明确虚假托词，且有证据表明该角色亲耳听见并相信这句表面说辞；夹带该秘密或其他秘密的实情、仅在场、客套、沉默、猜测或态度伪装都不算`,
                     ])),
                 },
             };
@@ -482,7 +523,7 @@ export function evaluateEpistemicDelta({
 
         const fact = (ledger?.facts || []).find((f) => f.id === info.factId);
         const ch = (ledger?.characters || []).find((c) => c.id === info.charId);
-        if (!fact || !ch) continue;
+        if (!fact || fact.archived || !ch) continue;
 
         const pairKey = beliefKey(info.charId, info.factId);
         const blockedByCritic = Boolean(blockedFactIds && blockedFactIds.has(pairKey));
@@ -535,7 +576,11 @@ export function evaluateEpistemicDelta({
         const cover = info.covers?.[ans.choice];
         if (ans.choice.startsWith('misled_')) {
             const event = sceneSummary?.events?.find((ev) => ev.id === cover?.eventId);
-            if (!cover || !event || !isRealMainTimeline || !(sceneSummary.deceptionProb >= 0.90) ||
+            const attribution = answers[cover?.questionId];
+            if (cover?.questionId &&
+                (!Object.hasOwn(cover.factChoices, attribution?.choice) || cover.factChoices[attribution.choice].id !== fact.id ||
+                    !(attribution.confidence >= 0.90))) continue;
+            if (!cover || !isSafeFalseNarrative(cover.text, ledger.facts) || !event || !isRealMainTimeline || !(sceneSummary.deceptionProb >= 0.90) ||
                 event.scene !== 'main' || event.channel !== 'dialogue' || event.nowRealStatus !== 'ok' ||
                 event.nowReal < 0.85 || event.isPublic < 0.85 || (charPresence.get(ch.id) ?? 0) < 0.85 ||
                 pMw >= PRESENCE_MARK_PRESENT || !(ans.confidence >= 0.90) || !mainMention ||
@@ -604,7 +649,8 @@ const PROJECTION_INTROS = {
  */
 export function buildEpistemicProjection(ledger, options = {}) {
     const characters = (ledger?.characters || []).filter((c) => !c.isPlayer);
-    const facts = (ledger?.facts || []).map((f) => normalizeFact(f));
+    const privateFacts = (ledger?.facts || []).filter((f) => f.sensitivity !== 'public');
+    const facts = (ledger?.facts || []).filter((f) => !f.archived).map(normalizeFact);
     const ambient = options.ambientConstraints || {};
 
     const ambientLines = [];
@@ -645,7 +691,7 @@ export function buildEpistemicProjection(ledger, options = {}) {
             const knownLines = [];
             for (const fact of facts) {
                 const belief = getBelief(ledger, ch.id, fact.id);
-                const proj = getAllowedProjectionForCharacter(fact, belief);
+                const proj = getAllowedProjectionForCharacter(fact, belief, { tone: options.tone, privateFacts });
                 if (!proj.include) {
                     omittedPairsCount += 1;
                     continue;

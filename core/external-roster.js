@@ -1,5 +1,5 @@
 /**
- * Veil-TT 外部权威人物名录聚合器 (v0.9.0)
+ * Veil-TT 外部权威人物名录聚合器
  *
  * 以纯只读、零侵入方式兼容主流酒馆记忆/数据库生态，合流提取「人物全名 + 外号/伪装 + 主角/角色当前地点 + 在场提示」：
  *  1. MVU 变量（stat_data / window.Mvu / chatMetadata.variables）
@@ -22,10 +22,11 @@ const CN_COMPOUND_SURNAMES_RE = /^(?:欧阳|太史|端木|上官|司马|东方|�
 
 const PERSON_TABLE_NAME_RE = /(?:人物|角色|同伴|队友|成员|npc|关系|名册|人员|角色表|人物表|人物信息|重要人物|人物档案|角色档案|character|roster|people|cast)/i;
 const NON_PERSON_TABLE_NAME_RE = /(?:纪要|总结|事件|历程|日志|物品|道具|背包|装备|任务|悬赏|技能|功法|法术|法宝|功德|资产|财务|商店|交易|规则|设定|世界观|提示|日志|时空|全局|时间线|大纲|summary|chronicle|event|item|inventory|quest|skill|lore|timeline|global)/i;
+const PRIVATE_FIELD_RE = /(?:内心|心声|心理|好感|秘密|隐藏|私密|背景|剧透|真相|幕后|生平|备注|剧情|大纲|affinity|affection|thought|spoiler|secret|private|hidden|background|backstory|description|biography|motives?|notes?|lore|^(?:bio|plot|summary)$|^meta$|^mate$|^__|^\$)/i;
 const LOCATION_TABLE_NAME_RE = /(?:时空|全局|状态|环境|场景|世界|时间|地点|位置|global|world|scene|state|time|location)/i;
 
 const NAME_COL_RE = /^(?:姓名|角色名|人物名|角色名称|人物名称|名字|名称|人物|角色|全名|name|character|npc)$/i;
-const ALIAS_COL_RE = /^(?:别名|外号|昵称|称呼|代号|绰号|化名|马甲|伪装|表层姓名|真名|别称|曾用名|称号|aliases?|nicknames?|codename|aka)$/i;
+const ALIAS_COL_RE = /^(?:别名|外号|昵称|称呼|代号|绰号|化名|马甲|伪装|表层姓名|别称|曾用名|称号|aliases?|nicknames?|codename|aka)$/i;
 const LOC_COL_RE = /^(?:当前地点|所在地点|当前位置|所在位置|所在地|地点|位置|区域|去向|location|current_location|place|area|whereabouts)$/i;
 const PRESENT_COL_RE = /^(?:在场|是否在场|随行|同行|出场|状态|presence|present|follow|status)$/i;
 const ROLE_COL_RE = /^(?:身份|定位|类型|角色定位|归属|阵营|role|type)$/i;
@@ -42,6 +43,71 @@ function cleanCell(raw) {
         .trim();
 }
 
+function ownField(record, keys) {
+    for (const key of keys) {
+        if (!record || !Object.hasOwn(record, key)) continue;
+        const value = record[key];
+        if (value != null && value !== '') return value;
+    }
+    return undefined;
+}
+
+const NAME_FIELDS = ['name', 'characterName', 'npcName', 'displayName', 'fullName', '姓名', '名字', '角色名', '人物名'];
+const ALIAS_FIELDS = ['alias', 'aliases', 'nickname', 'nicknames', 'aka', '称呼', '别名', '外号', '昵称', '化名', '伪装', '表层姓名'];
+const LOCATION_FIELDS = ['location', 'Location', 'currentLocation', 'current_location', 'place', '当前地点', '所在地点', '位置', '地点'];
+const PRESENCE_FIELDS = ['present', 'inScene', 'in_scene', 'presence', 'isPresent', 'status', '在场', '是否在场', '随行'];
+
+function readLocation(record) {
+    const raw = ownField(record, LOCATION_FIELDS);
+    const label = typeof raw === 'object' ? ownField(raw, ['name', 'label', '地点']) : raw;
+    const path = ownField(record, ['locationPath', 'location_path', '地点路径']);
+    const location = cleanCell(label) || (Array.isArray(path) ? cleanCell(path.at(-1)) : '');
+    return location.length <= 60 && !isPlaceholder(location) && !/[<>{}。！？]/u.test(location) ? location : '';
+}
+
+function readRosterRows(container) {
+    if (Array.isArray(container)) return container.map((value) => [undefined, value]);
+    if (container && typeof container === 'object') {
+        return Object.keys(container).filter((key) => !PRIVATE_FIELD_RE.test(key)).map((key) => [key, Object.getOwnPropertyDescriptor(container, key)?.value]);
+    }
+    return [];
+}
+
+function addRosterPeople(people, container, options = {}) {
+    const { source, playerName, playerAliases = new Set(), present = null } = options;
+    const rows = typeof container === 'string' && present === true
+        ? splitAliases(container).map((name) => [undefined, name]) : readRosterRows(container);
+    for (const [key, raw] of rows) {
+        const row = raw && typeof raw === 'object' ? raw : null;
+        if (key && !row && !(present === true && raw === true)) continue;
+        const profile = ownField(row, ['profile', 'identity', 'publicInfo', '公开信息', '基本信息']);
+        const scene = ownField(row, ['position', 'scene', 'state', '场景']);
+        const name = cleanCell(ownField(row, NAME_FIELDS) || ownField(profile, NAME_FIELDS) || (typeof raw === 'string' ? raw : key));
+        if (!name || name.length > 20 || isPlaceholder(name) || PRIVATE_FIELD_RE.test(name) || /[<>{}。！？]/u.test(name)) continue;
+        const aliases = [...new Set([row, profile].flatMap((record) =>
+            ALIAS_FIELDS.flatMap((field) => splitAliases(ownField(record, [field])))))];
+        const id = name.toLowerCase();
+        if (PROTAGONIST_MARKER_RE.test(name) || id === playerName) {
+            for (const alias of aliases) playerAliases.add(alias);
+            continue;
+        }
+        const existing = people.get(id);
+        const follow = parsePresenceText(ownField(row, ['follow', 'following', 'isFollowing', '同行']));
+        const hint = present ?? parsePresenceText(ownField(row, PRESENCE_FIELDS) ?? ownField(scene, PRESENCE_FIELDS)) ??
+            (follow === true ? true : null);
+        people.set(id, {
+            name,
+            aliases: [...new Set([...(existing?.aliases || []), ...deriveBuiltInAliases(name), ...aliases])]
+                .filter((alias) => alias !== name).slice(0, 8),
+            location: existing?.location || readLocation(row) || readLocation(scene),
+            presentHint: existing?.presentHint ?? hint,
+            archived: false,
+            important: existing?.important || ownField(row, ['important']) === true,
+            source,
+        });
+    }
+}
+
 function isPlaceholder(val) {
     const s = cleanCell(val);
     if (!s) return true;
@@ -55,7 +121,7 @@ function splitAliases(raw) {
     const out = [];
     for (const part of s.split(/[、,，;；/|｜]+/)) {
         const clean = part.replace(/^[“”"‘’'《》「」『』()（）\[\]【】]+|[“”"‘’'《》「」『』()（）\[\]【】]+$/g, '').trim();
-        if (!clean || clean.length < 1 || clean.length > 16) continue;
+        if (!clean || clean.length > 16 || PRIVATE_FIELD_RE.test(clean) || /[<>{}。！？]/u.test(clean)) continue;
         if (isPlaceholder(clean)) continue;
         if (!out.includes(clean)) out.push(clean);
     }
@@ -77,6 +143,31 @@ function deriveBuiltInAliases(name) {
     return out;
 }
 
+function unpackRosterTables(raw, depth = 0) {
+    if (typeof raw === 'string') {
+        try { raw = JSON.parse(raw); } catch { return []; }
+    }
+    if (!raw || typeof raw !== 'object' || depth > 2) return [];
+    if (Array.isArray(raw)) return raw;
+    if (raw.rows || raw.content || raw.data && Array.isArray(raw.data)) {
+        if (raw.name || raw.tableName || raw.columns || raw.headers) return [raw];
+    }
+    const sheets = [];
+    for (const key of Object.keys(raw)) {
+        if (PRIVATE_FIELD_RE.test(key)) continue;
+        const entry = Object.getOwnPropertyDescriptor(raw, key)?.value;
+        if (['sheets', 'tables', 'data'].includes(key)) {
+            sheets.push(...unpackRosterTables(entry, depth + 1));
+        } else if (entry && typeof entry === 'object') {
+            const name = cleanCell(entry.name || entry.tableName || entry.title || key);
+            if (PRIVATE_FIELD_RE.test(name)) continue;
+            const rows = entry.content ?? entry.rows ?? entry.data;
+            if (Array.isArray(rows)) sheets.push({ name, rows, columns: entry.columns ?? entry.headers });
+        }
+    }
+    return sheets;
+}
+
 function inferSpatialPresence(currentLocation, charLocation) {
     const cur = cleanCell(currentLocation);
     const loc = cleanCell(charLocation);
@@ -91,6 +182,7 @@ function inferSpatialPresence(currentLocation, charLocation) {
 
 function parsePresenceText(raw) {
     if (typeof raw === 'boolean') return raw;
+    if (raw === 0 || raw === 1) return raw === 1;
     const s = cleanCell(raw);
     if (!s || isPlaceholder(s)) return null;
     if (PRESENT_TRUE_RE.test(s)) return true;
@@ -105,53 +197,27 @@ export function extractBaiBaiBookDirectory(win = globalThis, options = {}) {
     const empty = { available: false, source: 'baibai', currentLocation: '', playerAliases: [], characters: [] };
     try {
         const api = win?.STBaiBaiBook;
-        if (!api || typeof api.getSnapshot !== 'function') return empty;
-        const snap = api.getSnapshot();
-        if (!snap || typeof snap !== 'object') return empty;
-
-        const stateLoc = cleanCell(snap.state?.location);
-        const pathTail = Array.isArray(snap.state?.locationPath) && snap.state.locationPath.length > 0
-            ? cleanCell(snap.state.locationPath[snap.state.locationPath.length - 1])
-            : '';
-        let currentLocation = !isPlaceholder(stateLoc) ? stateLoc : !isPlaceholder(pathTail) ? pathTail : '';
-        let playerAliases = [];
-
-        const playerNameLower = cleanCell(options.playerName).toLowerCase();
-        const characters = [];
-
-        if (Array.isArray(snap.npcs)) {
-            for (const npc of snap.npcs) {
-                if (!npc || typeof npc !== 'object') continue;
-                const name = cleanCell(npc.name);
-                if (!name || name.length > 20 || isPlaceholder(name)) continue;
-                if (PROTAGONIST_MARKER_RE.test(name)) continue;
-                if (playerNameLower && name.toLowerCase() === playerNameLower) continue;
-
-                const loc = isPlaceholder(npc.location) ? '' : cleanCell(npc.location);
-                let presentHint = null;
-                if (npc.follow === true) {
-                    presentHint = true;
-                } else if (options.inferPresence !== false && loc && currentLocation) {
-                    presentHint = inferSpatialPresence(currentLocation, loc);
-                }
-
-                // 安全白名单：只取别名/衍生简称，绝不读取 affinityInner / affinityNote / lifeDetails 等敏感字段
-                const aliases = [
-                    ...deriveBuiltInAliases(name),
-                    ...(Array.isArray(npc.aliases) ? npc.aliases.flatMap((a) => splitAliases(a)) : splitAliases(npc.alias || npc.nickname || '')),
-                ].filter((a, i, arr) => a !== name && arr.indexOf(a) === i);
-
-                characters.push({
-                    name,
-                    aliases: aliases.slice(0, 8),
-                    location: loc,
-                    presentHint,
-                    archived: false,
-                    important: Boolean(npc.important),
-                    source: 'baibai',
-                });
+        const snapshot = api?.getSnapshot?.() ?? api?.getSummary?.();
+        if (!snapshot || typeof snapshot !== 'object') return empty;
+        const layers = [snapshot, snapshot.data, snapshot.summary, snapshot.data?.summary];
+        const people = new Map();
+        const playerName = cleanCell(options.playerName).toLowerCase();
+        const playerNames = new Set();
+        let currentLocation = '';
+        for (const layer of layers) {
+            if (!layer || typeof layer !== 'object') continue;
+            currentLocation ||= readLocation(layer.state) || readLocation(layer.scene) || readLocation(layer);
+            for (const field of ['npcs', 'characters', 'npcList', 'roster', '人物', '角色']) {
+                addRosterPeople(people, ownField(layer, [field]), { source: 'baibai', playerName, playerAliases: playerNames });
             }
+            addRosterPeople(people, ownField(layer, ['presentCharacters', 'charactersPresent', '在场人物']), { source: 'baibai', playerName, present: true });
         }
+        let playerAliases = [...playerNames];
+        const characters = [...people.values()].map((person) => ({
+            ...person,
+            presentHint: person.presentHint ?? (options.inferPresence !== false ? inferSpatialPresence(currentLocation, person.location) : null),
+        }));
+        const snap = snapshot.data?.vars ? snapshot.data : snapshot;
 
         // 若柏宝书还挂载了自定义变量树 (snap.vars)，顺手用安全只读白名单补扫一遍
         if (snap.vars && typeof snap.vars === 'object' && !Array.isArray(snap.vars) && Object.keys(snap.vars).length > 0) {
@@ -159,7 +225,7 @@ export function extractBaiBaiBookDirectory(win = globalThis, options = {}) {
             const fromVars = extractMvuCharacterDirectory(fakeWin, [], { inferPresence: options.inferPresence });
             if (fromVars.available) {
                 currentLocation ||= fromVars.currentLocation;
-                playerAliases = fromVars.playerAliases;
+                playerAliases = [...new Set([...playerAliases, ...fromVars.playerAliases])];
                 for (const vc of fromVars.characters || []) {
                     if (!characters.some((c) => c.name.toLowerCase() === vc.name.toLowerCase())) {
                         characters.push({ ...vc, source: 'baibai' });
@@ -195,18 +261,22 @@ export function extractDirectoryFromTableSheets(sheets = [], sourceTag = 'table_
 
     for (const sheet of sheets) {
         if (!sheet || typeof sheet !== 'object') continue;
-        const tableName = cleanCell(sheet.name || sheet.tableName || '');
-        const rows = Array.isArray(sheet.content)
-            ? sheet.content
-            : Array.isArray(sheet.data)
-              ? sheet.data
-              : Array.isArray(sheet.rows)
-                ? sheet.rows
-                : [];
-        if (rows.length < 2) continue;
-
-        const header = Array.isArray(rows[0]) ? rows[0].map((c) => cleanCell(c)) : [];
-        if (header.length === 0) continue;
+        const tableName = cleanCell(sheet.name || sheet.tableName || sheet.title || '');
+        if (PRIVATE_FIELD_RE.test(tableName)) continue;
+        const rows = [sheet.content, sheet.rows, sheet.data].find(Array.isArray) || [];
+        if (!rows.length) continue;
+        const embeddedHeader = Array.isArray(rows[0]) && !Array.isArray(sheet.columns ?? sheet.headers);
+        const columns = embeddedHeader ? rows[0] : sheet.columns ?? sheet.headers ??
+            (rows[0] && typeof rows[0] === 'object' ? Object.keys(rows[0]) : []);
+        if (!Array.isArray(columns) || !columns.length) continue;
+        const columnKey = (column) => typeof column === 'string' ? column : column?.key || column?.name || column?.id;
+        const header = columns.map((column) => cleanCell(typeof column === 'string' ? column : column?.label || column?.name || columnKey(column)));
+        const readCell = (row, idx) => {
+            if (Array.isArray(row)) return row[idx];
+            const key = columnKey(columns[idx]);
+            return key && !PRIVATE_FIELD_RE.test(key) ? ownField(row, [key]) : undefined;
+        };
+        const start = embeddedHeader ? 1 : 0;
 
         const isLocTable = LOCATION_TABLE_NAME_RE.test(tableName) && !/(?:纪要|总结|事件|日志|大纲|时间线|summary|chronicle|event|timeline|log)/i.test(tableName);
         const isPersonTable = PERSON_TABLE_NAME_RE.test(tableName) && !NON_PERSON_TABLE_NAME_RE.test(tableName);
@@ -215,10 +285,10 @@ export function extractDirectoryFromTableSheets(sheets = [], sourceTag = 'table_
         if (isLocTable && !isPersonTable) {
             const locIdx = header.findIndex((h) => h && LOC_COL_RE.test(h));
             if (locIdx >= 0) {
-                for (let r = rows.length - 1; r >= 1; r--) {
+                for (let r = rows.length - 1; r >= start; r--) {
                     const row = rows[r];
-                    if (!Array.isArray(row)) continue;
-                    const val = cleanCell(row[locIdx]);
+                    if (!row || typeof row !== 'object') continue;
+                    const val = cleanCell(readCell(row, locIdx));
                     if (val && !isPlaceholder(val) && val.length <= 40) {
                         currentLocation = val;
                         break;
@@ -247,10 +317,10 @@ export function extractDirectoryFromTableSheets(sheets = [], sourceTag = 'table_
             if (roleIdx < 0 && ROLE_COL_RE.test(h)) roleIdx = idx;
         });
 
-        for (let r = 1; r < rows.length; r++) {
+        for (let r = start; r < rows.length; r++) {
             const row = rows[r];
-            if (!Array.isArray(row)) continue;
-            const rawName = cleanCell(row[nameIdx]);
+            if (!row || typeof row !== 'object') continue;
+            const rawName = cleanCell(readCell(row, nameIdx));
             if (!rawName || rawName.length > 20 || isPlaceholder(rawName)) continue;
 
             // 剔除括号附注中的别名并拆入 aliases，例如 "陈墨瞳（诺诺）" -> name="陈墨瞳", alias="诺诺"
@@ -263,8 +333,8 @@ export function extractDirectoryFromTableSheets(sheets = [], sourceTag = 'table_
             }
             if (!name || name.length > 20 || isPlaceholder(name)) continue;
 
-            const roleVal = roleIdx >= 0 ? cleanCell(row[roleIdx]) : '';
-            const aliasVals = [...inlineAliases, ...aliasCols.flatMap((ci) => splitAliases(row[ci]))];
+            const roleVal = roleIdx >= 0 ? cleanCell(readCell(row, roleIdx)) : '';
+            const aliasVals = [...inlineAliases, ...aliasCols.flatMap((ci) => splitAliases(readCell(row, ci)))];
 
             // 主角行自动排除并收集其自称别名防误抓
             if (
@@ -274,12 +344,12 @@ export function extractDirectoryFromTableSheets(sheets = [], sourceTag = 'table_
             ) {
                 if (!PROTAGONIST_MARKER_RE.test(name)) playerAliases.add(name);
                 for (const a of aliasVals) playerAliases.add(a);
-                if (!currentLocation && locIdx >= 0 && !isPlaceholder(row[locIdx])) currentLocation = cleanCell(row[locIdx]).slice(0, 40);
+                if (!currentLocation && locIdx >= 0 && !isPlaceholder(readCell(row, locIdx))) currentLocation = cleanCell(readCell(row, locIdx)).slice(0, 40);
                 continue;
             }
 
-            const locVal = locIdx >= 0 && !isPlaceholder(row[locIdx]) ? cleanCell(row[locIdx]).slice(0, 40) : '';
-            const presVal = presentIdx >= 0 ? parsePresenceText(row[presentIdx]) : null;
+            const locVal = locIdx >= 0 && !isPlaceholder(readCell(row, locIdx)) ? cleanCell(readCell(row, locIdx)).slice(0, 40) : '';
+            const presVal = presentIdx >= 0 ? parsePresenceText(readCell(row, presentIdx)) : null;
             const allAliases = [...deriveBuiltInAliases(name), ...aliasVals].filter(
                 (a, i, arr) => a !== name && arr.indexOf(a) === i,
             );
@@ -322,17 +392,7 @@ export function extractAcuDatabaseDirectory(win = globalThis, options = {}) {
     try {
         const api = win?.AutoCardUpdaterAPI;
         if (!api || typeof api.exportTableAsJson !== 'function') return empty;
-        const data = api.exportTableAsJson();
-        if (!data || typeof data !== 'object') return empty;
-
-        const sheets = [];
-        for (const [key, val] of Object.entries(data)) {
-            if (!val || typeof val !== 'object') continue;
-            if (key === 'mate' || key === 'meta') continue;
-            if (Array.isArray(val.content) || Array.isArray(val.data) || Array.isArray(val.rows)) {
-                sheets.push(val);
-            }
-        }
+        const sheets = unpackRosterTables(api.exportTableAsJson());
         return extractDirectoryFromTableSheets(sheets, 'acu', options);
     } catch {
         return empty;
@@ -345,35 +405,12 @@ export function extractAcuDatabaseDirectory(win = globalThis, options = {}) {
 export function extractMemoryTableDirectory(win = globalThis, chat = [], options = {}) {
     const empty = { available: false, source: 'memory_table', currentLocation: '', playerAliases: [], characters: [] };
     try {
-        const sheets = [];
         const api = win?.stMemoryEnhancement;
-        if (api && typeof api.ext_getAllTables === 'function') {
-            const list = api.ext_getAllTables();
-            if (Array.isArray(list)) sheets.push(...list);
+        let sheets = unpackRosterTables(api?.ext_getAllTables?.());
+        if (!sheets.length) sheets = unpackRosterTables(api?.ext_exportAllTablesAsJson?.());
+        for (let i = chat.length - 1; !sheets.length && i >= Math.max(0, chat.length - 12); i--) {
+            sheets = unpackRosterTables(chat[i]?.dataTable ?? chat[i]?.extra?.dataTable);
         }
-        if (sheets.length === 0 && api && typeof api.ext_exportAllTablesAsJson === 'function') {
-            const obj = api.ext_exportAllTablesAsJson();
-            if (obj && typeof obj === 'object') {
-                for (const val of Object.values(obj)) {
-                    if (val && typeof val === 'object' && (Array.isArray(val.content) || Array.isArray(val.data) || Array.isArray(val.rows))) {
-                        sheets.push(val);
-                    }
-                }
-            }
-        }
-
-        // 兜底：若全局 API 不存在（如部分离线环境），扫描最近 12 条消息上的 dataTable
-        if (sheets.length === 0 && Array.isArray(chat) && chat.length > 0) {
-            const minIdx = Math.max(0, chat.length - 12);
-            for (let i = chat.length - 1; i >= minIdx; i--) {
-                const dt = chat[i]?.dataTable;
-                if (Array.isArray(dt) && dt.length > 0) {
-                    sheets.push(...dt);
-                    break;
-                }
-            }
-        }
-
         return extractDirectoryFromTableSheets(sheets, 'memory_table', options);
     } catch {
         return empty;
@@ -386,97 +423,41 @@ export function extractMemoryTableDirectory(win = globalThis, chat = [], options
 export function extractWTrackerDirectory(win = globalThis, chat = [], options = {}) {
     const empty = { available: false, source: 'wtracker', currentLocation: '', playerAliases: [], characters: [] };
     try {
-        let wtObj = null;
-        if (Array.isArray(chat) && chat.length > 0) {
-            const minIdx = Math.max(0, chat.length - 10);
-            for (let i = chat.length - 1; i >= minIdx; i--) {
-                const candidate = chat[i]?.extra?.wtracker || chat[i]?.wtracker;
-                if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
-                    wtObj = candidate;
-                    break;
-                }
+        const readTracker = (raw) => {
+            if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+                try { raw = JSON.parse(raw); } catch { return []; }
             }
-        }
-        if (!wtObj) {
-            const ctx = win?.SillyTavern?.getContext?.();
-            const metaWt = ctx?.chatMetadata?.wtracker;
-            if (metaWt && typeof metaWt === 'object' && !Array.isArray(metaWt)) {
-                wtObj = metaWt;
-            }
-        }
-        if (!wtObj) return empty;
-
-        const playerNameLower = cleanCell(options.playerName).toLowerCase();
-        const locRaw =
-            wtObj.location ||
-            wtObj.Location ||
-            wtObj.current_location ||
-            wtObj['当前地点'] ||
-            wtObj['地点'] ||
-            wtObj.scene?.location ||
-            '';
-        const currentLocation = !isPlaceholder(locRaw) ? cleanCell(locRaw).slice(0, 40) : '';
-
-        const characters = [];
-        const pushChar = (rawName, charLoc = '', presHint = null, aliases = []) => {
-            const name = cleanCell(rawName);
-            if (!name || name.length > 20 || isPlaceholder(name)) return;
-            if (PROTAGONIST_MARKER_RE.test(name)) return;
-            if (playerNameLower && name.toLowerCase() === playerNameLower) return;
-            const existing = characters.find((c) => c.name.toLowerCase() === name.toLowerCase());
-            const loc = !isPlaceholder(charLoc) ? cleanCell(charLoc).slice(0, 40) : '';
-            const hint = presHint !== null ? presHint : options.inferPresence !== false && loc && currentLocation ? inferSpatialPresence(currentLocation, loc) : null;
-            if (existing) {
-                existing.aliases = [...new Set([...existing.aliases, ...aliases])].filter((a) => a !== name).slice(0, 8);
-                existing.location ||= loc;
-                existing.presentHint ??= hint;
-                return;
-            }
-            characters.push({
-                name,
-                aliases: [...deriveBuiltInAliases(name), ...aliases].filter((a, i, arr) => a !== name && arr.indexOf(a) === i).slice(0, 8),
-                location: loc,
-                presentHint: hint,
-                archived: false,
-                source: 'wtracker',
-            });
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+            return [raw.snapshot, raw.data, raw.tracker, raw.scene, raw].filter((layer) => layer && typeof layer === 'object');
         };
-
-        const presentList = wtObj.present || wtObj.Present || wtObj.charactersPresent || wtObj['在场人物'] || wtObj['在场角色'];
-        if (Array.isArray(presentList)) {
-            for (const item of presentList) {
-                if (typeof item === 'string') pushChar(item, '', true);
-                else if (item && typeof item === 'object') pushChar(item.name || item['姓名'], item.location || '', true, splitAliases(item.aliases || item.alias || ''));
-            }
-        } else if (typeof presentList === 'string') {
-            for (const name of splitAliases(presentList)) pushChar(name, '', true);
+        const candidates = [];
+        for (let i = chat.length - 1; i >= Math.max(0, chat.length - 10); i--) {
+            candidates.push(() => chat[i]?.extra?.wtracker ?? chat[i]?.extra?.wTracker ?? chat[i]?.wtracker);
         }
-
-        const charContainer = wtObj.characters || wtObj.Characters || wtObj.npcs || wtObj['人物'];
-        if (Array.isArray(charContainer)) {
-            for (const item of charContainer) {
-                if (typeof item === 'string') pushChar(item);
-                else if (item && typeof item === 'object') {
-                    pushChar(
-                        item.name || item['姓名'],
-                        item.location || item['地点'] || '',
-                        parsePresenceText(item.present ?? item['在场'] ?? item.status),
-                        Array.isArray(item.aliases) ? item.aliases.flatMap((a) => splitAliases(a)) : splitAliases(item.alias || ''),
-                    );
+        candidates.push(() => {
+            const metadata = win?.SillyTavern?.getContext?.()?.chatMetadata;
+            return metadata?.wtracker ?? metadata?.wTracker;
+        });
+        let currentLocation = '';
+        const people = new Map();
+        const playerName = cleanCell(options.playerName).toLowerCase();
+        for (const candidate of candidates) {
+            const layers = readTracker(candidate());
+            for (const layer of layers) {
+                currentLocation ||= readLocation(layer) || readLocation(layer.scene);
+                for (const field of ['present', 'Present', 'charactersPresent', 'presentCharacters', '在场人物', '在场角色']) {
+                    addRosterPeople(people, ownField(layer, [field]), { source: 'wtracker', playerName, present: true });
+                }
+                for (const field of ['characters', 'Characters', 'npcs', 'roster', '人物', '角色']) {
+                    addRosterPeople(people, ownField(layer, [field]), { source: 'wtracker', playerName });
                 }
             }
-        } else if (charContainer && typeof charContainer === 'object') {
-            for (const [k, v] of Object.entries(charContainer)) {
-                if (v && typeof v === 'object') {
-                    pushChar(
-                        v.name || k,
-                        v.location || v['地点'] || '',
-                        parsePresenceText(v.present ?? v['在场'] ?? v.status),
-                        Array.isArray(v.aliases) ? v.aliases.flatMap((a) => splitAliases(a)) : splitAliases(v.alias || ''),
-                    );
-                }
-            }
+            if (currentLocation || people.size) break;
         }
+        const characters = [...people.values()].map((person) => ({
+            ...person,
+            presentHint: person.presentHint ?? (options.inferPresence !== false ? inferSpatialPresence(currentLocation, person.location) : null),
+        }));
 
         if (!currentLocation && characters.length === 0) return empty;
         return { available: true, source: 'wtracker', currentLocation, playerAliases: [], characters };

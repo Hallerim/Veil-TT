@@ -1,5 +1,5 @@
 /**
- * Veil-TT Probe Engine (v0.2.1)
+ * Veil-TT Probe Engine
  *
  * 根因修复：
  *  - R09：事件数超限时首尾均衡采样（保留开头、中段与结尾事件进入探针），不再 slice(0, 3) 丢弃末尾；

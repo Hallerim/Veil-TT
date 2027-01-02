@@ -1,5 +1,5 @@
 /**
- * Veil-TT Multi-Host Persistence Store & Settings Schema (v0.5.0)
+ * Veil-TT Multi-Host Persistence Store & Settings Schema
  *
  * 三端自适应持久化层：
  *  1) TauriTavern：原生 `window.__TAURITAVERN__.api.extension.store`（SQLite KV + 独立 secrets 表）
@@ -70,6 +70,37 @@ export const DEFAULT_SETTINGS = {
     secretBoundOrigin: '',
     customHeadersJson: '',
 };
+
+const SETTINGS_ENUMS = {
+    apiProtocol: ['auto', 'decisions', 'openai_chat'],
+    proxyMode: ['auto', 'proxy', 'direct'],
+    projectionTone: ['gentle', 'standard', 'strict'],
+};
+
+export const PORTABLE_SETTINGS = [
+    'shadowMode', 'apiProtocol', 'model', 'criticModel', 'proxyMode', 'timeoutMs', 'criticTimeoutMs',
+    'contextTurns', 'maxContextChars', 'enterThreshold', 'exitThreshold', 'exitConsecutiveTurns',
+    'criticThreshold', 'maxWiInjectEntries', 'maxWiInjectChars', 'projectionDepth', 'projectionTone',
+    'enableEpistemicProjection', 'enableAutoDiscovery', 'autoEpistemic', 'autoRetryOnL3',
+    'enablePostCritic', 'enableAssistantIngestion', 'enableWorldInfoAugment', 'enableContrastiveCheck',
+];
+
+export function normalizeSettingsPatch(input = {}, strict = false) {
+    const patch = {};
+    for (const key of strict ? PORTABLE_SETTINGS : Object.keys(DEFAULT_SETTINGS)) {
+        if (!Object.hasOwn(input, key)) continue;
+        const value = input[key];
+        if (typeof value !== typeof DEFAULT_SETTINGS[key] ||
+            (typeof value === 'number' && !Number.isFinite(value)) ||
+            (Object.hasOwn(SETTINGS_ENUMS, key) && !SETTINGS_ENUMS[key].includes(value))) {
+            if (strict) throw new Error(`配置项 ${key} 格式无效`);
+            if (Object.hasOwn(SETTINGS_ENUMS, key)) patch[key] = DEFAULT_SETTINGS[key];
+            continue;
+        }
+        patch[key] = value;
+    }
+    return patch;
+}
 
 const FALLBACK_LS_PREFIX = 'veil_tt_v2_';
 

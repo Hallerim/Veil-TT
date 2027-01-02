@@ -1,5 +1,5 @@
 /**
- * Veil-TT Unified Semantic Bus (v0.2.1)
+ * Veil-TT Unified Semantic Bus
  *
  * 根因修复：
  *  - P1-16：全对象图递归深度冻结；
@@ -35,9 +35,11 @@ function createEmptySceneSnapshot() {
     };
 }
 
+export const VEIL_VERSION = '1.4.0';
+
 export function createSemanticBus(win = globalThis) {
     let snapshot = {
-        version: '1.3.0',
+        version: VEIL_VERSION,
         updatedAt: 0,
         chatId: '',
         scene: createEmptySceneSnapshot(),
@@ -192,7 +194,7 @@ export function createSemanticBus(win = globalThis) {
      */
     function resetForChat(chatId = '', ledger = null) {
         snapshot = {
-            version: '1.3.0',
+            version: VEIL_VERSION,
             updatedAt: Date.now(),
             chatId: String(chatId || ''),
             scene: createEmptySceneSnapshot(),

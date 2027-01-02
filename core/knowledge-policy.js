@@ -1,8 +1,8 @@
 /**
- * Veil-TT 统一认知授权与反泄密策略模块 (v0.2.1)
+ * Veil-TT 统一认知授权与反泄密策略模块
  */
 
-export const POLICY_VERSION = 'v0.2.1';
+export const POLICY_VERSION = 'v1.4.0';
 
 export const AWARENESS_STATES = ['unaware', 'fragment', 'suspect', 'known', 'false_belief'];
 
@@ -34,6 +34,7 @@ export function parseStrictBool(value, fallback = false) {
 
 function normalizeComparableText(text) {
     return String(text || '')
+        .normalize('NFKC')
         .toLowerCase()
         .replace(/[\s\p{P}\p{S}]+/gu, '')
         .trim();
@@ -58,6 +59,39 @@ export function isTextLeakingTruth(candidateText, truthText) {
  * - publicLabel：可安全对外提及的模糊代称（不能包含真相）
  * - clues：分级线索（自动过滤与 truth 实质雷同的条目，防止旧版 levels 倒漏真相）
  */
+export function isSafeFalseNarrative(text, facts = []) {
+    const narrative = String(text || '').trim();
+    if (!narrative || /[<>{}\p{Cc}]|https?:\/\//iu.test(narrative)) return false;
+    const compact = normalizeComparableText(narrative);
+    for (const fact of facts) {
+        if (fact.sensitivity === 'public') continue;
+        const truth = String(fact.truth || fact.canonicalTruth || '').normalize('NFKC');
+        if (isTextLeakingTruth(narrative, truth)) return false;
+        for (const clause of truth.split(/[，。！？：；、,:.;!?\r\n]+/u)) {
+            const normalized = normalizeComparableText(clause);
+            if (/\p{Script=Han}/u.test(normalized)) {
+                if (normalized.length >= 2 && compact.includes(normalized)) return false;
+                for (const run of normalized.matchAll(/\p{Script=Han}{6,}/gu)) {
+                    const chars = Array.from(run[0]);
+                    for (let i = 0; i <= chars.length - 6; i++) {
+                        if (compact.includes(chars.slice(i, i + 6).join(''))) return false;
+                    }
+                }
+            } else {
+                const words = clause.toLowerCase().match(/[a-z0-9]+/g) || [];
+                const coverWords = narrative.normalize('NFKC').toLowerCase().match(/[a-z0-9]+/g) || [];
+                const cover = ' ' + coverWords.join(' ') + ' ';
+                const size = Math.min(words.length, 3);
+                if (size === 1 && words[0].length < 3) continue;
+                for (let i = 0; size && i <= words.length - size; i++) {
+                    if (cover.includes(' ' + words.slice(i, i + size).join(' ') + ' ')) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 export function normalizeFact(raw = {}) {
     const id = String(raw.id || `fact_${Date.now()}`).trim();
     const title = String(raw.title || '未命名秘密').trim();
@@ -102,6 +136,9 @@ export function normalizeFact(raw = {}) {
         truth,
         clues,
         falseNarrative: String(raw.falseNarrative || '').trim(),
+        archived: raw.archived === true,
+        ...(Number.isSafeInteger(raw.originTurn) && raw.originTurn >= 0 ? { originTurn: raw.originTurn } : {}),
+        ...(Number.isFinite(raw.restoredAt) && raw.restoredAt > 0 ? { restoredAt: raw.restoredAt } : {}),
         sensitivity: raw.sensitivity === 'public' ? 'public' : 'secret',
         strippedLeakingClues,
     };
@@ -180,6 +217,8 @@ export function evaluateLearningAuthorization({
 }) {
     const prev = normalizeBelief(currentBelief);
     const nf = normalizeFact(fact);
+
+    if (nf.archived) return { allowed: false, reason: 'fact_archived', nextBelief: prev };
 
     // 0. 人工锁定保护
     if (prev.locked) {
@@ -326,18 +365,19 @@ export function evaluateLearningAuthorization({
  * 物理认知投影：计算某角色允许被放入 Prompt 的安全文本
  * 严格保证：未持有 knowsTruth 的角色绝不接触 truth 原文或含真相的标题！
  */
-export function getAllowedProjectionForCharacter(fact, rawBelief) {
+export function getAllowedProjectionForCharacter(fact, rawBelief, { tone, privateFacts = [] } = {}) {
     const nf = normalizeFact(fact);
     const b = normalizeBelief(rawBelief);
 
-    if (b.awareness === 'unaware') {
+    if (nf.archived || b.awareness === 'unaware') {
         return { include: false, text: '', revealsTruth: false };
     }
 
     if (b.awareness === 'false_belief') {
         const narrative = b.falseText || nf.falseNarrative;
-        if (!narrative) return { include: false, text: '', revealsTruth: false };
-        return { include: true, text: `深信以下说法：${narrative}`, revealsTruth: false };
+        const safe = isSafeFalseNarrative(narrative, [nf, ...privateFacts]);
+        const prefix = tone === 'gentle' ? '目前把这句说法当真' : tone === 'strict' ? '只可依其已信的说法行动' : '深信以下说法';
+        return { include: true, text: safe ? prefix + '：' + narrative : '相信某个表面说法，尚未获知内情。', revealsTruth: false };
     }
 
     if (b.awareness === 'known' && b.knowsTruth) {
@@ -428,6 +468,7 @@ export function canActivateSecretWorldInfo(entryMeta, ledger, options = {}) {
     if (!fact) {
         return { allowed: false, reason: 'linked_fact_missing' };
     }
+    if (fact.archived) return { allowed: false, reason: 'linked_fact_archived' };
 
     const requiresTruth = entryMeta.requiresTruth !== false;
     const audiencePolicy = entryMeta.audiencePolicy || 'all-present';

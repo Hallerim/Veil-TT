@@ -1,5 +1,5 @@
 /**
- * Veil-TT Runtime Coordinator (v0.2.1)
+ * Veil-TT Runtime Coordinator
  *
  * 统一的运行时事务中心（零 DOM 依赖，便于 TauriTavern 宿主接入与全真生命周期自动化测试）：
  *  - P0-A (R25)：preGen 仅消费用户消息，AI 正文统一走 postGen 审计入口；
@@ -14,8 +14,9 @@
  *  - 适配 gemini-decision-1 / gemini-decision-2 快慢双模型分工。
  */
 
-import { DEFAULT_SETTINGS, getHostPlatformLabel, getOriginSafe, sanitizeStoreKey } from './store.js';
-import { isLocalEndpoint } from './decisions-client.js';
+import { DEFAULT_SETTINGS, PORTABLE_SETTINGS, getHostPlatformLabel, getOriginSafe, normalizeSettingsPatch, sanitizeStoreKey } from './store.js';
+import { isLocalEndpoint, RECOMMENDED_DECISION_MODELS, resolveEffectiveProtocol } from './decisions-client.js';
+import { VEIL_VERSION } from './semantic-bus.js';
 import {
     buildDecisionContext,
     cleanMessageText,
@@ -31,6 +32,7 @@ import {
     evaluateAutoEntityVerifications,
     evaluateAutoSecretDetections,
     equivalentCharacterNames,
+    isLikelyNonPersonNoise,
     normalizeCharacterName,
     proposeEntityCandidates,
 } from './auto-discovery.js';
@@ -47,7 +49,6 @@ import {
     NODE_STATUS,
     commitNodeDelta,
     computeChatChain,
-    getMessageHostUid,
     getNodeStatus,
     makeMessageNodeKey,
     materializeLedgerState,
@@ -65,14 +66,22 @@ import {
     loadNativeWorldInfoEntries,
     loadSingleWorldEntries,
 } from './worldinfo-bridge.js';
-import { needsCriticAudit, normalizeBelief, normalizeFact, preferMergedBelief } from './knowledge-policy.js';
+import { isSafeFalseNarrative, needsCriticAudit, normalizeBelief, normalizeFact, preferMergedBelief } from './knowledge-policy.js';
 
 export const PROMPT_INJECT_KEY = 'veil_epistemic_projection';
 export const WI_AUGMENT_PROMPT_KEY = 'veil_worldinfo_augment';
 
-const PORTABLE_SETTINGS = Object.keys(DEFAULT_SETTINGS).filter((key) => ![
-    'enabled', 'endpoint', 'customHeadersJson', 'consentAccepted', 'consentEndpointOrigin', 'secretBoundOrigin',
-].includes(key));
+const DIAGNOSTIC_FAILURES = new Set([
+    'invalid_endpoint', 'missing_api_key', 'key_cooldown', 'safety_blocked', 'safety_cooldown',
+    'breaker_open', 'aborted', 'upstream_error', 'invalid_response', 'rate_limited', 'auth_error',
+    'http_error', 'timeout', 'network_error',
+]);
+const DIAGNOSTIC_SKIPS = new Set([
+    'disabled', 'demo_sandbox', 'load_failed', 'load_error', 'loading', 'secret_origin_mismatch',
+    'empty_chat', 'no_valid_message', 'inactive_or_demo', 'post_features_disabled',
+    'not_assistant_message', 'api_error_message', 'empty_assistant_content',
+    'skipped_assistant_message', 'nothing_to_do', 'critic_inconclusive', 'manual_critic_blocked',
+]);
 
 export function createVeilRuntime({ store, client, bus, host = {} }) {
     const getChatId = host.getChatId || (() => 'default_chat');
@@ -94,7 +103,6 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
     let settings = { ...DEFAULT_SETTINGS };
     const buildProjection = (ledger, options) => buildEpistemicProjection(ledger, { ...options, tone: settings.projectionTone });
-    const normalizeProjectionTone = (tone) => ['gentle', 'standard', 'strict'].includes(tone) ? tone : DEFAULT_SETTINGS.projectionTone;
     let secretApiKeys = '';
     let settingsWrite = Promise.resolve();
     let usingTTStore = false;
@@ -128,14 +136,16 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     let nativeWiAuditId = 0;
     let nativeWiAbort = null;
     let lastWiEvaluations = [];
-    let lastLinkedSources = [];
+    let linkedRoster = null;
+    let diagnosticEvents = [];
+    let lastDecisionRoute = null;
+    let decisionFailureCount = 0;
     let fetchedModels = [];
     let fetchedModelsEndpoint = '';
     let modelsFetchId = 0;
     let lastError = '';
-    // Critic 抓到 L3 越权后的脱敏 Swipe 自动纠偏缓存：{ chatId, parentChainKey, rules: string[], createdAt }
-    let pendingSwipeCorrection = null;
-    const retryAttempts = new Set();
+    const swipeCorrections = new Map();
+    let lastUserFloorKeys = new Set();
 
     // 并发控制与单点版本锁 (P0-F / P0-H / R12 / R13)
     let sessionEpoch = 0;
@@ -149,6 +159,54 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     let activePostGenNodeKey = '';
     const decisionCache = new Map();
     const persistChains = new Map();
+
+    function trackRunEvent(stage, reason) {
+        if (diagnosticEvents.at(-1)?.stage === stage && diagnosticEvents.at(-1)?.reason === reason) return;
+        diagnosticEvents = [...diagnosticEvents.slice(-4), { stage, reason }];
+    }
+
+    async function runDecision(request, stage) {
+        const epoch = sessionEpoch;
+        const appliedSettings = settings;
+        try {
+            const result = await client.decide(request);
+            if (epoch !== sessionEpoch || appliedSettings !== settings || request.signal?.aborted) return result;
+            if (result.ok) {
+                if (['decisions', 'openai_chat'].includes(result.protocol) && ['direct', 'tt-proxy'].includes(result.route)) {
+                    lastDecisionRoute = { protocol: result.protocol, route: result.route };
+                }
+            } else {
+                decisionFailureCount++;
+                trackRunEvent(stage, DIAGNOSTIC_FAILURES.has(result.errorType) ? result.errorType : 'request_failed');
+            }
+            return result;
+        } catch (error) {
+            if (epoch === sessionEpoch && appliedSettings === settings && !request.signal?.aborted) {
+                decisionFailureCount++;
+                trackRunEvent(stage, 'request_failed');
+            }
+            throw error;
+        }
+    }
+
+    async function observeGeneration(stage, operation, chat) {
+        const chatId = getChatId();
+        const previousFailureCount = decisionFailureCount;
+        const result = await operation(chat);
+        if (getChatId() !== chatId || result.reason?.startsWith('stale')) return result;
+        const reason = DIAGNOSTIC_SKIPS.has(result.reason) ? result.reason
+            : result.skipped ? 'skipped'
+            : result.autoRetried ? 'l3_auto_retry'
+            : result.critic?.overallLevel === 'L3' ? 'l3_correction_ready'
+            : result.critic?.inconclusive ? 'critic_inconclusive'
+            : result.ok ? 'completed'
+            : decisionFailureCount === previousFailureCount ? 'runtime_error' : '';
+        if (reason) {
+            trackRunEvent(stage, reason);
+            notifyUI();
+        }
+        return result;
+    }
 
     function notifyUI() {
         try {
@@ -318,6 +376,38 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             mvuDirectory: mvuDir,
             maxCandidates: 6,
         });
+    }
+
+    function removeCharacterFromLedger(ledger, charId) {
+        if (!ledger) return;
+        const target = (ledger.characters || []).find((c) => c.id === charId);
+        if (target?.autoDiscovered && target.name) {
+            if (!Array.isArray(ledger.ignoredCharacterNames)) ledger.ignoredCharacterNames = [];
+            if (!ledger.ignoredCharacterNames.includes(target.name)) {
+                ledger.ignoredCharacterNames.push(target.name);
+            }
+        }
+        ledger.characters = (ledger.characters || []).filter((c) => c.id !== charId);
+        delete ledger.manualPresenceOverrides?.[charId];
+        delete ledger.checkpoint?.presentMap?.[charId];
+        if (Array.isArray(ledger.checkpoint?.verifiedPresenceIds)) {
+            ledger.checkpoint.verifiedPresenceIds = ledger.checkpoint.verifiedPresenceIds.filter((id) => id !== charId);
+        }
+        const beliefMaps = [ledger.initialBeliefs, ledger.beliefs, ledger.manualOverrides, ledger.checkpoint?.beliefs];
+        for (const delta of Object.values(ledger.nodeDeltas || {})) {
+            delete delta?.presenceUpdates?.[charId];
+            if (Array.isArray(delta?.changes)) delta.changes = delta.changes.filter((change) => change.charId !== charId);
+            if (Array.isArray(delta?.mergedBeliefKeys)) {
+                delta.mergedBeliefKeys = delta.mergedBeliefKeys.filter((key) => !key.startsWith(`${charId}::`));
+            }
+            beliefMaps.push(delta?.beliefUpdates);
+        }
+        for (const map of beliefMaps) {
+            if (!map) continue;
+            for (const k of Object.keys(map)) {
+                if (k.startsWith(`${charId}::`)) delete map[k];
+            }
+        }
     }
 
     function mergeDuplicateCharInto(workLedger, primary, dup) {
@@ -554,10 +644,28 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         return null;
     }
 
+    function rememberUserFloors(chatArr, deleted = false) {
+        const nextKeys = new Set(computeChatChain(chatArr).filter((node) => node?.isUser).map((node) => node.chainKey));
+        const removed = deleted ? new Set([...lastUserFloorKeys].filter((key) => !nextKeys.has(key))) : null;
+        lastUserFloorKeys = nextKeys;
+        if (!removed?.size) return;
+        for (const key of removed) swipeCorrections.delete(key);
+        const retries = currentLedger.autoRetryKeys || [];
+        const remaining = retries.filter((key) => !removed.has(key));
+        if (remaining.length !== retries.length) {
+            currentLedger.autoRetryKeys = remaining;
+            void enqueuePersistLedger(currentChatId, currentLedger);
+        }
+    }
+
     function getSwipeRules(chatArr, chain = computeChatChain(chatArr)) {
-        return pendingSwipeCorrection?.chatId === currentChatId &&
-            pendingSwipeCorrection.parentChainKey === getLastUserNode(chatArr, chain)?.chainKey
-            ? pendingSwipeCorrection.rules : [];
+        return swipeCorrections.get(getLastUserNode(chatArr, chain)?.chainKey) || [];
+    }
+
+    function rememberSwipeCorrection(floorKey, rules) {
+        swipeCorrections.delete(floorKey);
+        swipeCorrections.set(floorKey, rules);
+        if (swipeCorrections.size > 32) swipeCorrections.delete(swipeCorrections.keys().next().value);
     }
 
     function buildSanitizedSwipeCorrectionRules(criticResult, ledgerObj) {
@@ -565,6 +673,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         const rules = [];
         const seen = new Set();
         for (const v of criticResult.violations || []) {
+            if (v.level !== 'L3') continue;
             let rule = '';
             if (v.kind === 'mind_reading') {
                 rule = '上一版回复出现了偷听玩家内心独白的越权行为。本次重生成严禁任何角色察觉、复述或暗示玩家未说出口的心理活动。';
@@ -575,7 +684,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 const f = (ledgerObj?.facts || []).find((x) => x.id === v.factId);
                 const charName = ch?.name || '该角色';
                 // 严格只使用脱敏公开标签，绝不反向泄露真相文本！
-                const safeTopic = f?.publicLabel || '某件未公开内幕';
+                const safeTopic = isSafeFalseNarrative(f?.publicLabel, ledgerObj.facts) ? f.publicLabel : '某件未公开内幕';
                 rule = `上一版回复中「${charName}」越权提及了其不应知晓的【${safeTopic}】。本次重生成中「${charName}」对此事必须保持完全不知情，绝不可主动提及、试探或暗示。`;
             }
             if (rule && !seen.has(rule)) {
@@ -584,6 +693,18 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             }
         }
         return rules.slice(0, 4);
+    }
+
+    function refreshSwipeProjection(ledger, ambient = lastProjectionAmbient) {
+        lastProjectionAmbient = ambient;
+        lastProjectionSwipeRules = getSwipeRules(getChatArray());
+        lastProjection = buildProjection(ledger, {
+            ambientConstraints: ambient,
+            swipeCorrectionRules: lastProjectionSwipeRules,
+            worldInfoIsolationRules: buildSanitizedWorldInfoIsolationRules(lastWiAudit, ledger),
+        });
+        if (!settings.enabled || settings.shadowMode || !settings.enableEpistemicProjection) return false;
+        return applyEpistemicPromptInjection(lastProjection.text);
     }
 
     function applyEpistemicPromptInjection(text) {
@@ -647,9 +768,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     }
 
     async function saveSettingsOnly(nextSettings) {
-        const cleanSettings = { ...nextSettings };
-        delete cleanSettings.apiKeys;
-        await store.setJson('config', 'settings', cleanSettings);
+        await store.setJson('config', 'settings', normalizeSettingsPatch(nextSettings));
     }
 
     /**
@@ -662,13 +781,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         const { apiKeys: legacyValue, ...config } = saved && typeof saved === 'object' ? saved : {};
         const legacySecret = typeof legacyValue === 'string' ? legacyValue.trim() : '';
-        settings = {
-            ...DEFAULT_SETTINGS,
-            ...config,
-            projectionTone: normalizeProjectionTone(config.projectionTone),
-            autoEpistemic: config.autoEpistemic === undefined ? DEFAULT_SETTINGS.autoEpistemic : config.autoEpistemic === true,
-            autoRetryOnL3: config.autoRetryOnL3 === true,
-        };
+        settings = { ...DEFAULT_SETTINGS, ...normalizeSettingsPatch(config) };
         try {
             const record = await store.getSecretRecord('api_keys');
             secretApiKeys = record?.secret ?? legacySecret;
@@ -765,7 +878,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         ledgerLoadState = 'LOADING';
         clearAllPromptInjections();
         lastProjection = { text: '', includedCharacters: [], omittedPairsCount: 0 };
-        pendingSwipeCorrection = null;
+        swipeCorrections.clear();
         loadedWiByWorld.clear();
         loadedWiEntries = [];
         loadedWiChatId = '';
@@ -778,7 +891,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         lastProjectionAmbient = null;
         lastProjectionSwipeRules = [];
         lastWiEvaluations = [];
-        lastLinkedSources = [];
+        linkedRoster = null;
+        diagnosticEvents = [];
+        lastDecisionRoute = null;
         decisionCache.clear();
         wiProcessedNodes.clear();
         for (const k of Object.keys(wiHysteresis)) delete wiHysteresis[k];
@@ -816,6 +931,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             ledgerLoadState = 'LOAD_FAILED';
             ledgerRevision += 1;
             lastError = error;
+            trackRunEvent('ledger', 'load_failed');
             currentLedger = createEmptyEpistemicLedger(targetChatId);
             lastProjection = { text: '', includedCharacters: [], omittedPairsCount: 0 };
             applyEpistemicPromptInjection('');
@@ -828,6 +944,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         ledgerRevision += 1;
         lastError = '';
         currentLedger = loaded;
+        trackRunEvent('ledger', 'loaded');
+        rememberUserFloors(getChatArray());
         applyEpistemicPromptInjection(
             settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
         );
@@ -863,7 +981,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         lastProjectionAmbient = null;
         lastProjectionSwipeRules = [];
         lastWiAudit = null;
-        pendingSwipeCorrection = null;
+        swipeCorrections.clear();
         lastCritic = null;
         lastProjection = projection;
         applyWorldInfoAugmentInjection('');
@@ -952,6 +1070,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         const chatArr = Array.isArray(chatArg) ? chatArg : getChatArray();
         if (ledgerLoadState !== 'READY') return { skipped: true, reason: 'loading' };
+        if (getChatId() === currentChatId) rememberUserFloors(getChatArray());
         if (!chatArr.length) {
             clearAllPromptInjections();
             return { skipped: true, reason: 'empty_chat' };
@@ -1046,11 +1165,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 Boolean(workLedger.processedKeys?.[latestNodeKey]);
 
             const mvuDir = extractMvuDirFn(chatArr);
-            lastLinkedSources = Array.isArray(mvuDir?.sourceLabels)
-                ? mvuDir.sourceLabels
-                : mvuDir?.available
-                  ? ['MVU']
-                  : [];
+            linkedRoster = mvuDir;
             if (syncCharacterIdentities(workLedger, mvuDir)) {
                 syncLedgerWithChat(workLedger, chatArr);
                 await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
@@ -1088,6 +1203,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                       maxQuestions: 36,
                       hasMeanwhile: framed.hasMeanwhile,
                       latestText: latestPlainText,
+                      messageIndex: latestIdx,
+                      recentTexts: chatArr.slice(Math.max(0, latestIdx - 6), latestIdx).reverse().map((msg) => cleanMessageText(msg?.mes ?? msg?.content ?? '').slice(-1500)),
                       mvuDirectory: mvuDir,
                       candidateCharacters: autoCandidates,
                       autoEpistemic: settings.autoEpistemic,
@@ -1112,6 +1229,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     ? buildWorldInfoSemanticProbes(activeWiEntries, wiSidecarMap, {
                           maxProbes: 10,
                           chatId: taskToken.chatId,
+                          ledger: workLedger,
                       })
                     : { questions: {}, probeMap: {} };
 
@@ -1130,7 +1248,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             let result = decisionCache.get(fp);
 
             if (!result) {
-                result = await client.decide({
+                result = await runDecision({
                     input: framed.input,
                     questions: mergedQuestions,
                     settings,
@@ -1138,7 +1256,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     purpose: 'pregen',
                     chatId: taskToken.chatId,
                     signal: abortCtrl.signal,
-                });
+                }, 'pre_generation');
 
                 if (!isPreCurrent()) {
                     return { skipped: true, reason: 'stale_or_aborted' };
@@ -1160,8 +1278,11 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             if (!result.ok) {
                 applyWorldInfoAugmentInjection('');
                 lastError = result.error || '判别失败';
+                lastProjectionAmbient = extractRecentAmbientConstraints(chatArr, framed.events);
+                lastProjectionSwipeRules = getSwipeRules(chatArr, chain);
                 lastProjection = buildProjection(workLedger, {
-                    swipeCorrectionRules: getSwipeRules(chatArr, chain),
+                    ambientConstraints: lastProjectionAmbient,
+                    swipeCorrectionRules: lastProjectionSwipeRules,
                     worldInfoIsolationRules: lastWiAudit?.nodeKey === latestNodeKey ? buildSanitizedWorldInfoIsolationRules(lastWiAudit, workLedger) : [],
                 });
                 applyEpistemicPromptInjection(!settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '');
@@ -1176,6 +1297,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
             // 仅提交用户消息的认知增量（含两阶段语义验真新角色与自动私密事件，随分支账本无损回滚！）
             if (shouldIngestUser) {
+                const hasAuthRoster = Boolean(mvuDir?.available && mvuDir.characters?.length > 0);
                 const entityEval =
                     Object.keys(autoEntityProbes.probeMap).length > 0
                         ? evaluateAutoEntityVerifications({
@@ -1184,6 +1306,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                               ledger: workLedger,
                               currentTurnIndex: latestIdx,
                               maxAutoCharacters: 48,
+                              approveThreshold: hasAuthRoster ? 0.90 : 0.84,
                           })
                         : null;
                 const delta = evaluateEpistemicDelta({
@@ -1240,7 +1363,6 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
             // 物理认知投影注入（含零配置内心独白、平行场景、现实层与上一刷 L3 越权自动纠偏闭环）
             const activeSwipeRules = getSwipeRules(chatArr, chain);
-            if (!activeSwipeRules.length) pendingSwipeCorrection = null;
 
             const ambient = extractRecentAmbientConstraints(chatArr, framed.events, sceneSummary);
             lastProjectionAmbient = ambient;
@@ -1333,6 +1455,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         }
 
         const chatArr = Array.isArray(chatArg) && chatArg.length > 0 ? chatArg : getChatArray();
+        if (getChatId() === currentChatId) rememberUserFloors(getChatArray());
         if (!chatArr.length) return { skipped: true, reason: 'empty_chat' };
 
         const latestIdx = chatArr.length - 1;
@@ -1447,11 +1570,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 const taintedFactIds = new Set();
                 let criticClearedForIngest = !settings.enablePostCritic;
                 let retryTarget = null;
+                let clearedCorrection = false;
 
                 // 1) 执行生成后 Critic 审计
                 if (needCritic) {
                     const criticRequestId = ++latestCriticRequestId;
-                    const rCritic = await client.decide({
+                    const rCritic = await runDecision({
                         input: criticSpec.input,
                         questions: criticSpec.questions,
                         settings: { ...settings, timeoutMs: criticTimeout },
@@ -1460,7 +1584,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         purpose: 'critic',
                         chatId: taskToken.chatId,
                         signal: abortCtrl.signal,
-                    });
+                    }, 'critic');
 
                     if (!isPostCurrent()) {
                         return { skipped: true, reason: 'stale_or_aborted_critic' };
@@ -1490,26 +1614,11 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         if (mayPublish && criticResult.overallLevel === 'L3' && parentUserChainKey) {
                             const corrRules = buildSanitizedSwipeCorrectionRules(criticResult, ledgerBefore);
                             if (corrRules.length > 0) {
-                                pendingSwipeCorrection = {
-                                    chatId: taskToken.chatId,
-                                    parentChainKey: parentUserChainKey,
-                                    rules: corrRules,
-                                    createdAt: Date.now(),
-                                };
+                                rememberSwipeCorrection(parentUserChainKey, corrRules);
                                 retryTarget = userNode;
                             }
-                        } else if (
-                            mayPublish && criticResult.passed &&
-                            pendingSwipeCorrection &&
-                            pendingSwipeCorrection.chatId === taskToken.chatId &&
-                            pendingSwipeCorrection.parentChainKey === parentUserChainKey
-                        ) {
-                            pendingSwipeCorrection = null;
-                            lastProjectionSwipeRules = [];
-                            if (getChatArray().length === latestIdx + 1 && !settings.shadowMode && settings.enableEpistemicProjection) {
-                                lastProjection = buildProjection(workLedger, { ambientConstraints: lastProjectionAmbient });
-                                applyEpistemicPromptInjection(lastProjection.text);
-                            }
+                        } else if (mayPublish && criticResult.passed) {
+                            clearedCorrection = swipeCorrections.delete(parentUserChainKey);
                         }
                     } else {
                         criticResult = {
@@ -1528,6 +1637,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         criticClearedForIngest = false;
                     }
 
+                    if (clearedCorrection && isPostCurrent() && getChatArray().length === latestIdx + 1) {
+                        refreshSwipeProjection(workLedger, prevAmbient);
+                    }
                     if (mayPublish) {
                         lastCritic = criticResult;
                         bus.update({ lastCritic });
@@ -1538,38 +1650,41 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 }
 
                 if (retryTarget) {
-                    const parent = chatArr[retryTarget.index];
-                    const floorKey = getMessageHostUid(parent) || retryTarget.chainKey;
-                    const attemptKey = JSON.stringify([taskToken.chatId, floorKey]);
+                    const floorKey = retryTarget.chainKey;
                     const canRetry = () => isPostCurrent() && getChatArray().length === latestIdx + 1;
-                    let retried = false;
-                    if (settings.autoRetryOnL3 === true && !settings.shadowMode && settings.enableEpistemicProjection &&
-                        canRetry() && !retryAttempts.has(attemptKey) && !workLedger.autoRetryKeys?.includes(floorKey)) {
+                    if (canRetry()) {
                         try {
-                            lastProjectionSwipeRules = pendingSwipeCorrection.rules;
-                            lastProjection = buildProjection(ledgerBefore, {
-                                ambientConstraints: prevAmbient,
-                                swipeCorrectionRules: lastProjectionSwipeRules,
-                                worldInfoIsolationRules: buildSanitizedWorldInfoIsolationRules(lastWiAudit, ledgerBefore),
-                            });
-                            if (applyEpistemicPromptInjection(lastProjection.text) === true) {
-                                retryAttempts.add(attemptKey);
-                                (workLedger.autoRetryKeys ??= []).push(floorKey);
-                                const saved = await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
-                                if (saved.ok && canRetry()) {
-                                    notifyUser('info', 'Veil 已挂载 L3 纠偏，正在请求自动重生成。');
-                                    if (canRetry()) retried = await retryGeneration({ chatId: taskToken.chatId, nodeKey: aiNodeKey }) === true;
+                            const mounted = refreshSwipeProjection(ledgerBefore, prevAmbient);
+                            notifyUI();
+                            if (settings.autoRetryOnL3 && canRetry()) {
+                                if (mounted !== true) {
+                                    trackRunEvent('retry', 'prompt_unavailable');
+                                } else if (workLedger.autoRetryKeys?.includes(floorKey)) {
+                                    trackRunEvent('retry', 'round_limit');
+                                } else {
+                                    (workLedger.autoRetryKeys ??= []).push(floorKey);
+                                    const wasReviewing = workLedger.nodeStatus[aiNodeKey] === reviewingStatus;
+                                    if (wasReviewing) setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.BLOCKED_CRITIC, 'l3_auto_retry');
+                                    const saved = await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
+                                    if (!saved.ok || !canRetry()) {
+                                        if (workLedger === currentLedger && taskToken.ledgerRevision === ledgerRevision) {
+                                            workLedger.autoRetryKeys = workLedger.autoRetryKeys.filter((key) => key !== floorKey);
+                                            if (wasReviewing && workLedger.nodeStatus[aiNodeKey]?.reason === 'l3_auto_retry') {
+                                                setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.PENDING, 'l3_retry_not_requested');
+                                            }
+                                            if (saved.ok) void enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
+                                        }
+                                        if (getChatId() === taskToken.chatId) trackRunEvent('retry', saved.ok ? 'stale_reply' : 'save_failed');
+                                    } else if (await retryGeneration({ chatId: taskToken.chatId, nodeKey: aiNodeKey }) === true) {
+                                        return { ok: true, critic: criticResult, ingested: false, autoRetried: true };
+                                    } else if (canRetry()) {
+                                        trackRunEvent('retry', 'host_rejected');
+                                    }
                                 }
                             }
                         } catch {
-                            // 宿主入口不可用时保留同轮纠偏，供用户手动刷卡。
+                            if (canRetry()) trackRunEvent('retry', 'host_error');
                         }
-                    }
-                    if (retried) {
-                        if (workLedger.nodeStatus[aiNodeKey] === reviewingStatus) {
-                            setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.BLOCKED_CRITIC, 'l3_auto_retry');
-                        }
-                        return { ok: true, critic: criticResult, ingested: false, autoRetried: true };
                     }
                     if (!isPostCurrent()) return { skipped: true, reason: 'stale_before_l3_retry' };
                     try {
@@ -1591,11 +1706,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 // 2) 执行 AI 正文合法秘密传播入账（含 R27 来源归因 + MVU 空间位置与外号同步）
                 if (needIngest) {
                     const aiMvuDir = extractMvuDirFn(chatArr);
-                    lastLinkedSources = Array.isArray(aiMvuDir?.sourceLabels)
-                        ? aiMvuDir.sourceLabels
-                        : aiMvuDir?.available
-                          ? ['MVU']
-                          : [];
+                    linkedRoster = aiMvuDir;
                     const aiMvuSnap = enrichMvuSnapshotWithLocations(extractMvuFn(chatArr), aiMvuDir, ledgerBefore.characters);
                     const framedAi = buildDecisionContext({
                         chat: chatArr,
@@ -1622,6 +1733,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         taintedFactIds,
                         blockedPairs: blockedByCriticPairs,
                         latestText: cleanedLatest,
+                        messageIndex: latestIdx,
+                        recentTexts: chatArr.slice(Math.max(0, latestIdx - 6), latestIdx).reverse().map((msg) => cleanMessageText(msg?.mes ?? msg?.content ?? '').slice(-1500)),
                         mvuDirectory: aiMvuDir,
                         candidateCharacters: autoAiCandidates,
                         autoEpistemic: settings.autoEpistemic && !taintedFactIds.size && criticResult?.overallLevel !== 'L3',
@@ -1641,7 +1754,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         Object.keys(autoAiEntityProbes.probeMap).length > 0 ||
                         Object.keys(autoSecAiProbes.probeMap).length > 0
                     ) {
-                        const rIngest = await client.decide({
+                        const rIngest = await runDecision({
                             input: framedAi.input,
                             questions: {
                                 ...coreAiProbes.questions,
@@ -1654,7 +1767,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             purpose: 'critic',
                             chatId: taskToken.chatId,
                             signal: abortCtrl.signal,
-                        });
+                        }, 'ingestion');
 
                         if (!isPostCurrent()) {
                             return { skipped: true, reason: 'stale_or_aborted_ingest' };
@@ -1673,6 +1786,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             enterThreshold: settings.enterThreshold,
                         });
 
+                        const hasAuthRosterAi = Boolean(aiMvuDir?.available && aiMvuDir.characters?.length > 0);
                         const aiEntityEval =
                             Object.keys(autoAiEntityProbes.probeMap).length > 0
                                 ? evaluateAutoEntityVerifications({
@@ -1681,6 +1795,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                                       ledger: workLedger,
                                       currentTurnIndex: latestIdx,
                                       maxAutoCharacters: 48,
+                                      approveThreshold: hasAuthRosterAi ? 0.90 : 0.84,
                                   })
                                 : null;
                         const delta = evaluateEpistemicDelta({
@@ -1833,7 +1948,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         notifyUI();
     }
 
-    function handleHistoryStructureChanged() {
+    function handleHistoryStructureChanged(eventName) {
         if (isDemoSandbox || ledgerLoadState !== 'READY' || getChatId() !== currentChatId) return;
         // 分支变化时立刻使在途后台任务失效 (P1-04)
         sessionEpoch += 1;
@@ -1846,9 +1961,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         wiProcessedNodes.clear();
         for (const key of Object.keys(wiHysteresis)) delete wiHysteresis[key];
         applyWorldInfoAugmentInjection('');
-        syncLedgerWithChat(currentLedger, getChatArray());
-        lastProjectionSwipeRules = getSwipeRules(getChatArray());
-        if (!lastProjectionSwipeRules.length) pendingSwipeCorrection = null;
+        const chat = getChatArray();
+        rememberUserFloors(chat, eventName === 'MESSAGE_DELETED');
+        syncLedgerWithChat(currentLedger, chat);
+        lastProjectionSwipeRules = getSwipeRules(chat);
         lastProjection = buildProjection(currentLedger, { swipeCorrectionRules: lastProjectionSwipeRules });
         applyEpistemicPromptInjection(
             settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
@@ -1877,21 +1993,60 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         }
     }
 
+    function getLinkedRoster() {
+        if (linkedRoster?.available || linkedRoster?.sourceLabels?.length) return linkedRoster;
+        if (isDemoSandbox || ledgerLoadState !== 'READY' || getChatId() !== currentChatId) return null;
+        try {
+            return extractMvuDirFn(getChatArray());
+        } catch {
+            return null;
+        }
+    }
+
     const controller = {
+        buildDiagnosticsReport() {
+            const directory = getLinkedRoster();
+            const supportedSources = ['mvu', 'baibai', 'acu', 'memory_table', 'wtracker'];
+            const tags = Array.isArray(directory?.sources) ? directory.sources : directory?.available ? ['mvu'] : [];
+            const sources = Object.fromEntries(supportedSources.filter((tag) => tags.includes(tag)).map((tag) => [
+                tag, (directory.characters || []).filter((ch) => ch.sources?.includes(tag) || ch.source === tag ||
+                    (tag === 'mvu' && !directory.sources)).length,
+            ]));
+            const publicModels = new Set([...RECOMMENDED_DECISION_MODELS.map((model) => model.id),
+                'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gpt-4o-mini', 'deepseek-chat', 'deepseek-reasoner']);
+            const safeModel = (name) => publicModels.has(name) && !secretApiKeys.includes(name) ? name : '自定义（已隐藏）';
+            const archived = currentLedger.facts.filter((fact) => fact.archived).length;
+            const platform = store.getHostPlatform?.();
+            const hasKey = Boolean(secretApiKeys.trim());
+            return {
+                version: VEIL_VERSION,
+                host: getHostPlatformLabel(platform),
+                connection: {
+                    protocolMode: settings.apiProtocol,
+                    mainProtocol: resolveEffectiveProtocol('', settings.model, settings.apiProtocol),
+                    criticProtocol: resolveEffectiveProtocol('', settings.criticModel || settings.model, settings.apiProtocol),
+                    routeMode: settings.proxyMode,
+                    lastSuccessfulRoute: lastDecisionRoute ? { ...lastDecisionRoute } : null,
+                    endpointConfigured: Boolean(settings.endpoint.trim()),
+                    localEndpoint: isLocalEndpoint(settings.endpoint),
+                    hasApiKey: hasKey,
+                },
+                models: { main: safeModel(settings.model), critic: safeModel(settings.criticModel || settings.model) },
+                switches: Object.fromEntries(['enabled', 'shadowMode', 'enableEpistemicProjection', 'enableAutoDiscovery',
+                    'autoEpistemic', 'autoRetryOnL3', 'enablePostCritic', 'enableAssistantIngestion',
+                    'enableWorldInfoAugment', 'enableContrastiveCheck'].map((key) => [key, settings[key] === true])),
+                ledger: { state: ledgerLoadState, demo: isDemoSandbox, characters: currentLedger.characters.length,
+                    activeFacts: currentLedger.facts.length - archived, archivedFacts: archived },
+                roster: { sources, characters: directory?.characters?.length || 0 },
+                worldInfo: { worlds: loadedWiChatId === currentChatId ? loadedWiByWorld.size : 0,
+                    entries: loadedWiChatId === currentChatId ? loadedWiEntries.length : 0 },
+                recentEvents: diagnosticEvents.map((event) => ({ ...event })),
+            };
+        },
+
         getState() {
-            let liveSources = lastLinkedSources;
-            if (!liveSources || liveSources.length === 0) {
-                try {
-                    const probeDir = extractMvuDirFn(getChatArray());
-                    if (Array.isArray(probeDir?.sourceLabels) && probeDir.sourceLabels.length > 0) {
-                        liveSources = probeDir.sourceLabels;
-                    } else if (probeDir?.available) {
-                        liveSources = ['MVU'];
-                    }
-                } catch {
-                    // ignore
-                }
-            }
+            const roster = getLinkedRoster();
+            const liveSources = roster?.sourceLabels?.length ? roster.sourceLabels : roster?.available ? ['MVU'] : [];
             return {
                 settings,
                 hasApiKey: Boolean(secretApiKeys && secretApiKeys.trim()),
@@ -1929,30 +2084,19 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         async importSettingsJson(json) {
             const data = JSON.parse(String(json || ''));
             if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('配置必须是 JSON 对象');
-            const patch = {};
-            for (const key of PORTABLE_SETTINGS) {
-                if (!Object.hasOwn(data, key)) continue;
-                const value = data[key];
-                if (typeof value !== typeof DEFAULT_SETTINGS[key] ||
-                    (typeof value === 'number' && !Number.isFinite(value))) {
-                    throw new Error(`配置项 ${key} 格式无效`);
-                }
-                patch[key] = value;
-            }
+            const patch = normalizeSettingsPatch(data, true);
             if (Object.keys(patch).length) await controller.updateSettings(patch);
         },
 
         updateSettings(patch, newSecretApiKeys = undefined) {
             return queueSettingsWrite(async () => {
-                const cleanPatch = { ...patch };
-                delete cleanPatch.apiKeys;
+                const cleanPatch = normalizeSettingsPatch(patch);
                 delete cleanPatch.secretBoundOrigin;
 
                 const previousOrigin = getOriginSafe(settings.endpoint);
                 const nextOrigin = getOriginSafe(cleanPatch.endpoint !== undefined ? cleanPatch.endpoint : settings.endpoint);
                 if (nextOrigin !== previousOrigin && !Object.hasOwn(cleanPatch, 'customHeadersJson')) cleanPatch.customHeadersJson = '';
                 const nextSettings = { ...settings, ...cleanPatch };
-                nextSettings.projectionTone = normalizeProjectionTone(nextSettings.projectionTone);
                 nextSettings.autoRetryOnL3 = nextSettings.autoRetryOnL3 === true;
                 nextSettings.autoEpistemic = nextSettings.autoEpistemic === true;
                 if (nextSettings.enabled && nextOrigin) {
@@ -1973,6 +2117,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
                 await saveSettingsOnly(nextSettings);
                 settings = nextSettings;
+                lastDecisionRoute = null;
                 secretApiKeys = nextSecret;
                 lastError = warning;
                 cancelAllInFlightTasks();
@@ -2172,40 +2317,35 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         async removeCharacter(charId) {
             assertLedgerEditable();
-            const target = currentLedger.characters.find((c) => c.id === charId);
-            if (target?.autoDiscovered && target.name) {
-                if (!Array.isArray(currentLedger.ignoredCharacterNames)) currentLedger.ignoredCharacterNames = [];
-                if (!currentLedger.ignoredCharacterNames.includes(target.name)) {
-                    currentLedger.ignoredCharacterNames.push(target.name);
-                }
-            }
-            currentLedger.characters = currentLedger.characters.filter((c) => c.id !== charId);
-            delete currentLedger.manualPresenceOverrides?.[charId];
-            delete currentLedger.checkpoint?.presentMap?.[charId];
-            if (Array.isArray(currentLedger.checkpoint?.verifiedPresenceIds)) {
-                currentLedger.checkpoint.verifiedPresenceIds = currentLedger.checkpoint.verifiedPresenceIds.filter((id) => id !== charId);
-            }
-            const beliefMaps = [currentLedger.initialBeliefs, currentLedger.beliefs, currentLedger.manualOverrides, currentLedger.checkpoint?.beliefs];
-            for (const delta of Object.values(currentLedger.nodeDeltas)) {
-                delete delta?.presenceUpdates?.[charId];
-                if (Array.isArray(delta?.changes)) delta.changes = delta.changes.filter((change) => change.charId !== charId);
-                if (Array.isArray(delta?.mergedBeliefKeys)) {
-                    delta.mergedBeliefKeys = delta.mergedBeliefKeys.filter((key) => !key.startsWith(`${charId}::`));
-                }
-                beliefMaps.push(delta?.beliefUpdates);
-            }
-            for (const map of beliefMaps) {
-                if (!map) continue;
-                for (const k of Object.keys(map)) {
-                    if (k.startsWith(`${charId}::`)) delete map[k];
-                }
-            }
+            removeCharacterFromLedger(currentLedger, charId);
             lastProjection = buildProjection(currentLedger);
             if (!isDemoSandbox) {
                 await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
                 bus.update({ ledger: currentLedger });
             }
             notifyUI();
+        },
+
+        async pruneNoiseCharacters() {
+            assertLedgerEditable();
+            const nextLedger = structuredClone(currentLedger);
+            const hasLockedBelief = (charId) => {
+                const maps = [nextLedger.beliefs, nextLedger.manualOverrides];
+                return maps.some((map) =>
+                    Object.entries(map || {}).some(([k, b]) => k.startsWith(`${charId}::`) && b?.locked),
+                );
+            };
+            const targets = (nextLedger.characters || []).filter(
+                (c) => c.autoDiscovered && !c.isPlayer && isLikelyNonPersonNoise(c.name) && !hasLockedBelief(c.id),
+            );
+            if (!targets.length) return { removedCount: 0, removedNames: [] };
+            const removedNames = targets.map((c) => c.name);
+            for (const target of targets) {
+                removeCharacterFromLedger(nextLedger, target.id);
+            }
+            const persisted = await replaceActiveLedger(nextLedger);
+            if (persisted?.ok === false) throw new Error(persisted.error || '清理误抓角色保存失败');
+            return { removedCount: removedNames.length, removedNames };
         },
 
         async updateCharacterAliases(charId, rawAliases) {
@@ -2282,6 +2422,26 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 bus.update({ ledger: currentLedger });
             }
             notifyUI();
+        },
+
+        async setFactArchived(factId, archived) {
+            assertLedgerEditable();
+            const next = structuredClone(currentLedger);
+            const state = materializeLedgerState(next, getChatArray());
+            const fact = state.activeFacts.find((item) => item.id === factId);
+            if (!fact || fact.archived === (archived === true)) return false;
+            const records = fact.autoDiscovered
+                ? [state.checkpointBroken ? [] : next.checkpoint?.autoFacts,
+                    ...state.appliedDeltas.map(({ key }) => next.nodeDeltas[key]?.addedFacts)].flat().filter(Boolean)
+                : next.manualFacts;
+            for (const record of records.filter((item) => item.id === fact.id)) {
+                record.archived = archived === true;
+                if (fact.autoDiscovered && !record.archived) record.restoredAt = Date.now();
+                else delete record.restoredAt;
+            }
+            const saved = await replaceActiveLedger(next);
+            if (saved?.ok === false) throw new Error(saved.error || '归档状态保存失败');
+            return true;
         },
 
         async removeFact(factId) {
@@ -2560,7 +2720,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             const criticRequestId = ++latestCriticRequestId;
             let rCritic;
             try {
-                rCritic = await client.decide({
+                rCritic = await runDecision({
                     input: criticSpec.input,
                     questions: criticSpec.questions,
                     settings: { ...settingsAtStart, timeoutMs: criticTimeout },
@@ -2570,7 +2730,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     chatId,
                     bypassBreaker: true,
                     signal: abortCtrl.signal,
-                });
+                }, 'manual_critic');
             } catch {
                 rCritic = { ok: false, error: '复审请求失败' };
             } finally {
@@ -2621,12 +2781,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 const parentChainKey = getLastUserNode(chatArr.slice(0, targetIdx), chain)?.chainKey;
                 const rules = buildSanitizedSwipeCorrectionRules({ ...evalRes, violations: severeViolations }, ledgerBefore);
                 if (parentChainKey && parentChainKey === getLastUserNode(chatArr, chain)?.chainKey && rules.length > 0) {
-                    pendingSwipeCorrection = {
-                        chatId: currentChatId,
-                        parentChainKey,
-                        rules,
-                        createdAt: Date.now(),
-                    };
+                    rememberSwipeCorrection(parentChainKey, rules);
+                    if (targetIdx === getChatArray().length - 1) refreshSwipeProjection(ledgerBefore);
                     const brief = severeViolations.slice(0, 2).map((v) => v.label).join('；');
                     try {
                         notifyUser('warning', `Veil 复审抓到越权：${brief}。点击刷卡（Swipe）将自动注入纠偏。`);
@@ -2636,9 +2792,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 }
             }
 
-            if (evalRes.passed && pendingSwipeCorrection?.chatId === chatId &&
-                pendingSwipeCorrection.parentChainKey === getLastUserNode(chatArr.slice(0, targetIdx), chain)?.chainKey) {
-                pendingSwipeCorrection = null;
+            if (evalRes.passed && swipeCorrections.delete(getLastUserNode(chatArr.slice(0, targetIdx), chain)?.chainKey) &&
+                targetIdx === getChatArray().length - 1) {
+                refreshSwipeProjection(currentLedger);
             }
             bus.update({ lastCritic });
             notifyUI();
@@ -2786,8 +2942,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         loadSettingsAndSecrets: () => queueSettingsWrite(loadSettingsAndSecrets),
         loadLedgerForChat,
         reloadWorldInfoEntries,
-        handlePreGeneration,
-        handlePostGeneration,
+        handlePreGeneration: (chat) => observeGeneration('pre_generation', handlePreGeneration, chat),
+        handlePostGeneration: (chat) => observeGeneration('post_generation', handlePostGeneration, chat),
         handleNativeWorldInfoBatch,
         handleHistoryStructureChanged,
         markStoppedAssistantMessage,
