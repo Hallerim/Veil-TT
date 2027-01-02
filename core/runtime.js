@@ -41,6 +41,8 @@ import {
     buildBackfillBatchProbes,
     buildFactFromBackfillCandidate,
     collectBackfillCandidates,
+    collectBackfillCharacters,
+    computeBackfillChain,
     evaluateBackfillBatch,
 } from './history-backfill.js';
 import {
@@ -606,6 +608,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             }
         }
         return innerEvents;
+    }
+
+    function getRecentEpistemicTexts(chat, beforeIndex) {
+        return chat.slice(Math.max(0, beforeIndex - 6), beforeIndex).reverse()
+            .filter((msg) => msg && !msg.is_system)
+            .map((msg) => cleanMessageText(msg.mes ?? msg.content ?? '').slice(-1500));
     }
 
     function extractRecentAmbientConstraints(chatArr = [], latestEvents = [], sceneSummary = null, recentInnerEvents = null) {
@@ -1569,7 +1577,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                       hasMeanwhile: framed.hasMeanwhile,
                       latestText: latestPlainText,
                       messageIndex: latestIdx,
-                      recentTexts: chatArr.slice(Math.max(0, latestIdx - 6), latestIdx).reverse().map((msg) => cleanMessageText(msg?.mes ?? msg?.content ?? '').slice(-1500)),
+                      recentTexts: getRecentEpistemicTexts(chatArr, latestIdx),
                       mvuDirectory: mvuDir,
                       candidateCharacters: autoCandidates,
                       autoEpistemic: settings.autoEpistemic,
@@ -2227,7 +2235,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         blockedPairs: blockedByCriticPairs,
                         latestText: cleanedLatest,
                         messageIndex: latestIdx,
-                        recentTexts: chatArr.slice(Math.max(0, latestIdx - 6), latestIdx).reverse().map((msg) => cleanMessageText(msg?.mes ?? msg?.content ?? '').slice(-1500)),
+                        recentTexts: getRecentEpistemicTexts(chatArr, latestIdx),
                         mvuDirectory: aiMvuDir,
                         candidateCharacters: autoAiCandidates,
                         autoEpistemic: settings.autoEpistemic && !taintedFactIds.size && criticResult?.overallLevel !== 'L3',
@@ -2631,6 +2639,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         getState() {
             const roster = getLinkedRoster();
+            const originWarning = getActiveOriginKeyWarning();
             return {
                 settings,
                 hasApiKey: Boolean(secretApiKeys && secretApiKeys.trim()),
@@ -2661,7 +2670,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 loadedWiWorlds: loadedWiChatId === currentChatId ? [...loadedWiByWorld.keys()] : [],
                 availableWiWorlds,
                 wiSidecarMap,
-                lastError: lastError || getActiveOriginKeyWarning() || store.getLastStorageError(),
+                needsApiKeyRebind: Boolean(originWarning),
+                lastError: lastError || originWarning || store.getLastStorageError(),
                 usingTTStore,
                 hostPlatform: store.getHostPlatform ? store.getHostPlatform() : 'standalone',
                 hostPlatformLabel: getHostPlatformLabel(store.getHostPlatform ? store.getHostPlatform() : 'standalone'),
@@ -3074,7 +3084,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             backfillAbort?.abort();
         },
 
-        async scanHistorySecrets({ mode = 'recent_30', startFloor, endFloor, onProgress } = {}) {
+        async scanHistorySecrets({ mode = 'recent_30', startFloor, endFloor, includeHiddenFloors = true, onProgress } = {}) {
             assertLedgerEditable();
             if (isDemoSandbox) throw new Error('试玩沙盒模式不支持扫描真实历史楼层，请先退出沙盒');
             if (backfillAbort) throw new Error('已有历史扫描正在处理，请等待其结束。');
@@ -3085,6 +3095,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 mode,
                 startFloor,
                 endFloor,
+                includeHiddenFloors,
                 existingFacts: currentLedger.facts,
                 playerName: getPlayerName(),
                 maxCandidates: 24,
@@ -3093,6 +3104,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             if (!secretApiKeys.trim() && !isLocalEndpoint(settings.endpoint)) {
                 throw new Error('请先在「接口配置」中填写 API Key');
             }
+            backfillParticipants.clear();
             if (plan.batches.length === 0) {
                 return {
                     ok: true,
@@ -3103,20 +3115,28 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 };
             }
 
-            const abortCtrl = new AbortController();
-            backfillAbort = abortCtrl;
+            const workingLedger = structuredClone(currentLedger);
+            const { characters, external } = collectBackfillCharacters(workingLedger, readExternalRoster(chatArr), getPlayerName());
+            workingLedger.characters = characters;
             const epoch = sessionEpoch;
             const chatId = currentChatId;
-            const originalChain = computeChatChain(chatArr);
-            const tail = originalChain.at(-1)?.nodeKey;
-            const inScope = () => !disposed && !isDemoSandbox && epoch === sessionEpoch &&
-                chatId === getChatId() && backfillAbort === abortCtrl &&
-                tail === computeChatChain(getChatArray()).at(-1)?.nodeKey;
+            const originalChain = computeBackfillChain(chatArr, includeHiddenFloors);
+            const tail = originalChain.findLast(Boolean)?.nodeKey;
+            const abortCtrl = new AbortController();
+            backfillAbort = abortCtrl;
+            const inScope = () => {
+                if (disposed || isDemoSandbox || epoch !== sessionEpoch || chatId !== getChatId() || backfillAbort !== abortCtrl) return false;
+                const liveChain = computeBackfillChain(getChatArray(), includeHiddenFloors);
+                return originalChain.length === liveChain.length && tail === liveChain.findLast(Boolean)?.nodeKey &&
+                    plan.batches.every((batch) => batch.every(({ floor }) => originalChain[floor]?.nodeKey === liveChain[floor]?.nodeKey));
+            };
             const candidates = [];
-            const workingLedger = structuredClone(currentLedger);
-            backfillParticipants.clear();
             for (const ch of workingLedger.characters) {
-                if (!ch.isPlayer) backfillParticipants.set(ch.id, { currentId: ch.id, name: ch.name });
+                if (ch.isPlayer) continue;
+                const rosterEntry = external.get(ch.id);
+                backfillParticipants.set(ch.id, rosterEntry
+                    ? { rosterEntry, factIds: new Set() }
+                    : { currentId: ch.id, name: ch.name });
             }
             let completedBatches = 0;
             let failedBatches = 0;
@@ -3160,7 +3180,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     }
                     const found = evaluateBackfillBatch(batch, res.answers, workingLedger);
                     for (const item of found) {
-                        candidates.push({ ...item, sourceChatId: chatId, sourceNodeKey: originalChain[item.floor]?.nodeKey });
+                        for (const id of item.knownCharIds) backfillParticipants.get(id)?.factIds?.add(item.id);
+                        candidates.push({ ...item, sourceChatId: chatId, sourceNodeKey: originalChain[item.floor]?.nodeKey, includeHiddenFloors });
                         workingLedger.facts.push({ id: item.id, truth: item.truth });
                     }
                 }
@@ -3187,20 +3208,43 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             const existing = [...next.facts, ...next.manualFacts];
             const existingIds = new Set(existing.map((f) => f.id));
             const ignored = new Set(next.ignoredFactIds);
-            const chain = computeChatChain(getChatArray());
+            const chains = new Map();
             const activeCharacters = new Map(next.characters.map((ch) => [ch.id, ch]));
-            const resolveParticipant = (id) => {
-                if (activeCharacters.has(id)) return activeCharacters.get(id);
+            const resolveParticipant = (id, raw) => {
                 const participant = backfillParticipants.get(id);
-                const owner = activeCharacters.get(participant?.currentId);
-                if (owner && (owner.name === participant.name || owner.mergedAliases?.includes(participant.name))) return owner;
-                return null;
+                if (!participant?.rosterEntry) {
+                    if (activeCharacters.has(id)) return activeCharacters.get(id);
+                    const owner = activeCharacters.get(participant?.currentId);
+                    if (owner && (owner.name === participant.name || owner.mergedAliases?.includes(participant.name))) return owner;
+                    return null;
+                }
+                if (!raw.sourceChatId || !raw.sourceNodeKey || !participant.factIds.has(raw.id)) return null;
+                const { name, aliases } = participant.rosterEntry;
+                const same = (label) => equivalentCharacterNames(label, name);
+                let owners = next.characters.filter((ch) => [ch.name, ...(ch.aliases || []), ...(ch.mergedAliases || [])].some(same));
+                if (!owners.length) {
+                    owners = next.characters.filter((ch) => aliases.some((alias) => equivalentCharacterNames(alias, ch.name)));
+                }
+                if (owners.length) return owners.length === 1 ? owners[0] : null;
+                if (activeCharacters.has(id) || next.ignoredCharacterNames.some(same)) return null;
+                const character = { id, name, aliases: [...aliases], isPlayer: false,
+                    present: false, initialPresent: false, autoDiscovered: false, discoveredByMvu: true };
+                next.characters.push(character);
+                activeCharacters.set(id, character);
+                return character;
             };
             let importedCount = 0;
             for (const raw of items) {
                 if (!raw?.truth) continue;
-                if (raw.sourceChatId && (raw.sourceChatId !== currentChatId || raw.sourceNodeKey !== chain[raw.floor]?.nodeKey)) {
-                    throw new Error('历史扫描结果已过期，请在当前聊天分支重新扫描。');
+                if (raw.sourceChatId) {
+                    const includeHiddenFloors = raw.includeHiddenFloors !== false;
+                    if (!chains.has(includeHiddenFloors)) {
+                        chains.set(includeHiddenFloors, computeBackfillChain(getChatArray(), includeHiddenFloors));
+                    }
+                    if (raw.sourceChatId !== currentChatId || !raw.sourceNodeKey ||
+                        raw.sourceNodeKey !== chains.get(includeHiddenFloors)[raw.floor]?.nodeKey) {
+                        throw new Error('历史扫描结果已过期，请在当前聊天分支重新扫描。');
+                    }
                 }
                 const fact = buildFactFromBackfillCandidate(raw);
                 if (!fact.truth || existing.some((f) => isNearDuplicateTruth(f.truth, fact.truth))) continue;
@@ -3212,7 +3256,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 next.manualFacts.push(fact);
                 next.facts.push(fact);
                 const knownIds = raw.applyKnownCharacters !== false && Array.isArray(raw.knownCharIds) ? raw.knownCharIds : [];
-                const knownCharacters = new Set(knownIds.map(resolveParticipant));
+                const knownCharacters = new Set(knownIds.map((id) => resolveParticipant(id, raw)));
                 for (const ch of knownCharacters) {
                     if (!ch || ch.isPlayer) continue;
                     next.initialBeliefs[beliefKey(ch.id, fact.id)] = normalizeBelief({

@@ -7,6 +7,7 @@ import { getBelief } from '../core/epistemic-engine.js';
 import { openWorldInfoEntryInTT, resolveSidecarMetaForChat, scanWorldInfoSpoilerRisks } from '../core/worldinfo-bridge.js';
 import { isLocalEndpoint, RECOMMENDED_DECISION_MODELS, resolveActualRequestTarget } from '../core/decisions-client.js';
 import { parseBackfillFloorRange } from '../core/history-backfill.js';
+import { getOriginSafe } from '../core/store.js';
 
 const STYLE_ID = 'veil_tt_styles_v22';
 const DRAWER_ID = 'veil_tt_drawer_card';
@@ -425,6 +426,8 @@ function injectStyles() {
 
 export function createVeilUI(controller) {
     let activeTab = 'overview';
+    let advancedSettingsOpen = false;
+    let lastSettingsStatus = '';
     let modalEl = null;
     let styleEl = null;
     let drawerEl = null;
@@ -672,6 +675,10 @@ export function createVeilUI(controller) {
         modelFetchAbort?.abort();
         const keyInput = modalEl?.querySelector('#veil_set_keys');
         if (keyInput) keyInput.value = '';
+        const headersInput = modalEl?.querySelector('#veil_set_custom_headers');
+        if (headersInput) headersInput.value = '';
+        advancedSettingsOpen = false;
+        lastSettingsStatus = '';
         pendingConfirmAction = '';
         settingsFormDirty = false;
         modalDraftDirty = false;
@@ -795,6 +802,16 @@ export function createVeilUI(controller) {
         const proj = state.lastProjection;
         const diagnostics = controller.buildDiagnosticsReport?.();
         const isPreviewOnly = !state.settings.enabled || state.settings.shadowMode || !state.settings.enableEpistemicProjection || state.isDemoSandbox;
+        let setupHint = '';
+        if (state.needsApiKeyRebind) {
+            setupHint = 'API 地址的来源已变更，请为新地址重新填写 API Key 并保存。';
+        } else if (!getOriginSafe(state.settings.endpoint)) {
+            setupHint = '请填写 API 地址，选好主模型后保存。';
+        } else if (!state.hasApiKey && !isLocalEndpoint(state.settings.endpoint)) {
+            setupHint = '请填写 API Key 并保存。';
+        } else if (!state.settings.enabled) {
+            setupHint = '请勾选「启用 Veil」并保存。';
+        }
 
         const meter = (label, ratio, valText, hot = false) => `
             <div style="margin-bottom:8px;">
@@ -819,6 +836,10 @@ export function createVeilUI(controller) {
             .join('');
 
         container.innerHTML = `
+            ${!state.isDemoSandbox && setupHint ? `<div class="veil-alert-item warn veil-mini-row" role="status">
+                <span>${setupHint}</span>
+                <button type="button" class="veil-btn primary" id="veil_overview_settings">去接口配置</button>
+            </div>` : ''}
             ${
                 state.ledgerLoadState === 'LOAD_FAILED'
                     ? `<div class="veil-alert-item" style="display:flex;justify-content:space-between;align-items:center;">
@@ -928,6 +949,7 @@ export function createVeilUI(controller) {
         `;
 
         bindRosterPreview(container, state);
+        container.querySelector('#veil_overview_settings')?.addEventListener('click', () => openModal('settings'));
         container.querySelector('#veil_copy_diagnostics')?.addEventListener('click', async (ev) => {
             const status = container.querySelector('#veil_diagnostics_status');
             try {
@@ -1119,10 +1141,10 @@ export function createVeilUI(controller) {
             ${controller.scanHistorySecrets ? `
             <details class="veil-box" id="veil_history_backfill_box" ${backfillCandidates.length || backfillRunning || backfillStatus ? 'open' : ''}>
                 <summary style="cursor:pointer;font-size:13px;font-weight:600;color:#cfe0ff;">
-                    扫描历史老秘密（补录装插件前几十楼的伏笔）
+                    扫描历史老秘密
                 </summary>
                 <div style="font-size:12px;color:#9eb0d8;margin:8px 0;line-height:1.5;">
-                    先纯本地 0 Token 筛掉寒暄流水账，仅把含私密行动/隐瞒/幕后线索的历史片段分批交给决策模型验真；导入后自动置顶，免疫 16 条淘汰上限。
+                    隐藏的剧情楼层也会参与初筛。决策模型分批核验秘密与参与者，确认导入后自动置顶。
                 </div>
                 <div class="veil-mini-row" style="margin-bottom:8px;">
                     <select class="veil-select" id="veil_backfill_mode" style="width:auto;min-width:130px;" ${backfillRunning || readOnly || state.isDemoSandbox ? 'disabled' : ''}>
@@ -1978,153 +2000,184 @@ export function createVeilUI(controller) {
         const buildDatalist = () => mergedOptionItems.map((m) => `<option value="${escHtml(m.id)}">${escHtml(m.label)}</option>`).join('');
         const pickerOptions = buildGroupedPickerHtml('');
 
-        const hasOriginMismatch = Boolean(state.lastError && state.lastError.includes('绑定'));
         const resolvedTarget = resolveActualRequestTarget(s.endpoint || '', s.model || 'gemini-decision-1', s.apiProtocol || 'auto');
         const protoTag = resolvedTarget.protocol === 'openai_chat' ? 'OpenAI Chat 结构化判别' : 'Gemini Decisions 零输出';
 
         container.innerHTML = `
             ${
-                hasOriginMismatch
+                state.needsApiKeyRebind
                     ? `<div class="veil-alert-item warn" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                        <span>${escHtml(state.lastError)}</span>
+                        <span>请为新的 API 地址重新填写 API Key 并保存。</span>
                        </div>`
                     : ''
             }
 
             <div class="veil-box">
-                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
-                    <h4 style="margin:0;">接口与判别模型配置</h4>
+                <h4>接口与判别模型配置</h4>
+                <div class="veil-mini-row" style="margin-bottom:10px;">
+                    <label><input type="checkbox" id="veil_chk_enabled" ${s.enabled ? 'checked' : ''} /> 启用 Veil</label>
+                    <label><input type="checkbox" id="veil_chk_auto" ${s.enableAutoDiscovery !== false ? 'checked' : ''} /> 全自动反全知（自动发现人物与私密事件）</label>
+                </div>
+                <div class="veil-field">
+                    <label for="veil_set_endpoint">API 地址</label>
+                    <div class="veil-inline-input">
+                        <input class="veil-input" id="veil_set_endpoint" value="${escHtml(s.endpoint)}" placeholder="https://generativelanguage.googleapis.com 或 https://your-api-host/v1" />
+                        <button type="button" class="veil-btn primary" id="veil_fetch_models_btn" style="white-space:nowrap;">拉取模型</button>
+                    </div>
+                </div>
+                <div class="veil-field">
+                    <label id="veil_model_filter_label" for="veil_model_filter" ${fetched.length ? '' : 'hidden'}>筛选模型列表</label>
+                    <input class="veil-input" id="veil_model_filter" ${fetched.length ? '' : 'hidden'} placeholder="输入模型名或渠道名筛选" />
+                </div>
+                <div class="veil-field">
+                    <label for="veil_set_model">主模型</label>
+                    <input class="veil-input" id="veil_set_model" list="veil_model_options" value="${escHtml(s.model)}" placeholder="gemini-decision-1 或 渠道/自定义模型名" />
+                    <select class="veil-select" id="veil_pick_main_model" style="margin-top:5px;" ${fetched.length ? '' : 'hidden'}>${pickerOptions}</select>
+                </div>
+                <datalist id="veil_model_options">${buildDatalist()}</datalist>
+                <div class="veil-field">
+                    <label for="veil_set_keys">API Key（${state.hasApiKey ? '已保存' : '未配置'}，多个 Key 用逗号分隔）</label>
+                    <div class="veil-inline-input">
+                        <input class="veil-input" type="password" id="veil_set_keys" placeholder="${state.hasApiKey ? '已安全保存（如需更换请重新输入）' : '输入网关 Key 或 Google AI Studio API Key'}" autocomplete="off" />
+                    </div>
+                </div>
+                <div style="font-size:11.5px;color:#8c9ec6;margin-bottom:10px;">
+                    启用后会将最近 ${escHtml(s.contextTurns)} 轮清洗后的剧情正文发往你配置的端点做判别。
+                </div>
+                <div class="veil-mini-row">
+                    <button type="button" class="veil-btn primary" id="veil_save_settings_btn">保存配置</button>
+                    <span id="veil_settings_status" role="status">${escHtml(lastSettingsStatus)}</span>
+                </div>
+            </div>
+
+            <details class="veil-box" id="veil_advanced_settings" ${advancedSettingsOpen ? 'open' : ''}>
+                <summary style="cursor:pointer;font-weight:600;">高级配置与调优（默认已最优，按需展开）</summary>
+                <div style="margin-top:12px;">
                     <div class="veil-mini-row">
                         <span style="font-size:11.5px;color:#9eb0d8;">快速预设：</span>
                         <button type="button" class="veil-btn" data-preset="official">Google 官方 API</button>
                         <button type="button" class="veil-btn" data-preset="proxy_gw">自定义 API 接口</button>
                         <button type="button" class="veil-btn" data-preset="openai_compat">OpenAI 兼容模型</button>
                     </div>
-                </div>
-
-                <div class="veil-field">
-                    <label>API 地址（支持 <code>https://域名</code>、<code>https://域名/v1</code>、<code>/v1/chat/completions</code> 或 <code>/v1beta/decisions</code>）</label>
-                    <div class="veil-inline-input">
-                        <input class="veil-input" id="veil_set_endpoint" value="${escHtml(s.endpoint)}" placeholder="https://generativelanguage.googleapis.com 或 https://your-api-host/v1" />
-                        <button type="button" class="veil-btn primary" id="veil_fetch_models_btn" style="white-space:nowrap;">拉取模型</button>
-                    </div>
                     <div id="veil_ep_resolved_hint" style="font-size:11px;color:#8fa4cc;margin-top:4px;word-break:break-all;">
                         ${resolvedTarget.endpoint ? `实际主请求 [${protoTag}]：${escHtml(resolvedTarget.endpoint)}` : '请输入有效的 http(s) API 地址'}
                     </div>
-                </div>
-
-                <div class="veil-field">
-                    <label>接口协议模式（无决策模型额度时，可直接用便宜快模型走 OpenAI Chat 兼容模式）</label>
-                    <select class="veil-select" id="veil_set_protocol">
-                        <option value="auto" ${(s.apiProtocol || 'auto') === 'auto' ? 'selected' : ''}>自动识别（含 decision 走 Decisions API，其他聊天模型自动走 OpenAI Chat 兼容）</option>
-                        <option value="decisions" ${s.apiProtocol === 'decisions' ? 'selected' : ''}>强制 Gemini Decisions 协议（0 输出 Token · 自定义别名决策模型选此项）</option>
-                        <option value="openai_chat" ${s.apiProtocol === 'openai_chat' ? 'selected' : ''}>强制 OpenAI Chat 兼容协议（支持任意 Flash-Lite / GPT-4o-mini / DeepSeek / 本地模型）</option>
-                    </select>
-                </div>
-
-                <div class="veil-field">
-                    <label id="veil_model_filter_label" for="veil_model_filter" ${fetched.length ? '' : 'hidden'}>筛选模型列表</label>
-                    <input class="veil-input" id="veil_model_filter" ${fetched.length ? '' : 'hidden'} placeholder="输入模型名或渠道名筛选" />
-                </div>
-
-                <div class="veil-grid-2">
                     <div class="veil-field">
-                        <label>主模型（生成前热路径，支持手填或从下拉列表任选）</label>
-                        <input class="veil-input" id="veil_set_model" list="veil_model_options" value="${escHtml(s.model)}" placeholder="gemini-decision-1 或 渠道/自定义模型名" />
-                        <select class="veil-select" id="veil_pick_main_model" style="margin-top:5px;" ${fetched.length ? '' : 'hidden'}>${pickerOptions}</select>
+                        <label>接口协议模式（无决策模型额度时，可直接用便宜快模型走 OpenAI Chat 兼容模式）</label>
+                        <select class="veil-select" id="veil_set_protocol">
+                            <option value="auto" ${(s.apiProtocol || 'auto') === 'auto' ? 'selected' : ''}>自动识别（含 decision 走 Decisions API，其他聊天模型自动走 OpenAI Chat 兼容）</option>
+                            <option value="decisions" ${s.apiProtocol === 'decisions' ? 'selected' : ''}>强制 Gemini Decisions 协议（0 输出 Token · 自定义别名决策模型选此项）</option>
+                            <option value="openai_chat" ${s.apiProtocol === 'openai_chat' ? 'selected' : ''}>强制 OpenAI Chat 兼容协议（支持任意 Flash-Lite / GPT-4o-mini / DeepSeek / 本地模型）</option>
+                        </select>
                     </div>
                     <div class="veil-field">
                         <label>生成后精审模型（可选，留空跟随主模型，支持从下拉列表任选）</label>
                         <input class="veil-input" id="veil_set_critic_model" list="veil_model_options" value="${escHtml(s.criticModel || '')}" placeholder="留空跟随主模型，或填任意自定义模型名" />
                         <select class="veil-select" id="veil_pick_critic_model" style="margin-top:5px;" ${fetched.length ? '' : 'hidden'}>${pickerOptions}</select>
                     </div>
-                </div>
-                <datalist id="veil_model_options">${buildDatalist()}</datalist>
-
-                <div class="veil-field">
-                    <label>API Key（当前：<b>${state.hasApiKey ? '已保存' : '未配置'}</b>，留空保持不变，多个 Key 用逗号分隔）</label>
-                    <div class="veil-inline-input">
-                        <input class="veil-input" type="password" id="veil_set_keys" placeholder="${state.hasApiKey ? '已安全保存（如需更换请重新输入）' : '输入网关 Key 或 Google AI Studio API Key'}" autocomplete="off" />
-                        <button type="button" class="veil-btn danger" id="veil_clear_key_btn" style="white-space:nowrap;">清除</button>
+                    <div class="veil-grid-2">
+                        <div class="veil-field">
+                            <label>网络请求模式（当前宿主：${escHtml(state.hostPlatformLabel || 'Host')} · 存储：${escHtml(state.storageBackend || 'auto')}）</label>
+                            <select class="veil-select" id="veil_set_proxy">
+                                <option value="auto" ${s.proxyMode === 'auto' ? 'selected' : ''}>自动（按宿主环境智能选择直连或宿主代理）</option>
+                                <option value="proxy" ${s.proxyMode === 'proxy' ? 'selected' : ''}>优先走宿主代理 (/proxy/)</option>
+                                <option value="direct" ${s.proxyMode === 'direct' ? 'selected' : ''}>仅浏览器直连</option>
+                            </select>
+                        </div>
+                        <div class="veil-field">
+                            <label>读取最近轮数</label>
+                            <input class="veil-input" type="number" id="veil_set_turns" min="1" max="12" value="${escHtml(s.contextTurns)}" />
+                        </div>
                     </div>
-                </div>
 
-                <div class="veil-grid-2">
+                    <div class="veil-grid-2">
+                        <div class="veil-field">
+                            <label>热路径超时 (ms)</label>
+                            <input class="veil-input" type="number" id="veil_set_timeout" min="3000" max="60000" value="${escHtml(s.timeoutMs)}" />
+                        </div>
+                        <div class="veil-field">
+                            <label>精审超时 (ms，用 decision-2 建议 25000)</label>
+                            <input class="veil-input" type="number" id="veil_set_critic_timeout" min="5000" max="90000" value="${escHtml(s.criticTimeoutMs || 22000)}" />
+                        </div>
+                    </div>
+
                     <div class="veil-field">
-                        <label>网络请求模式（当前宿主：${escHtml(state.hostPlatformLabel || 'Host')} · 存储：${escHtml(state.storageBackend || 'auto')}）</label>
-                        <select class="veil-select" id="veil_set_proxy">
-                            <option value="auto" ${s.proxyMode === 'auto' ? 'selected' : ''}>自动（按宿主环境智能选择直连或宿主代理）</option>
-                            <option value="proxy" ${s.proxyMode === 'proxy' ? 'selected' : ''}>优先走宿主代理 (/proxy/)</option>
-                            <option value="direct" ${s.proxyMode === 'direct' ? 'selected' : ''}>仅浏览器直连</option>
+                        <label for="veil_set_projection_tone">认知边界注入语气</label>
+                        <select class="veil-select" id="veil_set_projection_tone">
+                            <option value="gentle" ${s.projectionTone === 'gentle' ? 'selected' : ''}>柔和 · 自然演绎</option>
+                            <option value="standard" ${(s.projectionTone || 'standard') === 'standard' ? 'selected' : ''}>标准 · 客观边界</option>
+                            <option value="strict" ${s.projectionTone === 'strict' ? 'selected' : ''}>严格 · 禁止越权暗示</option>
                         </select>
                     </div>
-                    <div class="veil-field">
-                        <label>读取最近轮数</label>
-                        <input class="veil-input" type="number" id="veil_set_turns" min="1" max="12" value="${escHtml(s.contextTurns)}" />
+
+                    <div style="display:flex;flex-wrap:wrap;gap:14px;margin:10px 0;">
+                        <label><input type="checkbox" id="veil_chk_auto_epistemic" ${s.autoEpistemic !== false ? 'checked' : ''} /> 自动记录听信的掩盖说辞</label>
+                        <label><input type="checkbox" id="veil_chk_shadow" ${s.shadowMode ? 'checked' : ''} /> 仅预览模式（不注入提示词）</label>
+                        <label><input type="checkbox" id="veil_chk_proj" ${s.enableEpistemicProjection ? 'checked' : ''} /> 注入角色认知边界</label>
+                        <label><input type="checkbox" id="veil_chk_critic" ${s.enablePostCritic ? 'checked' : ''} /> 生成后越权审计</label>
+                        <label><input type="checkbox" id="veil_chk_auto_retry" ${s.autoRetryOnL3 === true ? 'checked' : ''} /> L3 自动重生成（每个用户楼层最多一次）</label>
+                        <label><input type="checkbox" id="veil_chk_ai_ingest" ${s.enableAssistantIngestion !== false ? 'checked' : ''} /> AI 回复传播入账</label>
+                        <label><input type="checkbox" id="veil_chk_wi" ${s.enableWorldInfoAugment ? 'checked' : ''} /> 世界书语义补充</label>
+                        <label><input type="checkbox" id="veil_chk_contrast" ${s.enableContrastiveCheck ? 'checked' : ''} /> 正反双问校验</label>
                     </div>
-                </div>
-
-                <div class="veil-grid-2">
                     <div class="veil-field">
-                        <label>热路径超时 (ms)</label>
-                        <input class="veil-input" type="number" id="veil_set_timeout" min="3000" max="60000" value="${escHtml(s.timeoutMs)}" />
+                        <label for="veil_set_critic_threshold">越权审计阈值（0.01–1）</label>
+                        <input class="veil-input" id="veil_set_critic_threshold" type="number" min="0.01" max="1" step="0.01" value="${escHtml(s.criticThreshold)}" />
                     </div>
                     <div class="veil-field">
-                        <label>精审超时 (ms，用 decision-2 建议 25000)</label>
-                        <input class="veil-input" type="number" id="veil_set_critic_timeout" min="5000" max="90000" value="${escHtml(s.criticTimeoutMs || 22000)}" />
+                        <label for="veil_set_custom_headers">自定义请求头（JSON，仅用于当前 API 来源）</label>
+                        <textarea class="veil-input" id="veil_set_custom_headers" rows="3" spellcheck="false" autocomplete="off" placeholder='{"X-Example":"value"}'>${escHtml(s.customHeadersJson || '')}</textarea>
                     </div>
+                    <div class="veil-mini-row" style="margin-bottom:12px;">
+                        <button type="button" class="veil-btn danger" id="veil_clear_key_btn" style="white-space:nowrap;">清除 API Key</button>
+                        <button type="button" class="veil-btn" id="veil_export_settings_btn">导出配置</button>
+                        <button type="button" class="veil-btn" id="veil_import_settings_btn">导入配置</button>
+                        <input type="file" id="veil_import_settings_file" accept=".json,application/json" hidden />
+                    </div>
+                    <h4>接口测试（使用当前表单临时试跑，不覆盖已保存设置）</h4>
+                    <div class="veil-mini-row" style="margin-bottom:10px;">
+                        <button type="button" class="veil-btn primary" id="veil_test_ping">测试主模型连通</button>
+                        <button type="button" class="veil-btn" id="veil_test_critic_ping">测试精审模型连通</button>
+                        <button type="button" class="veil-btn" id="veil_test_anti_omni">顺序运行 4 项反全知测试</button>
+                    </div>
+                    <pre class="veil-pre" id="veil_lab_output">${escHtml(lastLabOutput)}</pre>
                 </div>
-
-                <div class="veil-field">
-                    <label for="veil_set_projection_tone">认知边界注入语气</label>
-                    <select class="veil-select" id="veil_set_projection_tone">
-                        <option value="gentle" ${s.projectionTone === 'gentle' ? 'selected' : ''}>柔和 · 自然演绎</option>
-                        <option value="standard" ${(s.projectionTone || 'standard') === 'standard' ? 'selected' : ''}>标准 · 客观边界</option>
-                        <option value="strict" ${s.projectionTone === 'strict' ? 'selected' : ''}>严格 · 禁止越权暗示</option>
-                    </select>
-                </div>
-
-                <div style="display:flex;flex-wrap:wrap;gap:14px;margin:10px 0;">
-                    <label><input type="checkbox" id="veil_chk_enabled" ${s.enabled ? 'checked' : ''} /> 启用 Veil</label>
-                    <label><input type="checkbox" id="veil_chk_auto" ${s.enableAutoDiscovery !== false ? 'checked' : ''} /> 全自动反全知（自动发现人物与私密事件）</label>
-                    <label><input type="checkbox" id="veil_chk_auto_epistemic" ${s.autoEpistemic !== false ? 'checked' : ''} /> 自动记录听信的掩盖说辞</label>
-                    <label><input type="checkbox" id="veil_chk_shadow" ${s.shadowMode ? 'checked' : ''} /> 仅预览模式（不注入提示词）</label>
-                    <label><input type="checkbox" id="veil_chk_proj" ${s.enableEpistemicProjection ? 'checked' : ''} /> 注入角色认知边界</label>
-                    <label><input type="checkbox" id="veil_chk_critic" ${s.enablePostCritic ? 'checked' : ''} /> 生成后越权审计</label>
-                    <label><input type="checkbox" id="veil_chk_auto_retry" ${s.autoRetryOnL3 === true ? 'checked' : ''} /> L3 自动重生成（每个用户楼层最多一次）</label>
-                    <label><input type="checkbox" id="veil_chk_ai_ingest" ${s.enableAssistantIngestion !== false ? 'checked' : ''} /> AI 回复传播入账</label>
-                    <label><input type="checkbox" id="veil_chk_wi" ${s.enableWorldInfoAugment ? 'checked' : ''} /> 世界书语义补充</label>
-                    <label><input type="checkbox" id="veil_chk_contrast" ${s.enableContrastiveCheck ? 'checked' : ''} /> 正反双问校验</label>
-                </div>
-
-                <div style="font-size:11.5px;color:#8c9ec6;margin-bottom:10px;">
-                    启用后会将最近 ${escHtml(s.contextTurns)} 轮清洗后的剧情正文发往你配置的端点做判别。
-                </div>
-
-                <div class="veil-mini-row">
-                    <button type="button" class="veil-btn primary" id="veil_save_settings_btn">保存配置</button>
-                    <button type="button" class="veil-btn" id="veil_export_settings_btn">导出配置</button>
-                    <button type="button" class="veil-btn" id="veil_import_settings_btn">导入配置</button>
-                    <input type="file" id="veil_import_settings_file" accept=".json,application/json" hidden />
-                </div>
-            </div>
-
-            <div class="veil-box">
-                <h4>接口测试（使用当前表单临时试跑，不覆盖已保存设置）</h4>
-                <div class="veil-mini-row" style="margin-bottom:10px;">
-                    <button type="button" class="veil-btn primary" id="veil_test_ping">测试主模型连通</button>
-                    <button type="button" class="veil-btn" id="veil_test_critic_ping">测试精审模型连通</button>
-                    <button type="button" class="veil-btn" id="veil_test_anti_omni">顺序运行 4 项反全知测试</button>
-                </div>
-                <pre class="veil-pre" id="veil_lab_output">${escHtml(lastLabOutput)}</pre>
-            </div>
+            </details>
         `;
 
+        const advanced = container.querySelector('#veil_advanced_settings');
+        advanced?.addEventListener('toggle', () => { advancedSettingsOpen = advanced.open; });
+        const endpointInput = container.querySelector('#veil_set_endpoint');
+        const headersInput = container.querySelector('#veil_set_custom_headers');
+        let headersOrigin = getOriginSafe(s.endpoint);
+        let headersEdited = false;
+        const syncHeadersOrigin = () => {
+            const origin = getOriginSafe(endpointInput?.value);
+            if (!origin || origin === headersOrigin) return;
+            if (headersInput) headersInput.value = '';
+            headersOrigin = origin;
+            headersEdited = false;
+        };
+        endpointInput?.addEventListener('input', syncHeadersOrigin);
+        headersInput?.addEventListener('input', () => {
+            headersOrigin = getOriginSafe(endpointInput?.value);
+            headersEdited = true;
+        });
+        const setSettingsStatus = (message) => {
+            lastSettingsStatus = message;
+            const status = container.querySelector('#veil_settings_status');
+            if (status) status.textContent = message;
+        };
         const collectForm = () => {
             const rawKey = container.querySelector('#veil_set_keys')?.value?.trim();
+            const endpoint = endpointInput?.value?.trim() || '';
+            const criticThreshold = Number(container.querySelector('#veil_set_critic_threshold')?.value);
             return {
                 patch: {
-                    endpoint: container.querySelector('#veil_set_endpoint')?.value?.trim() || '',
+                    endpoint,
+                    ...(headersEdited && headersOrigin && headersOrigin === getOriginSafe(endpoint)
+                        ? { customHeadersJson: headersInput.value.trim() } : {}),
+                    ...(criticThreshold >= 0.01 && criticThreshold <= 1 ? { criticThreshold } : {}),
                     apiProtocol: container.querySelector('#veil_set_protocol')?.value || 'auto',
                     model: container.querySelector('#veil_set_model')?.value?.trim() || 'gemini-decision-1',
                     criticModel: container.querySelector('#veil_set_critic_model')?.value?.trim() || '',
@@ -2220,6 +2273,7 @@ export function createVeilUI(controller) {
             btn.disabled = true;
             btn.textContent = '拉取中...';
             const pre = container.querySelector('#veil_lab_output');
+            setSettingsStatus('正在拉取模型…');
             if (pre) pre.textContent = '正在拉取远端模型列表...';
             settingsFormDirty = true;
             try {
@@ -2230,18 +2284,26 @@ export function createVeilUI(controller) {
                     mergedOptionItems = mergeModelOptions(fetched);
                     refreshModelOptions();
                     lastLabOutput = `拉取成功（${res.latencyMs}ms · ${res.route}）\n来源：${res.sourceUrl}\n共 ${fetched.length} 个模型，其中 ${res.decisionModels.length} 个识别为决策模型。`;
+                    setSettingsStatus(`已拉取 ${fetched.length} 个模型。`);
                 } else {
                     lastLabOutput = `拉取模型失败：${res.error || '未知错误'}`;
+                    setSettingsStatus(lastLabOutput);
                 }
                 if (pre) pre.textContent = lastLabOutput;
             } catch {
-                if (pre && btn.isConnected && !abortCtrl.signal.aborted) pre.textContent = '拉取模型失败，请重试。';
+                if (btn.isConnected && !abortCtrl.signal.aborted) {
+                    setSettingsStatus('拉取模型失败，请重试。');
+                    if (pre) pre.textContent = lastSettingsStatus;
+                }
             } finally {
                 if (modelFetchAbort === abortCtrl) {
                     modelFetchAbort = null;
                     btn.disabled = false;
                     btn.textContent = '拉取模型';
-                    if (pre && abortCtrl.signal.aborted) pre.textContent = '已取消拉取模型。';
+                    if (btn.isConnected && abortCtrl.signal.aborted) {
+                        setSettingsStatus('已取消拉取模型。');
+                        if (pre) pre.textContent = lastSettingsStatus;
+                    }
                 }
             }
         });
@@ -2255,6 +2317,7 @@ export function createVeilUI(controller) {
                 const epInput = container.querySelector('#veil_set_endpoint');
                 if (p.endpoint) epInput.value = p.endpoint;
                 else if (p.endpointPlaceholder) epInput.placeholder = p.endpointPlaceholder;
+                syncHeadersOrigin();
                 if (p.apiProtocol) container.querySelector('#veil_set_protocol').value = p.apiProtocol;
                 container.querySelector('#veil_set_proxy').value = p.proxyMode;
                 container.querySelector('#veil_set_model').value = p.model;
@@ -2271,6 +2334,7 @@ export function createVeilUI(controller) {
         container.querySelector('#veil_clear_key_btn')?.addEventListener('click', async () => {
             const res = await controller.clearAllSecrets();
             lastLabOutput = res?.ok ? '已清除已保存的 API Key。' : `清除失败：${res?.error || '未知错误'}`;
+            setSettingsStatus(lastLabOutput);
             refresh(true);
         });
 
@@ -2283,10 +2347,12 @@ export function createVeilUI(controller) {
                 if (await operation() === false || !settingsViewIsCurrent()) return;
                 settingsFormDirty = false;
                 lastLabOutput = doneMessage;
+                setSettingsStatus(doneMessage);
                 refresh(true);
             } catch (err) {
                 if (settingsViewIsCurrent()) {
                     lastLabOutput = `操作失败：${err?.message || err}`;
+                    setSettingsStatus(lastLabOutput);
                     const output = container.querySelector('#veil_lab_output');
                     if (output) output.textContent = lastLabOutput;
                 }

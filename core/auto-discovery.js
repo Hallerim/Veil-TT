@@ -55,12 +55,12 @@ const NARRATOR_NAMES = new Set([
 
 // 群像/世界观/RPG 卡片名特征：若此类名称从未在正文里作为实体动作主语出现，则视为叙事卡壳而非在场 NPC
 const WORLD_CARD_SUFFIX_RE =
-    /(?:prime|rpg|mod|world|simulator|sandbox|chronicle|archive|plus|pro|max|ultra|beta|alpha|v\d+(?:\.\d+)?|模拟器|世界|剧场|剧本|合集|系统|物语|纪元|传说|酒馆|群像|后宫|攻略)$/i;
+    /(?:prime|rpg|mod|world|simulator|sandbox|chronicle|archive|plus|pro|max|ultra|beta|alpha|v\d+(?:\.\d+)?|模拟器|世界(?:观|志)?|剧场|剧本|合集|系统|物语|纪元|传说|酒馆|群像|后宫|攻略|冒险录|设定集)$/i;
 
 const TIME_ENTITY_WORDS = [
     '此刻', '此时', '这时', '那时', '刚才', '刚刚', '现在', '如今', '今天', '今晚', '昨天', '明天', '随后', '接着', '然后', '突然', '忽然', '顿时', '立刻', '马上',
     '昨晚', '明晚', '昨夜', '今夜', '明夜', '今早', '昨早', '明早', '当晚', '当天', '当日', '次日', '次晨', '翌日', '隔天', '前夜', '后夜',
-    '片刻', '顷刻', '瞬间', '半晌', '许久', '良久', '不久', '一会儿', '稍后', '稍早', '其后', '此后', '此前', '过后', '随即', '旋即', '转眼', '转瞬', '顷刻间', '与此同时',
+    '片刻', '顷刻', '瞬间', '半晌', '许久', '良久', '不久', '一会儿', '稍后', '稍早', '其后', '此后', '此前', '过后', '随即', '旋即', '转眼', '转瞬', '顷刻间', '与此同时', '方才',
     '清晨', '凌晨', '拂晓', '黎明', '上午', '中午', '午后', '下午', '傍晚', '黄昏', '入夜', '深夜', '半夜', '午夜',
 ];
 const TIME_SUBJECT_PREFIX_RE = new RegExp('^(?:' +
@@ -83,6 +83,7 @@ const STOP_ENTITY_WORDS = new Set([
     '仰头', '仰面', '侧头', '歪头', '偏头', '垂眸', '抬眸', '垂眼', '抬眼', '眯眼', '闭眼', '睁眼', '眨眼', '抿唇', '咬唇', '撇嘴',
     '耸肩', '摊手', '摆手', '挥手', '招手', '抬手', '伸出', '收回', '攥紧', '握紧', '松开', '俯身', '弯腰', '侧身', '颔首', '踱步', '迈步', '停步', '驻足', '僵住', '怔住', '愣住',
     '孤儿', '孩童', '孩子', '女孩', '男孩', '姑娘', '丫头', '少年', '少女', '女人', '男人', '大人', '老人', '家伙', '醉鬼', '人群', '众人', '后勤', '厨房', '宿舍', '禁闭室', '值班室', '礼拜堂', '黑天鹅港',
+    '柔和', '推门', '温声', '笑意', '蓝紫色', '擦干后',
 ]);
 
 // 显式说话人/分镜人物格式：{角色名}「...」 / 【角色名】“...” / 行首 角色名：“...” 或 角色名:分镜叙述
@@ -91,7 +92,7 @@ const EXPLICIT_SPEAKER_RE =
 
 // 中文强动作/神态/生理描写引导模式（非贪婪匹配人名，仅保留明确指向有意识人物的动作/神态，杜绝物体误抓；含右引号后紧跟人物动作）
 const CN_SUBJECT_ACTION_RE =
-    /(?:^|[，,。！？!?；;\s“”"「」『』])((?![把将被向朝对从往在的])[一-龥]{2,4}?)(?=(?:说道|笑道|冷笑|轻笑|低声|压低声音|问道|反问|追问|喊道|怒吼|咆哮|低语|喃喃|叹了口气|叹息|皱眉|皱起眉头|挑眉|抬头|低头|转身|回头|推开门|推门|走出|走进|走过来|走远|离开|停下脚步|点了点头|摇了摇头|咬牙|脸色|眼神|目光|拔剑|拔出|伸手|举起|冷声|沉声|轻声|淡淡地|平静地|紧张地|惊恐地|披着|提着|冲出|抓住|抓到|上前|淡金色的(?:眼眸|瞳仁|眸子)|深蓝色的(?:眼眸|瞳仁|眸子)|眼眸|瞳仁|眸子))/g;
+    /(?:^|[，,。！？!?；;\s“”"「」『』])((?![把将被向朝对从往在的])[一-龥]{2,4}?)(?=(?:说道|笑道|冷笑|轻笑|低声|压低声音|问道|反问|追问|喊道|怒吼|咆哮|低语|喃喃|叹了口气|叹息|皱眉|皱起眉头|挑眉|抬头|低头|转身|回头|迎(?:上前|上来|过去|了上来|向|着)|推开门|推门|走出|走进|走过来|走远|离开|停下脚步|点了点头|摇了摇头|咬牙|脸色|眼神|目光|拔剑|拔出|伸手|举起|冷声|沉声|轻声|淡淡地|平静地|紧张地|惊恐地|披着|提着|冲出|抓住|抓到|上前|淡金色的(?:眼眸|瞳仁|眸子)|深蓝色的(?:眼眸|瞳仁|眸子)|眼眸|瞳仁|眸子))/g;
 
 // 中文定语修饰的人名模式（严格要求后接人物专属动作/神态，杜绝“的小脸。”“的时候，”等普通名词误报）
 const CN_DE_ENTITY_RE =
@@ -109,6 +110,7 @@ const MODIFIER_WORDS = new Set([
 const MODIFIER_PHRASE_RE = /^(?:(?:自然|平静|平淡|冷静|缓慢|飞快|认真|严肃|紧张|惊恐|轻柔|小心|轻快|郑重|悄然|猛然|突兀|生硬|很快)地|(?:微微|缓缓|轻轻|静静|淡淡|慢慢|悄悄|偷偷|下意识|忍不住|连忙|重新|顺手|随手)[一-龥]{1,4}|(?:低声|轻声|冷声|沉声|大声|亲口|突然|忽然|刚刚)(?:[地的]|[问说笑答喊道]{1,2})?)$/;
 const ACTION_PHRASE_RE = /^(?:([一-龥])[了一]\1|[仰低抬歪偏侧望眯抿咬提抱拉撑靠站坐蹲想着看笑折推握拿捏举伸抓盯垂听端摇点停等转穿披走跑跃迈眨顿闻摸拍叹说问][了着](?:[一-龥]{0,3})|[折推拉放拿看听笑喊走跑迈跳转抬低停翻摸伸退进][一-龥]{0,2}(?:一下|一声|一步|一眼|起来|下去|出来|进去|过来|过去)|(?:放在|搁在|摆在|落在|站在|坐在|望向|看向|转向)[一-龥]{0,4})$/;
 const FRAGMENT_NOISE_RE = /^(?:[我你他她它咱俺的了着把被地得][一-龥]+|[将对向朝从往在](?:纸|门|窗|桌|墙|地|远处|四周|身后|眼前)[一-龥]{0,3}|(?:窗外|门外|身后|四周|前方|远处)(?:看|望|走|瞧|张望)|(?:不|没|很|太|也|又|都|就|还|却|只|才|已|再|正)(?:[轻重低高冷热慢急]|[想问说看听站坐走笑哭忙要能会敢]|[一-龥]地)|[一二三四五六七八九十百千万半](?:[个双名位条张只件步声阵眼口次转]|[两三四五六七八九十百千万])[一-龥]{0,3}|[一-龥]+[们的了着吗呢吧啊哦嘛啦])$/;
+const NARRATIVE_FRAGMENT_RE = /^(?:(?:方才|刚才)?[那这](?:名|位|个|些|人)[一-龥]{0,2}|只(?:轻轻|微微|缓缓|静静|淡淡|稍稍)|带着[一-龥]{0,2}|又[将把][一-龥]{0,2}|[红橙黄绿青蓝紫黑白灰银金]{1,3}色)$/u;
 
 const EN_STOP_WORDS = new Set([
     'the', 'he', 'she', 'they', 'we', 'you', 'it', 'this', 'that', 'these', 'those', 'there', 'here',
@@ -133,8 +135,8 @@ function extractPlayerSelfAliases(chat = [], playerName = '') {
         if (cleanP) aliases.add(cleanP);
     }
     for (const msg of chat || []) {
-        if (!msg || !msg.is_user) continue;
-        const text = String(msg.mes ?? msg.content ?? '');
+        if (!msg || !msg.is_user || msg.is_system) continue;
+        const text = cleanMessageText(msg.mes ?? msg.content ?? '');
         if (!text) continue;
         // 提取玩家开局档案中声明的主角本名（如“主角身份：安娜塔西亚·谢韦尔斯卡娅”）
         const idMatch = text.match(/主角(?:身份|姓名|名字|名称)?[:：]\s*([一-龥A-Za-z·]{2,20})/);
@@ -166,7 +168,8 @@ export function isLikelyNonPersonNoise(name) {
         return clean.length < 3 || EN_STOP_WORDS.has(lower);
     }
     return STOP_ENTITY_WORDS.has(lower) || MODIFIER_WORDS.has(lower) ||
-        MODIFIER_PHRASE_RE.test(lower) || ACTION_PHRASE_RE.test(lower) || FRAGMENT_NOISE_RE.test(lower);
+        MODIFIER_PHRASE_RE.test(lower) || ACTION_PHRASE_RE.test(lower) ||
+        FRAGMENT_NOISE_RE.test(lower) || NARRATIVE_FRAGMENT_RE.test(lower);
 }
 
 function isValidEntityName(name, playerAliases = new Set(), ignoredSet = new Set()) {
@@ -262,7 +265,7 @@ export function proposeEntityCandidates({
         cleanedEntries.push({ msg, cleaned });
     }
     const combinedText = cleanedEntries.map((x) => x.cleaned).filter(Boolean).join('\n');
-    const normalizedText = roster.length ? normalizeCharacterName(combinedText) : '';
+    const normalizedText = normalizeCharacterName(combinedText);
 
     const candidateScores = new Map();
     const mvuMetaByName = new Map(); // name -> { aliases, location, presentHint }
@@ -328,19 +331,13 @@ export function proposeEntityCandidates({
         }
     }
 
-    for (const rawName of hostCharacterNames || []) {
-        const clean = String(rawName || '').trim();
-        if (WORLD_CARD_SUFFIX_RE.test(clean) && countOccurrences(combinedText, clean) === 0) continue;
-        addScore(clean, 10);
-    }
-
-    for (const { msg, cleaned } of cleanedEntries) {
-        if (!msg.is_user && msg.name) {
-            const spk = String(msg.name).trim();
-            if (!(WORLD_CARD_SUFFIX_RE.test(spk) && countOccurrences(combinedText, spk) === 0)) {
-                addScore(spk, 6);
-            }
-        }
+    const bodyNames = new Set();
+    const scoreBodyName = (name, delta, index) => {
+        const accepted = addScore(name, delta, index);
+        if (accepted) bodyNames.add(normalizeCharacterName(name));
+        return accepted;
+    };
+    for (const { cleaned } of cleanedEntries) {
         if (!cleaned) continue;
         if (hasUsableRoster) indexWordMentions(cleaned, recordMention);
         const folded = foldTraditionalChars(cleaned);
@@ -355,7 +352,7 @@ export function proposeEntityCandidates({
         while ((m = EXPLICIT_SPEAKER_RE.exec(cleaned)) !== null) {
             const cand = m[1] || m[2];
             if (cand && (m[1] || !/(?:说道|问道|答道|喊道|笑道|低语)$/.test(foldTraditionalChars(cand)))) {
-                addScore(cand, 6);
+                scoreBodyName(cand, 6);
             }
         }
 
@@ -366,14 +363,14 @@ export function proposeEntityCandidates({
             const skip = m[1].length - prefix.length >= 2 ? prefix.length : 0;
             const name = originalName(m, m[1]).slice(skip);
             const start = nameOffset(m, m[1]) + skip;
-            if (addScore(name, 2, start)) subjectSpans.push({ start, end: start + name.length });
+            if (scoreBodyName(name, 2, start)) subjectSpans.push({ start, end: start + name.length });
         }
 
         CN_DE_ENTITY_RE.lastIndex = 0;
         while ((m = CN_DE_ENTITY_RE.exec(folded)) !== null) {
             const cand = originalName(m, m[1]);
             if (hasUsableRoster || countOccurrences(combinedText, cand) >= 2) {
-                addScore(cand, 2, nameOffset(m, m[1]));
+                scoreBodyName(cand, 2, nameOffset(m, m[1]));
             }
         }
 
@@ -382,19 +379,31 @@ export function proposeEntityCandidates({
             // 避免从已识别的主语姓名中间另抓一个称呼。
             if (subjectSpans.some(({ start, end }) => start <= m.index && m.index < end)) continue;
             const cand = m[1] || m[2];
-            if (cand) addScore(originalName(m, cand), 2, nameOffset(m, cand));
+            if (cand) scoreBodyName(originalName(m, cand), 2, nameOffset(m, cand));
         }
 
         EN_SUBJECT_ACTION_RE.lastIndex = 0;
         while ((m = EN_SUBJECT_ACTION_RE.exec(cleaned)) !== null) {
-            addScore(m[1], 2, m.index);
+            scoreBodyName(m[1], 2, m.index);
         }
 
         EN_OBJECT_ADDRESSEE_RE.lastIndex = 0;
         while ((m = EN_OBJECT_ADDRESSEE_RE.exec(cleaned)) !== null) {
-            addScore(m[1], 2, nameOffset(m, m[1]));
+            scoreBodyName(m[1], 2, nameOffset(m, m[1]));
         }
         messageOffset += cleaned.length + 1;
+    }
+
+    const metadata = [
+        ...(hostCharacterNames || []).map((name) => ({ name, score: 10 })),
+        ...cleanedEntries.filter(({ msg }) => !msg.is_user).map(({ msg }) => ({ name: msg.name, score: 6 })),
+    ].filter(({ name }) => isValidEntityName(name, playerAliases, ignoredSet));
+    const metadataNames = new Set(metadata.map(({ name }) => normalizeCharacterName(name)));
+    const canUseSingleSpeaker = metadataNames.size === 1 && bodyNames.size === 0 &&
+        ![...mvuMetaByName.keys()].some((name) => normalizedText.includes(normalizeCharacterName(name)));
+    for (const { name, score } of metadata) {
+        const inBody = normalizedText.includes(normalizeCharacterName(name));
+        if (inBody || (canUseSingleSpeaker && !WORLD_CARD_SUFFIX_RE.test(String(name).trim()))) addScore(name, score);
     }
 
     const rawRanked = [...candidateScores.entries()]

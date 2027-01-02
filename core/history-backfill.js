@@ -8,9 +8,10 @@
  */
 
 import { shortHash } from './store.js';
+import { computeChatChain } from './branch-ledger.js';
 import { cleanMessageText, segmentEvents } from './context-framer.js';
 import { normalizeFact } from './knowledge-policy.js';
-import { extractSecretEntities, findMentionedCharacters, formatAutoSecretTitle, isNearDuplicateTruth } from './auto-discovery.js';
+import { equivalentCharacterNames, extractSecretEntities, findMentionedCharacters, formatAutoSecretTitle, isNearDuplicateTruth, normalizeCharacterName } from './auto-discovery.js';
 
 const HISTORY_SECRET_SIGNAL_RE =
     /(?:偷偷|悄悄|暗中|暗自|暗地|私下|私密|瞒着|隐瞒|秘密|密谋|背着|偷听|偷看|偷藏|偷走|潜入|下毒|投毒|毒死|谋杀|暗杀|陷害|嫁祸|伪造|假扮|伪装|谎称|编造|掩盖|销毁|毁尸|灭迹|真相|内幕|卧底|叛徒|内鬼|密信|密室|暗格|暗门|密钥|藏进|藏在|交易|约定|不可告人|别告诉|不要告诉|不能让.{0,8}知道|没人看见|无人看见|趁.{0,12}(?:不注意|不备|转身|离开|睡着)|心想|暗想|心中暗道|表面上.{0,16}(?:实则|其实))/iu;
@@ -21,6 +22,78 @@ const COVERT_ACTION_CUE_RE =
 const ENGLISH_SECRET_RE = /\b(?:secret(?:ly|s)?|whisper(?:ed|ing)?|hid|hidden|poison(?:ed|ing)?|conspir(?:acy|ed|ing)|cover[- ]?up|concealed|behind\b[^.!?\n]{0,45}\bback|unbeknownst)\b/iu;
 const SOLO_ACTION_RE = /(?:独自|单独|只身|没人看见|无人看见|趁.{0,20}(?:转身|背身|不注意|不备|离开|睡着)|背着|瞒着|偷(?:偷|藏)|悄悄.{0,20}(?:藏|溜|潜|下毒)|\b(?:alone|secretly\s+(?:hid|concealed|poisoned|slipped)|by (?:himself|herself|myself)|behind\b[^.!?\n]{0,45}\bback|unbeknownst)\b)/iu;
 const SHARED_ACTION_RE = /(?:一起|共同|联手|合谋|对.{1,14}(?:耳语|低语|低声)|(?:与|和|同).{1,20}(?:密谋|密谈|交易|约定|商定|商量)|低声(?:告诉|商量)|告诉了|交给了|\b(?:together|conspired\s+with|whispered\s+to|agreed|confided|told|handed)\b)/iu;
+
+const HOST_NOTICE_RE = /^(?:[【［\[]?\s*(?:系统(?:通知|消息|提示)?|system(?:\s+(?:notice|notification|message))?|notice|notification)\s*[:：】］\]]|(?:当前)?聊天(?:已|记录已|载入|加载|清除|切换)|(?:生成|请求|连接)(?:失败|错误|中止|已取消)|(?:new chat|chat (?:loaded|saved|cleared)|(?:generation|request|connection) (?:failed|aborted))\b)/iu;
+
+function isHiddenStoryFloor(msg, text = cleanMessageText(msg?.mes ?? msg?.content ?? '')) {
+    if (msg.is_user) return Boolean(text);
+    return text.length >= 16 && /\p{L}/u.test(text) && !HOST_NOTICE_RE.test(text);
+}
+
+function isHostSystemNotice(msg) {
+    return msg.extra?.type === 'system' || Boolean(msg.extra?.isSmallSys || msg.extra?.api_error);
+}
+
+// 历史候选必须绑定到包含隐藏正文的来源链，实时账本继续使用宿主原始消息。
+export function computeBackfillChain(chat, includeHiddenFloors = true) {
+    return computeChatChain(chat.map((msg) => {
+        if (!msg) return msg;
+        if (isHostSystemNotice(msg)) return null;
+        if (!msg.is_system) return msg;
+        return includeHiddenFloors && isHiddenStoryFloor(msg) ? { ...msg, is_system: false } : null;
+    }));
+}
+
+export function collectBackfillCharacters(ledger, directory, playerName) {
+    const tracked = (ledger.characters || []).map((ch) => ({
+        id: ch.id, name: ch.name, aliases: [...(ch.aliases || [])], isPlayer: ch.isPlayer,
+    }));
+    const external = new Map();
+    if (!directory?.available) return { characters: tracked, external };
+
+    const key = (name) => normalizeCharacterName(String(name || '').normalize('NFKC'));
+    const playerLabels = new Set([playerName, ...(directory.playerAliases || []),
+        ...tracked.filter((ch) => ch.isPlayer).flatMap((ch) => [ch.name, ...ch.aliases])].map(key));
+    const ignored = new Set((ledger.ignoredCharacterNames || []).map(key));
+    const roster = directory.characters.filter((entry) => typeof entry?.name === 'string' && key(entry.name) &&
+        !entry.isPlayer && !playerLabels.has(key(entry.name)));
+    const names = new Map();
+    const aliasCounts = new Map();
+    for (const { name, aliases } of roster) {
+        names.set(key(name), (names.get(key(name)) || 0) + 1);
+        for (const alias of new Set((aliases || []).map(key))) {
+            aliasCounts.set(alias, (aliasCounts.get(alias) || 0) + 1);
+        }
+    }
+
+    const characters = [...tracked];
+    const ids = new Set(tracked.map((ch) => ch.id));
+    for (const entry of roster) {
+        const name = String(entry.name || '').trim();
+        if (names.get(key(name)) !== 1 || ignored.has(key(name))) continue;
+        const aliases = [...new Set((entry.aliases || []).filter((alias) => {
+            const label = key(alias);
+            return label && !playerLabels.has(label) && !names.has(label) && aliasCounts.get(label) === 1;
+        }))].slice(0, 10);
+        const matches = tracked.filter((ch) => equivalentCharacterNames(ch.name, name) ||
+            (!names.has(key(ch.name)) && (aliases.some((alias) => equivalentCharacterNames(alias, ch.name)) ||
+                ch.aliases.some((alias) => equivalentCharacterNames(alias, name)))));
+        if (matches.length > 1 || matches[0]?.isPlayer) continue;
+        if (matches.length) {
+            const [owner] = matches;
+            owner.aliases = [...new Set([...owner.aliases, name, ...aliases])].filter((alias) => alias !== owner.name);
+            continue;
+        }
+        const baseId = 'hist_roster_' + shortHash(name);
+        let id = baseId;
+        for (let suffix = 2; ids.has(id); suffix++) id = baseId + '_' + suffix;
+        ids.add(id);
+        const character = { id, name, aliases };
+        external.set(id, character);
+        characters.push(character);
+    }
+    return { characters, external };
+}
 
 function historicalParticipants(event, characters) {
     if (SOLO_ACTION_RE.test(event.text) && !SHARED_ACTION_RE.test(event.text)) return [];
@@ -46,6 +119,7 @@ export function parseBackfillFloorRange(start, end, totalFloors, firstFloor = 1)
  */
 export function collectBackfillCandidates(chat = [], options = {}) {
     const arr = Array.isArray(chat) ? chat : [];
+    const { includeHiddenFloors = true } = options;
     const totalLen = arr.length;
     const mode = options.mode || 'recent_30';
     if (totalLen === 0 && mode !== 'custom') {
@@ -74,9 +148,10 @@ export function collectBackfillCandidates(chat = [], options = {}) {
 
     for (let floor = startFloor; floor <= endFloor; floor++) {
         const msg = arr[floor];
-        if (!msg || msg.is_system) continue;
+        if (!msg || isHostSystemNotice(msg) || (msg.is_system && !includeHiddenFloors)) continue;
         const rawText = String(msg.mes ?? msg.content ?? '').trim();
         if (rawText.length < 16) continue;
+        if (msg.is_system && !isHiddenStoryFloor(msg)) continue;
         scannedFloors += 1;
 
         const speaker = msg.is_user ? (options.playerName || '玩家') : (msg.name || '角色');
@@ -188,7 +263,9 @@ export function buildBackfillBatchProbes(batch = [], existingFacts = [], charact
 
         const participants = historicalParticipants(ev, characters);
         for (const [idx, ch] of participants.entries()) {
-            const name = [ch.name, ...(ch.aliases || []).slice(0, 4)].map((value) => String(value).slice(0, 60)).join(' / ');
+            const mentionedAliases = (ch.aliases || []).filter((alias) =>
+                findMentionedCharacters(ev.text, [{ name: alias }]).length > 0);
+            const name = [ch.name, ...mentionedAliases.slice(0, 4)].map((value) => String(value).slice(0, 60)).join(' / ');
             questions['bf_know_' + ev.bid + '_' + idx] = {
                 type: 'noul',
                 instructions: '只看历史片段 [' + ev.bid + ']。正文是否明确证明「' + name + '」当年亲手参与、亲眼目睹、亲耳听见完整秘密，或当时被明确告知完整秘密？',

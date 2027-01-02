@@ -108,7 +108,9 @@ function stripNoiseBlocks(text, legacyFingerprint) {
             }
         }
     }
-    return depth ? visible : visible + out.slice(afterRemoved);
+    if (!depth) visible += out.slice(afterRemoved);
+    const wrappedInput = /<本轮用户输入>([\s\S]*?)<\/本轮用户输入>/u.exec(visible);
+    return wrappedInput ? wrappedInput[1] : visible;
 }
 
 function stripHtmlTagsOnly(text, legacyFingerprint) {

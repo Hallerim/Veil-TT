@@ -1652,7 +1652,7 @@ test('v0.4.0-1: 两阶段语义实体门禁 + 长局安全 LRU 换位 + Critic L
     // 2. 两阶段语义实体门禁：放行真 NPC、拒识作品标题并记忆不再复问 + 长局安全 LRU 换位
     const cands = proposeEntityCandidates({
         hostCharacterNames: ['奇幻世界志'],
-        chat: [{ is_user: false, name: '奇幻世界志', mes: '古月方源冷笑道：“休想套我的话。”' }],
+        chat: [{ is_user: false, name: '奇幻世界志', mes: '【奇幻世界志】「卷首题辞。」\n古月方源冷笑道：“休想套我的话。”' }],
         existingCharacters: [],
     });
     const entProbes = buildAutoEntityVerificationProbes(cands);
@@ -6990,6 +6990,112 @@ test('历史扫描支持中途取消', async () => {
     assert.equal(callCount, 1);
 });
 
+test('五百楼老档只在历史回溯读取隐藏剧情，楼层改稿后旧答卷失效', async () => {
+    const { collectBackfillCandidates } = await import('../core/history-backfill.js');
+    const hiddenSecret = '暗中把铜铃藏进了灯塔底下的双层暗格';
+    const chat = Array.from({ length: 500 }, (_, floor) => ({
+        is_system: floor < 480,
+        name: '沈千帆',
+        mes: '潮水漫过河滩，岸上的风铃随风响了很久。',
+    }));
+    chat[3].mes = '沈千帆' + hiddenSecret + '，然后锁好门。';
+    chat[224] = { is_system: true, is_user: true, mes: '我背着店主悄悄把密信藏在第二层货箱底下。' };
+    chat[399] = { is_system: true, name: 'System', content: '信使私下约定，把半张地图交给南岸的守夜人。' };
+    chat[7] = { is_system: true, mes: '请查看秘密归档记录以验证数据是否完整。', extra: { type: 'system' } };
+    chat[8] = { is_system: true, mes: '请查看秘密归档记录以验证数据是否完整。', extra: { isSmallSys: true } };
+    chat[9] = { is_system: true, name: 'System', mes: '系统通知：隐藏秘密的权限设置已由扩展修改。' };
+    chat[10] = { is_system: true, name: 'System', mes: '——秘密日志——' };
+    chat[11] = { is_system: true, name: 'System', mes: '<thinking>显示秘密归档记录和权限诊断摘要。</thinking>' };
+    chat[499] = { is_user: true, mes: '我沿着岸边走进驿站。' };
+    const range = { mode: 'custom', startFloor: 0, endFloor: 479 };
+    const plan = collectBackfillCandidates(chat, range);
+    assert.equal(plan.totalFloorsScanned, 475);
+    assert.deepEqual(plan.batches.flat().map(({ floor }) => floor), [3, 224, 399]);
+    assert.equal(collectBackfillCandidates(chat, { ...range, includeHiddenFloors: false }).totalFloorsScanned, 0);
+    assert.equal(computeChatChain(chat)[3], null);
+    assert.doesNotMatch(buildDecisionContext({ chat, targetIndex: 499, contextTurns: 500 }).input, new RegExp(hiddenSecret, 'u'));
+
+    const calls = [];
+    const { runtime, setChat } = makeRuntimeHarness({
+        initialChat: chat, ttStore: createMockTTStore(),
+        decideImpl: ({ questions, input, purpose }) => {
+            calls.push({ input, purpose });
+            if (purpose !== 'backfill') return sceneFixtureAnswers(questions);
+            return { ok: true, answers: Object.fromEntries(Object.keys(questions).map((id) => [
+                id, { noul: id.startsWith('bf_pub_') ? 0.08 : 0.97 },
+            ])) };
+        },
+    });
+    await runtime.controller.updateSettings({ enabled: true, enableAutoDiscovery: false, endpoint: 'http://127.0.0.1:11434/v1' });
+    await runtime.loadLedgerForChat('chat_A');
+    assert.equal((await runtime.handlePreGeneration()).ok, true);
+    assert.ok(calls.length);
+    assert.ok(calls.every(({ input }) => !input.includes(hiddenSecret)));
+    const beforePost = calls.length;
+    setChat('chat_A', [...chat, chat[3]]);
+    assert.equal((await runtime.handlePostGeneration()).reason, 'not_assistant_message');
+    assert.equal(calls.length, beforePost);
+    setChat('chat_A', chat);
+    const { candidates, scannedFloors } = await runtime.controller.scanHistorySecrets(range);
+    assert.equal(scannedFloors, 475);
+    assert.deepEqual(candidates.map(({ floor }) => floor), [3, 224, 399]);
+    assert.ok(candidates.every(({ sourceNodeKey }) => sourceNodeKey));
+    const oldText = chat[3].mes;
+    chat[3].mes = '沈千帆暗中把铜铃埋进了石桥下的河床。';
+    await assert.rejects(runtime.controller.importBackfillSecrets(candidates), /结果已过期/u);
+    assert.equal(runtime.controller.getState().ledger.facts.length, 0);
+    chat[3].mes = oldText;
+    assert.equal((await runtime.controller.importBackfillSecrets(candidates)).importedCount, 3);
+});
+
+test('记忆召回标签只将玩家正文送进事件、历史上下文与实体提取，旧指纹保留原始清洗口径', async () => {
+    const { cleanMessageText } = await import('../core/context-framer.js');
+    const { getMessageContentFingerprint } = await import('../core/branch-ledger.js');
+    const { proposeEntityCandidates } = await import('../core/auto-discovery.js');
+    const { shortHash } = await import('../core/store.js');
+    const action = '我递给林晚晴一封信，请她转交给档案员。';
+    const tail = '以下输入的代码为接下来剧情相关记忆条目的对应的索引编码。\n【桑予墨】「噪声。」\n<meanwhile>索引条目内容</meanwhile>';
+    const mes = '以下是用户的本轮输入：\n<本轮用户输入>\n' + action + '\n</本轮用户输入>\n\n' + tail;
+    const msg = { is_user: true, name: '玩家', mes };
+    assert.equal(cleanMessageText(mes), action);
+    assert.equal(cleanMessageText('普通消息。\n' + tail.split('\n')[0]), '普通消息。\n' + tail.split('\n')[0]);
+    assert.equal(cleanMessageText('<thinking><本轮用户输入>私稿</本轮用户输入></thinking>公开正文'), '公开正文');
+    assert.ok(segmentEvents(mes, { isUser: true }).length > 0);
+    assert.match(buildDecisionContext({ chat: [msg] }).input, /<LATEST_ACTION>[\s\S]*林晚晴/u);
+    assert.doesNotMatch(buildDecisionContext({ chat: [msg, { is_user: true, mes: '我等她回复。' }] }).input,
+        /桑予墨|索引编码|索引条目内容|本轮用户输入/u);
+    const names = proposeEntityCandidates({ chat: [msg] }).map(({ name }) => name);
+    assert.ok(names.includes('林晚晴'));
+    assert.deepEqual(names, proposeEntityCandidates({ chat: [{ ...msg, mes: action }] }).map(({ name }) => name));
+    const oldCleaned = [mes.slice(0, mes.indexOf('\n<meanwhile>')), '[平行幕后场景]\n索引条目内容'].join('\n\n');
+    assert.equal(getMessageContentFingerprint(msg), shortHash('U|玩家|s0|' + oldCleaned));
+});
+
+test('无名录长局过滤零正文卡壳与动作残词，并保留单人卡、真名和有正文的宿主名', async () => {
+    const { proposeEntityCandidates, isLikelyNonPersonNoise } = await import('../core/auto-discovery.js');
+    const shell = '在雾散之前';
+    const names = ['杨过', '来福', '林晚晴', 'Lancer', 'Caster', '莉薇娅'];
+    const snippets = [
+        '杨过迎上前，来福转身，林晚晴问道：“找谁？”莉薇娅说道：“我在这里。”',
+        'Lancer replied. Caster smiled.',
+        '只轻轻点了点头，带着她走进，柔和低声，推门转身，温声说道，笑意淡淡地散开。',
+        '那名点了点头，方才那名回头，蓝紫色眼眸，又将转身，擦干后低声。',
+    ];
+    const chat = Array.from({ length: 240 }, (_, index) => ({ name: shell, mes: snippets[index % snippets.length] }));
+    const options = { chat, maxCandidates: 20 };
+    for (const hostCharacterNames of [[], [shell, '雨后钟声']]) {
+        const found = proposeEntityCandidates({ ...options, hostCharacterNames }).map(({ name }) => name);
+        assert.deepEqual(new Set(found), new Set(names));
+    }
+    const noise = ['只轻轻', '带着她', '柔和', '推门', '温声', '笑意', '那名', '方才那名', '蓝紫色', '又将', '擦干后'];
+    assert.ok(noise.every(isLikelyNonPersonNoise));
+    assert.ok(names.every((name) => !isLikelyNonPersonNoise(name)));
+    assert.equal(proposeEntityCandidates({ hostCharacterNames: ['曲舟'], chat: [{ name: '曲舟', mes: '“好，我来了。”' }] })[0]?.name, '曲舟');
+    assert.equal(proposeEntityCandidates({ hostCharacterNames: ['海角设定集'], chat: [{ name: '海角设定集', mes: '水位逐渐上涨。' }] }).length, 0);
+    assert.ok(proposeEntityCandidates({ hostCharacterNames: ['曲舟'], chat: [...chat.slice(-4), { mes: '一旁还有曲舟。' }] })
+        .some(({ name }) => name === '曲舟'));
+});
+
 test('自动秘密置顶保护免疫 16 条淘汰上限且支持取消置顶与撤销', async () => {
     const { materializeLedgerState } = await import('../core/branch-ledger.js');
     const chat = Array.from({ length: 20 }, (_, i) => ({
@@ -7518,6 +7624,155 @@ test('扫描后合并两次、删人和拒用建议皆按导入时角色身份�
     assert.deepEqual(Object.keys(current.initialBeliefs), ['master::' + candidate.id]);
     assert.equal(getBelief(current, 'master', candidate.id).knowsTruth, true);
     assert.equal(getBelief(current, 'master', 'opt_out').awareness, 'unaware');
+});
+
+test('空账本回溯以名录外号找到知情者，确认导入原子登记且不暴露真相或判别明细', async () => {
+    const privateMarker = 'fixture-private-roster-column';
+    const chat = [
+        { is_system: true, mes: '<meanwhile>灰鹭与木桥私下约定，将失踪船只的名单放进停用的红色钟箱。</meanwhile>' },
+        { mes: '<meanwhile>飞絮和蓝铃密谋，把搜出的石板交给山脚无人值守的抄写室。</meanwhile>' },
+        { is_user: true, mes: '我推开旅店的门，问附近哪里有空房。' },
+    ];
+    const directory = { available: true, playerAliases: ['木桥'], characters: [
+        { name: '曲舟', aliases: ['舟子', '摆渡人', '小曲', '船工', '灰鹭'], presentHint: true, secret: privateMarker },
+        { name: '陆小满', aliases: ['飞絮'], location: privateMarker },
+        { name: '乔星野', aliases: ['蓝铃'], thoughts: privateMarker },
+        { name: '玩家化名', aliases: ['木桥'], isPlayer: true },
+        { name: '钟山', aliases: ['灰鹭旧友'], description: privateMarker },
+    ] };
+    const writes = [];
+    const requests = [];
+    const { runtime, prompts } = makeRuntimeHarness({
+        initialChat: chat,
+        ttStore: createMockTTStore({}, { onSet: (key) => writes.push(key) }),
+        hostOverrides: { extractExternalCharacterDirectory: () => directory },
+        decideImpl: ({ questions, purpose, input }) => {
+            requests.push(JSON.stringify({ questions, input }));
+            if (purpose !== 'backfill') return sceneFixtureAnswers(questions);
+            return { ok: true, answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { noul: 0.96 }])) };
+        },
+    });
+    await runtime.controller.updateSettings({ enabled: true, enableAutoDiscovery: false, endpoint: 'http://127.0.0.1:11434/v1' });
+    await runtime.loadLedgerForChat('chat_A');
+    const current = () => runtime.controller.getState().ledger;
+    assert.equal(current().characters.length, 0);
+    const { candidates: [first, second] } = await runtime.controller.scanHistorySecrets();
+    assert.deepEqual(first.knownCharNames, ['曲舟']);
+    assert.deepEqual(second.knownCharNames, ['陆小满', '乔星野']);
+    assert.match(requests[0], /曲舟 \/ 灰鹭/u);
+    assert.doesNotMatch(requests[0], /fixture-private-roster-column|玩家化名|灰鹭旧友/u);
+    assert.equal(current().characters.length, 0);
+    assert.equal(current().facts.length, 0);
+
+    writes.length = 0;
+    const response = await runtime.controller.importBackfillSecrets([
+        { ...first, knownCharIds: [...first.knownCharIds, ...second.knownCharIds] },
+        { ...second, applyKnownCharacters: false },
+    ]);
+    assert.equal(response.importedCount, 2);
+    assert.equal(writes.filter((key) => key.includes('/ledgers/')).length, 1);
+    const [owner] = current().characters;
+    assert.deepEqual(current().characters.map(({ name }) => name), ['曲舟']);
+    assert.equal(owner.discoveredByMvu, true);
+    assert.equal(owner.present, false);
+    assert.ok(owner.aliases.includes('灰鹭'));
+    assert.equal(getBelief(current(), owner.id, first.id).knowsTruth, true);
+    assert.equal(getBelief(current(), owner.id, second.id).awareness, 'unaware');
+    await runtime.controller.togglePresence(owner.id);
+    assert.equal((await runtime.handlePreGeneration()).ok, true);
+    assert.ok(runtime.controller.getState().decisionTraces.preGen);
+    const report = JSON.stringify(runtime.controller.buildDiagnosticsReport());
+    for (const payload of [report, JSON.stringify(prompts)]) {
+        assert.doesNotMatch(payload, /红色钟箱|停用的红色钟箱|无人值守的抄写室|fixture-private-roster-column|decisionTraces|bf_know_/u);
+    }
+    await runtime.controller.undoLastLedgerReplace();
+    assert.equal(current().facts.length, 0);
+    assert.equal(current().characters.length, 0);
+    assert.deepEqual(current().initialBeliefs, {});
+});
+
+test('状态总览直达接口配置，进阶控件默认折叠且编辑请求头后换来源会清空旧值', async () => {
+    const { createVeilUI } = await import('../ui/panel.js');
+    const settings = { ...DEFAULT_SETTINGS, endpoint: 'https://example.test/v1', customHeadersJson: '{"X-Example":"old-fixture"}' };
+    const state = { settings, hasApiKey: true, needsApiKeyRebind: false, chatId: 'test',
+        ledger: createEmptyBranchLedger('test'), scene: {}, metrics: {}, lastProjection: {} };
+    const nodes = new Map();
+    const body = {
+        set innerHTML(value) { this.markup = value; nodes.clear(); },
+        querySelector(id) {
+            if (!nodes.has(id)) {
+                const handlers = new Map();
+                nodes.set(id, {
+                    value: '', open: false,
+                    addEventListener(type, fn) {
+                        if (!handlers.has(type)) handlers.set(type, []);
+                        handlers.get(type).push(fn);
+                    },
+                    emit(type) { return Promise.all((handlers.get(type) || []).map((fn) => fn({ currentTarget: this, target: this }))); },
+                });
+            }
+            return nodes.get(id);
+        },
+        querySelectorAll: () => [],
+    };
+    const modal = {
+        classList: { add() {}, contains: () => true },
+        querySelector: (id) => id === '#veil_tab_content' ? body : null,
+        querySelectorAll: () => [],
+    };
+    const previous = globalThis.document;
+    globalThis.document = { getElementById: () => modal };
+    const writes = [];
+    const ui = createVeilUI({ getState: () => state, async updateSettings(patch) { writes.push(patch); } });
+    try {
+        ui.openModal('overview');
+        assert.match(body.markup, /勾选「启用 Veil」并保存/u);
+        state.settings.enabled = true;
+        state.hasApiKey = false;
+        ui.openModal('overview');
+        assert.match(body.markup, /请填写 API Key 并保存/u);
+        state.hasApiKey = true;
+        state.needsApiKeyRebind = true;
+        ui.openModal('overview');
+        assert.match(body.markup, /请为新地址重新填写 API Key/u);
+        await body.querySelector('#veil_overview_settings').emit('click');
+        const [main, advanced] = body.markup.split(/<details[^>]*id="veil_advanced_settings"/u);
+        assert.match(advanced, /^\s*>/u);
+        for (const id of ['veil_chk_enabled', 'veil_chk_auto', 'veil_set_endpoint', 'veil_fetch_models_btn',
+            'veil_set_model', 'veil_set_keys', 'veil_save_settings_btn']) assert.ok(main.includes('id="' + id + '"'), id);
+        for (const id of ['veil_set_critic_model', 'veil_set_protocol', 'veil_set_proxy', 'veil_set_custom_headers',
+            'veil_chk_shadow', 'veil_set_projection_tone', 'veil_chk_auto_retry', 'veil_chk_auto_epistemic', 'veil_chk_ai_ingest',
+            'veil_chk_wi', 'veil_chk_contrast', 'veil_set_turns', 'veil_set_critic_threshold', 'veil_export_settings_btn',
+            'veil_import_settings_btn']) {
+            assert.ok(advanced.includes('id="' + id + '"'), id);
+            assert.ok(!main.includes('id="' + id + '"'), id);
+        }
+        const get = (id) => body.querySelector('#veil_' + id);
+        get('advanced_settings').open = true;
+        await get('advanced_settings').emit('toggle');
+        get('set_endpoint').value = settings.endpoint;
+        get('set_custom_headers').value = '{"X-Example":"edited-fixture"}';
+        await get('set_custom_headers').emit('input');
+        get('set_critic_threshold').value = '0.83';
+        await get('save_settings_btn').emit('click');
+        assert.equal(writes[0].customHeadersJson, '{"X-Example":"edited-fixture"}');
+        assert.equal(writes[0].criticThreshold, 0.83);
+        assert.match(body.markup, /id="veil_advanced_settings" open/u);
+
+        get('set_endpoint').value = 'https://example.net/v1';
+        get('set_custom_headers').value = settings.customHeadersJson;
+        await get('set_endpoint').emit('input');
+        assert.equal(get('set_custom_headers').value, '');
+        await get('save_settings_btn').emit('click');
+        assert.equal(Object.hasOwn(writes[1], 'customHeadersJson'), false);
+        state.needsApiKeyRebind = false;
+        state.hasApiKey = false;
+        state.settings.endpoint = 'http://127.0.0.1:11434/v1';
+        ui.openModal('overview');
+        assert.doesNotMatch(body.markup, /去接口配置/u);
+    } finally {
+        globalThis.document = previous;
+    }
 });
 
 test('学习探针的下划线组合不会复用其他角色和秘密的答卷', () => {
