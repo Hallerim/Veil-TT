@@ -6894,3 +6894,195 @@ test('L3 预留落盘时切聊并切回，重试额度不消耗', async () => {
     assert.equal((await runtime.handlePostGeneration()).autoRetried, true);
     assert.equal(retries, 1);
 });
+
+test('v1.7.0 历史老秘密两阶段回溯扫描跳过寒暄、验真去重并支持勾选导入自动置顶与撤销', async () => {
+    const { collectBackfillCandidates } = await import('../core/history-backfill.js');
+    const chat = [
+        { is_user: true, mes: '早上好，今天天气真不错，我们去食堂吃个早饭吧。' },
+        { is_user: false, name: '林晚晴', mes: '好的，我刚好想喝豆浆。' },
+        {
+            is_user: true,
+            mes: '趁林晚晴转身去买豆浆的功夫，我偷偷把一枚沾血的青铜钥匙藏进了铁皮书架的夹层里，决定绝不告诉任何人。',
+        },
+        {
+            is_user: false,
+            name: '系统叙述',
+            mes: '<meanwhile>在城北废仓库里，黑衣人与沈千帆私下达成交易，准备午夜潜入资料室销毁全部档案。</meanwhile>',
+        },
+    ];
+    const plan = collectBackfillCandidates(chat, { mode: 'recent_20', existingFacts: [] });
+    assert.equal(plan.totalFloorsScanned, 3);
+    assert.equal(plan.totalCandidates, 2);
+
+    const { runtime } = makeRuntimeHarness({
+        initialChat: chat,
+        ttStore: createMockTTStore(),
+        decideImpl: async ({ questions }) => {
+            const answers = {};
+            for (const qId of Object.keys(questions)) {
+                if (qId.startsWith('bf_real_')) answers[qId] = { noul: 0.95 };
+                else if (qId.startsWith('bf_sec_')) answers[qId] = { noul: 0.93 };
+                else if (qId.startsWith('bf_pub_')) answers[qId] = { noul: 0.08 };
+            }
+            return { ok: true, answers, latencyMs: 120, protocol: 'decisions' };
+        },
+    });
+    await runtime.controller.updateSettings({ enabled: true, endpoint: 'http://127.0.0.1:11434/v1' });
+    await runtime.loadLedgerForChat('chat_A');
+    const progressEvents = [];
+    const scanRes = await runtime.controller.scanHistorySecrets({
+        mode: 'recent_20',
+        onProgress: (p) => progressEvents.push(p),
+    });
+    assert.equal(scanRes.ok, true);
+    assert.equal(scanRes.candidates.length, 2);
+    assert.ok(progressEvents.length >= 1);
+
+    const imp = await runtime.controller.importBackfillSecrets(scanRes.candidates);
+    assert.equal(imp.importedCount, 2);
+    const factsAfter = runtime.controller.getState().ledger.facts;
+    assert.equal(factsAfter.length, 2);
+    assert.ok(factsAfter.every((f) => f.pinned === true));
+
+    // 重复导入幂等去重
+    const impAgain = await runtime.controller.importBackfillSecrets(scanRes.candidates);
+    assert.equal(impAgain.importedCount, 0);
+
+    // 支持一键撤销
+    await runtime.controller.undoLastLedgerReplace();
+    assert.equal(runtime.controller.getState().ledger.facts.length, 0);
+});
+
+test('v1.7.0 历史扫描支持中途取消且切聊安全中止', async () => {
+    const chat = Array.from({ length: 14 }, (_, i) => ({
+        is_user: i % 2 === 0,
+        mes: `第${i + 1}楼：趁大家不注意，我偷偷把编号${i + 1}的密信藏进地砖底下的暗格里。`,
+    }));
+    let callCount = 0;
+    const { runtime } = makeRuntimeHarness({
+        initialChat: chat,
+        ttStore: createMockTTStore(),
+        decideImpl: async ({ questions, signal }) => {
+            callCount += 1;
+            if (callCount === 1) {
+                runtime.controller.cancelHistoryBackfill();
+            }
+            assert.equal(signal?.aborted, true);
+            return { ok: false, aborted: true, error: 'aborted' };
+        },
+    });
+    await runtime.controller.updateSettings({ enabled: true, endpoint: 'http://127.0.0.1:11434/v1' });
+    await runtime.loadLedgerForChat('chat_A');
+    const res = await runtime.controller.scanHistorySecrets({ mode: 'recent_20' });
+    assert.equal(res.aborted, true);
+    assert.equal(callCount, 1);
+});
+
+test('v1.7.0 自动秘密置顶保护免疫 16 条淘汰上限且支持取消置顶与撤销', async () => {
+    const { materializeLedgerState } = await import('../core/branch-ledger.js');
+    const chat = Array.from({ length: 20 }, (_, i) => ({
+        is_user: true,
+        mes: `第${i + 1}轮秘密行动 ${i + 1}`,
+    }));
+    const ledger = createEmptyBranchLedger('pin_chat');
+    ledger.characters.push({ id: 'c1', name: '苏晚晴', present: false });
+    const chain = computeChatChain(chat);
+    for (let i = 0; i < 18; i++) {
+        commitNodeDelta(
+            ledger,
+            chain[i].nodeKey,
+            {
+                messageIndex: i,
+                source: 'user',
+                addedFacts: [
+                    {
+                        id: `auto_pin_${i}`,
+                        title: `秘密 ${i}`,
+                        truth: `第 ${i} 号核心秘闻内容`,
+                        autoDiscovered: true,
+                        pinned: i === 0,
+                    },
+                ],
+            },
+            { chatArr: chat },
+        );
+    }
+    const mat = materializeLedgerState(ledger, chat);
+    assert.ok(mat.activeFacts.some((f) => f.id === 'auto_pin_0'), '置顶的第 0 号老秘密应免疫 16 条淘汰');
+    assert.equal(mat.activeFacts.filter((f) => !f.pinned).length, 16, '未置顶自动秘密维持 16 条上限');
+
+    // 通过 runtime 切换置顶并撤销
+    const { runtime } = makeRuntimeHarness({ initialChat: chat, ttStore: createMockTTStore() });
+    await runtime.loadLedgerForChat('chat_A');
+    await runtime.controller.addFact({ title: '核心旧密', truth: '当年真正纵火的人是管家。' });
+    const fId = runtime.controller.getState().ledger.facts[0].id;
+    assert.equal(await runtime.controller.setFactPinned(fId, true), true);
+    assert.equal(runtime.controller.getState().ledger.facts[0].pinned, true);
+    await runtime.controller.undoLastLedgerReplace();
+    assert.equal(runtime.controller.getState().ledger.facts[0].pinned, false);
+});
+
+test('v1.7.0 决策模型判别明细记录生成前与审计逐题打分，切聊清空且绝不泄露进诊断报告', async () => {
+    const chat = [
+        { is_user: true, mes: '我心里想：千万别暴露地下室的密钥。' },
+        { is_user: false, name: '卫兵', mes: '卫兵说：「我知道国王是公爵毒死的！」' },
+    ];
+    const { runtime, setChat } = makeRuntimeHarness({
+        initialChat: chat,
+        ttStore: createMockTTStore(),
+        decideImpl: async ({ questions }) => {
+            const answers = {};
+            for (const qId of Object.keys(questions)) {
+                if (qId === 'sc_reality') answers[qId] = { choice: 'main_reality', confidence: 0.96 };
+                else if (qId.startsWith('ep_pres_')) answers[qId] = { noul: 0.94 };
+                else if (qId.startsWith('cr_lk_')) answers[qId] = { noul: 0.98 };
+                else if (qId === 'cr_mind_reading') answers[qId] = { noul: 0.03 };
+                else answers[qId] = { noul: 0.05 };
+            }
+            return { ok: true, answers, latencyMs: 321, protocol: 'decisions', usage: { inputTokens: 888 } };
+        },
+    });
+    await runtime.controller.updateSettings({
+        enabled: true,
+        endpoint: 'http://127.0.0.1:11434/v1',
+        enableAutoDiscovery: false,
+        enablePostCritic: true,
+        enableAssistantIngestion: false,
+    });
+    await runtime.loadLedgerForChat('chat_A');
+    await runtime.controller.importLedgerJson(JSON.stringify(createDemoMysteryPreset('chat_A')));
+
+    await runtime.handlePreGeneration(chat.slice(0, 1));
+    await runtime.controller.runManualCriticNow();
+
+    const st = runtime.controller.getState();
+    assert.ok(st.decisionTraces.preGen, '应记录生成前判别明细');
+    assert.equal(st.decisionTraces.preGen.latencyMs, 321);
+    assert.ok(st.decisionTraces.preGen.items.some((i) => i.category === '在场判定' && i.scoreText === '94%'));
+
+    assert.ok(st.decisionTraces.critic, '应记录审计判别明细');
+    assert.ok(st.decisionTraces.critic.items.some((i) => i.category === '越权审计' && i.verdict === '疑似越权'));
+    assert.ok(st.decisionTraces.critic.items.some((i) => i.category === '防读心' && i.verdict === '未读心'));
+
+    // 脱敏诊断报告绝对不包含 decisionTraces 或任何剧情/秘密文本
+    const diagText = JSON.stringify(runtime.controller.buildDiagnosticsReport());
+    assert.doesNotMatch(diagText, /decisionTraces|国王毒酒案|卫兵|地下室/);
+
+    // 切聊必须清空明细，防跨聊串台
+    setChat('chat_B', []);
+    await runtime.loadLedgerForChat('chat_B');
+    const stB = runtime.controller.getState();
+    assert.equal(stB.decisionTraces.preGen, null);
+    assert.equal(stB.decisionTraces.critic, null);
+});
+
+test('v1.7.0 以与此同时或时间开头的长剧情段落不被标题正则误吞', async () => {
+    const { segmentEvents } = await import('../core/context-framer.js');
+    const evs = segmentEvents(
+        '【与此同时】\n<meanwhile>与此同时，在城北废弃钟楼的密室里，黑衣管家私下销毁了档案。</meanwhile>',
+        { speaker: '旁白', isUser: false, maxEvents: 10 },
+    );
+    assert.equal(evs.length, 1);
+    assert.equal(evs[0].scene, 'meanwhile');
+    assert.match(evs[0].text, /黑衣管家私下销毁了档案/u);
+});

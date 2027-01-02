@@ -269,7 +269,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
     const recent = [options.latestText, ...(options.recentTexts || [])].map((text) => String(text || '').normalize('NFKC').toLowerCase());
     const turn = Number(options.messageIndex);
     const rank = (fact) => {
-        let score = fact.autoDiscovered ? 0 : 12;
+        let score = (fact.autoDiscovered ? 0 : 12) + (fact.pinned ? 16 : 0);
         const evidence = String(fact.summary || fact.truth || '').split(/[，。！？：；,.;!?]+/u)
             .map((part) => part.trim()).filter((part) => part.length >= 4 && part.length <= 40);
         const labels = [fact.title, fact.publicLabel, ...(fact.entities || []), ...evidence]

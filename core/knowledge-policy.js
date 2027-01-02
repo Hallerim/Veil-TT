@@ -163,6 +163,7 @@ export function normalizeFact(raw = {}) {
         clues,
         falseNarrative: String(raw.falseNarrative || '').trim(),
         archived: raw.archived === true,
+        pinned: raw.pinned === true,
         ...(Number.isSafeInteger(raw.originTurn) && raw.originTurn >= 0 ? { originTurn: raw.originTurn } : {}),
         ...(Number.isFinite(raw.restoredAt) && raw.restoredAt > 0 ? { restoredAt: raw.restoredAt } : {}),
         sensitivity: raw.sensitivity === 'public' ? 'public' : 'secret',

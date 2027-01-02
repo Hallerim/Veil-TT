@@ -27,7 +27,7 @@ const STORY_EXTRACT_RE = /<(?:story)\b[^>]*>([\s\S]*?)<\/(?:story)>/gi;
 const MEANWHILE_EXTRACT_RE = /<(meanwhile|parallel_world|parallel_scene)\b[^>]*>([\s\S]*?)<\/\1>/gi;
 const MEANWHILE_TAGS = new Set(['meanwhile', 'parallel_world', 'parallel_scene']);
 const OOC_LINE_RE = /^\s*(?:\(\s*OOC|\[\s*OOC|（\s*OOC|\/\/\s*OOC|OOC\s*[:：])/i;
-const HEADER_LINE_RE = /^\s*(?:(?:[#*=\-—·◆●✿★■【\[]*\s*)?(?:公元?\d{4}年|第[一二三四五六七八九十百0-9]+[卷章幕节回]|时间[:：]|地点[:：]|场景[:：]|Chapter\s+\d+)|[✿◆●★■—\-=\s]*与此同时[—\-=。.\s]*|[一-龥]{2,6}·[一-龥·]{2,14}[。.]?\s*$)/i;
+const HEADER_LINE_RE = /^\s*(?:(?:[#*=\-—·◆●✿★■【\[]*\s*)?(?:(?:公元?\d{4}年|第[一二三四五六七八九十百0-9]+[卷章幕节回]|时间[:：]|地点[:：]|场景[:：]|Chapter\s+\d+)[^\n。！？!?]{0,28}$)|[✿◆●★■—\-=【\[\s]*与此同时[—\-=。.\s】\]]*$|[一-龥]{2,6}·[一-龥·]{2,14}[。.]?\s*$)/i;
 const INNER_HINT_RE = /(?:心中暗想|心想|心里想|暗自思忖|内心独白|暗暗想到|心里暗暗|心里却|心里暗想|心道|腹诽|心里默念|thought to (?:himself|herself|themselves)|mentally)/i;
 const SPEECH_RESUME_RE = /(?:随后|接着|然后|随即|又|转头|抬头|开口|连忙|故意|大声|低声|冷笑|微笑)?(?:说道|说|喊道|喊|道|问道|问|答道|回道|叫道|低语|笑说|冷声说|开口说|喊了一句)\s*[:：]?\s*(?=[“"「『])/;
 const QUOTE_RE = /[“"「『]([^”"」』]{2,})[”"」』]/;

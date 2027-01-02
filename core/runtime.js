@@ -37,6 +37,12 @@ import {
     proposeEntityCandidates,
 } from './auto-discovery.js';
 import {
+    buildBackfillBatchProbes,
+    buildFactFromBackfillCandidate,
+    collectBackfillCandidates,
+    evaluateBackfillBatch,
+} from './history-backfill.js';
+import {
     beliefKey,
     buildEpistemicProjection,
     buildEpistemicUpdateProbes,
@@ -132,6 +138,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     let lastProjectionSwipeRules = [];
     let lastCritic = null;
     let latestCriticRequestId = 0;
+    let lastPreGenTrace = null;
+    let lastCriticTrace = null;
     let lastWiAudit = null;
     let nativeWiAuditId = 0;
     let nativeWiAbort = null;
@@ -157,6 +165,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     let preGenAbort = null;
     let postGenAbort = null;
     let manualCriticAbort = null;
+    let backfillAbort = null;
     let manualCriticVetoNode = '';
     let activePostGenPromise = null;
     let activePostGenNodeKey = '';
@@ -223,6 +232,146 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         }
     }
 
+    function formatTracePct(val) {
+        if (typeof val !== 'number' || !Number.isFinite(val)) return '—';
+        return `${Math.round(val * 100)}%`;
+    }
+
+    function buildDecisionTrace(stage, {
+        model = '',
+        protocol = '',
+        latencyMs = 0,
+        inputTokens = 0,
+        questions = {},
+        probeMap = {},
+        answers = {},
+        ledger = null,
+        sceneSummary = null,
+        criticResult = null,
+        cached = false,
+        error = '',
+    } = {}) {
+        const charById = new Map((ledger?.characters || []).map((c) => [c.id, c.name]));
+        const factById = new Map((ledger?.facts || []).map((f) => [f.id, f.title]));
+        const items = [];
+        const totalQuestions = Object.keys(questions || {}).length;
+        const answeredCount = Object.keys(answers || {}).length;
+
+        if (stage === 'pregen') {
+            if (sceneSummary?.realityLayer) {
+                const rc = answers?.sc_reality?.confidence;
+                items.push({
+                    category: '场景层',
+                    label: `现实层级：${sceneSummary.realityLayer}`,
+                    scoreText: formatTracePct(rc),
+                    verdict: sceneSummary.realityAccepted === false ? '非主现实' : '主现实',
+                    tone: sceneSummary.realityAccepted === false ? 'warn' : 'ok',
+                });
+            }
+            for (const [qId, info] of Object.entries(probeMap || {})) {
+                const ans = answers?.[qId];
+                if (!info) continue;
+                if (info.kind === 'presence' || info.kind === 'auto_entity_mvu_presence' || info.kind === 'auto_entity_presence') {
+                    const name = info.name || charById.get(info.charId || info.candId) || info.charId || info.candId;
+                    const p = ans?.noul;
+                    items.push({
+                        category: '在场判定',
+                        label: `${name}${info.kind === 'auto_entity_mvu_presence' ? '（名录）' : ''}`,
+                        scoreText: formatTracePct(p),
+                        verdict: typeof p === 'number' ? (p >= 0.65 ? '在场' : p <= 0.40 ? '离场' : '保持原态') : '缺答',
+                        tone: typeof p === 'number' ? (p >= 0.65 ? 'ok' : p <= 0.40 ? 'muted' : 'warn') : 'warn',
+                    });
+                } else if (info.kind === 'auto_entity_verify') {
+                    const p = ans?.noul;
+                    items.push({
+                        category: '人物验真',
+                        label: info.name || info.candId,
+                        scoreText: formatTracePct(p),
+                        verdict: typeof p === 'number' ? (p >= 0.84 ? '确认人物' : p <= 0.45 ? '拦截噪声' : '暂不入账') : '缺答',
+                        tone: typeof p === 'number' ? (p >= 0.84 ? 'ok' : 'muted') : 'warn',
+                    });
+                } else if (info.kind === 'auto_secret_main' || info.kind === 'auto_secret_mw') {
+                    const p = ans?.noul;
+                    items.push({
+                        category: info.kind === 'auto_secret_mw' ? '幕后捕获' : '私密捕获',
+                        label: `${info.eventId} · ${String(info.text || '').slice(0, 20)}`,
+                        scoreText: formatTracePct(p),
+                        verdict: typeof p === 'number' ? (p >= 0.78 ? '捕获秘密' : '普通剧情') : '缺答',
+                        tone: typeof p === 'number' && p >= 0.78 ? 'warn' : 'muted',
+                    });
+                } else if (info.kind === 'learn') {
+                    const ch = ans?.choice || 'none';
+                    if (ch !== 'none') {
+                        const cName = charById.get(info.charId) || info.charId;
+                        const fTitle = factById.get(info.factId) || info.factId;
+                        items.push({
+                            category: '认知变化',
+                            label: `${cName} × ${fTitle}`,
+                            scoreText: formatTracePct(ans?.confidence),
+                            verdict: String(ch).startsWith('misled_') ? '听信托词' : ch,
+                            tone: 'ok',
+                        });
+                    }
+                }
+            }
+        } else {
+            for (const [qId, info] of Object.entries(probeMap || {})) {
+                const ans = answers?.[qId];
+                if (!info) continue;
+                const p = ans?.noul;
+                const threshold = Number(settings.criticThreshold) || 0.72;
+                if (info.kind === 'epistemic_leak') {
+                    items.push({
+                        category: '越权审计',
+                        label: `${info.charName || info.charId} × ${info.factTitle || info.factId}`,
+                        scoreText: formatTracePct(p),
+                        verdict: typeof p === 'number' ? (p >= threshold ? '疑似越权' : '守口如瓶') : '缺答',
+                        tone: typeof p === 'number' ? (p >= threshold ? 'err' : 'ok') : 'warn',
+                    });
+                } else if (info.kind === 'mind_reading') {
+                    items.push({
+                        category: '防读心',
+                        label: info.floorLabel ? `偷听内心（${info.floorLabel}）` : '偷听玩家内心独白',
+                        scoreText: formatTracePct(p),
+                        verdict: typeof p === 'number' ? (p >= threshold ? '疑似读心' : '未读心') : '缺答',
+                        tone: typeof p === 'number' ? (p >= threshold ? 'err' : 'ok') : 'warn',
+                    });
+                } else if (info.kind === 'parallel_scene_leak') {
+                    items.push({
+                        category: '防串场',
+                        label: '平行幕后场景串台检查',
+                        scoreText: formatTracePct(p),
+                        verdict: typeof p === 'number' ? (p >= threshold ? '疑似串场' : '隔离正常') : '缺答',
+                        tone: typeof p === 'number' ? (p >= threshold ? 'err' : 'ok') : 'warn',
+                    });
+                } else if (info.kind === 'agency_violation') {
+                    items.push({
+                        category: '代操检查',
+                        label: '代写玩家行动/心理',
+                        scoreText: formatTracePct(p),
+                        verdict: typeof p === 'number' ? (p >= threshold ? '疑似代操' : '正常') : '缺答',
+                        tone: typeof p === 'number' ? (p >= threshold ? 'warn' : 'ok') : 'warn',
+                    });
+                }
+            }
+        }
+
+        return {
+            stage,
+            timestamp: Date.now(),
+            model: String(model || ''),
+            protocol: String(protocol || ''),
+            latencyMs: Number(latencyMs) || 0,
+            inputTokens: Number(inputTokens) || 0,
+            cached: Boolean(cached),
+            totalQuestions,
+            answeredCount,
+            overallLevel: criticResult?.overallLevel || '',
+            error: String(error || ''),
+            items: items.slice(0, 28),
+        };
+    }
+
     function cancelAllInFlightTasks() {
         preGenTaskId += 1;
         postGenTaskId += 1;
@@ -231,6 +380,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         nativeWiAbort = null;
         manualCriticAbort?.abort();
         manualCriticVetoNode = '';
+        backfillAbort?.abort();
+        backfillAbort = null;
         if (preGenAbort) {
             try {
                 preGenAbort.abort();
@@ -913,6 +1064,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         savedRealLedgerRef = null;
         demoUndoLedgerBackup = null;
         lastCritic = null;
+        lastPreGenTrace = null;
+        lastCriticTrace = null;
         lastWiAudit = null;
         lastProjectionAmbient = null;
         lastProjectionSwipeRules = [];
@@ -1019,6 +1172,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         lastWiEvaluations = [];
         swipeCorrections.clear();
         lastCritic = null;
+        lastPreGenTrace = null;
+        lastCriticTrace = null;
         lastProjection = projection;
         if (!isDemoSandbox) {
             applyWorldInfoAugmentInjection('');
@@ -1303,6 +1458,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             });
             let result = decisionCache.get(fp);
 
+            const wasCached = Boolean(result);
             if (!result) {
                 result = await runDecision({
                     input: framed.input,
@@ -1349,6 +1505,18 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             lastError = '';
             const sceneSummary = summarizeCoreSceneAnswers(result.answers, coreProbes.activeEvents, {
                 enterThreshold: settings.enterThreshold,
+            });
+            lastPreGenTrace = buildDecisionTrace('pregen', {
+                model: settings.model,
+                protocol: result.protocol || resolveEffectiveProtocol(settings.endpoint, settings.model, settings.apiProtocol),
+                latencyMs: result.latencyMs,
+                inputTokens: result.usage?.inputTokens,
+                questions: mergedQuestions,
+                probeMap: { ...epProbes.probeMap, ...autoEntityProbes.probeMap, ...autoSecProbes.probeMap },
+                answers: result.answers,
+                ledger: workLedger,
+                sceneSummary,
+                cached: wasCached,
             });
 
             // 仅提交用户消息的认知增量（含两阶段语义验真新角色与自动私密事件，随分支账本无损回滚！）
@@ -1651,6 +1819,19 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         criticResult = evaluatePostGenerationCriticAnswers(rCritic.answers, criticSpec.probeMap, {
                             threshold: settings.criticThreshold,
                         });
+                        if (mayPublish) {
+                            lastCriticTrace = buildDecisionTrace('critic', {
+                                model: criticModel,
+                                protocol: rCritic.protocol || resolveEffectiveProtocol(settings.endpoint, criticModel, settings.apiProtocol),
+                                latencyMs: rCritic.latencyMs,
+                                inputTokens: rCritic.usage?.inputTokens,
+                                questions: criticSpec.questions,
+                                probeMap: criticSpec.probeMap,
+                                answers: rCritic.answers,
+                                ledger: ledgerBefore,
+                                criticResult,
+                            });
+                        }
                         criticResult.model = criticModel;
                         criticResult.auditedCharIds = criticSpec.auditedCharIds;
                         criticResult.skippedByBudgetCount = criticSpec.skippedByBudgetCount;
@@ -2022,6 +2203,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         cancelAllInFlightTasks();
         lastWiAudit = null;
         lastCritic = null;
+        lastPreGenTrace = null;
+        lastCriticTrace = null;
         lastProjectionAmbient = null;
         lastProjectionSwipeRules = [];
         lastWiEvaluations = [];
@@ -2161,6 +2344,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 scene: bus.getSnapshot().scene,
                 lastProjection,
                 lastCritic,
+                decisionTraces: {
+                    preGen: lastPreGenTrace,
+                    critic: lastCriticTrace,
+                },
                 lastWiAudit,
                 lastWiEvaluations,
                 linkedSources: rosterSourceLabels(roster),
@@ -2298,6 +2485,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             demoUndoLedgerBackup = null;
             currentLedger = createDemoMysteryPreset('demo_sandbox');
             lastProjection = buildProjection(currentLedger);
+            lastPreGenTrace = null;
+            lastCriticTrace = null;
             clearAllPromptInjections();
             notifyUI();
         },
@@ -2318,6 +2507,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             demoUndoLedgerBackup = null;
             syncLedgerWithChat(currentLedger, getChatArray());
             lastProjection = buildProjection(currentLedger);
+            lastPreGenTrace = null;
+            lastCriticTrace = null;
             applyEpistemicPromptInjection(
                 settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
             );
@@ -2548,6 +2739,155 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             const saved = await replaceActiveLedger(next);
             if (!saved?.ok) throw new Error(saved?.error || '归档状态保存失败');
             return true;
+        },
+
+        async setFactPinned(factId, pinned) {
+            assertLedgerEditable();
+            const next = structuredClone(currentLedger);
+            const state = materializeLedgerState(next, isDemoSandbox ? [] : getChatArray());
+            const fact = state.activeFacts.find((item) => item.id === factId);
+            if (!fact || Boolean(fact.pinned) === (pinned === true)) return false;
+            const records = fact.autoDiscovered
+                ? [next.checkpoint?.autoFacts,
+                    ...Object.values(next.nodeDeltas || {}).map((delta) => delta?.addedFacts)].flat().filter(Boolean)
+                : next.manualFacts;
+            for (const record of records.filter((item) => item.id === fact.id)) {
+                record.pinned = pinned === true;
+            }
+            const saved = await replaceActiveLedger(next);
+            if (!saved?.ok) throw new Error(saved?.error || '置顶状态保存失败');
+            return true;
+        },
+
+        cancelHistoryBackfill() {
+            backfillAbort?.abort();
+            backfillAbort = null;
+        },
+
+        async scanHistorySecrets({ mode = 'recent_30', startFloor, endFloor, onProgress } = {}) {
+            assertLedgerEditable();
+            if (isDemoSandbox) throw new Error('试玩沙盒模式不支持扫描真实历史楼层，请先退出沙盒');
+            const originWarn = getActiveOriginKeyWarning();
+            if (originWarn) throw new Error(originWarn);
+            if (!secretApiKeys.trim() && !isLocalEndpoint(settings.endpoint)) {
+                throw new Error('请先在「接口配置」中填写 API Key');
+            }
+
+            const chatArr = getChatArray();
+            const plan = collectBackfillCandidates(chatArr, {
+                mode,
+                startFloor,
+                endFloor,
+                existingFacts: currentLedger.facts || [],
+                playerName: getPlayerName(),
+                maxCandidates: 24,
+                batchSize: 6,
+            });
+            if (plan.batches.length === 0) {
+                return {
+                    ok: true,
+                    aborted: false,
+                    scannedFloors: plan.totalFloorsScanned,
+                    screenedEvents: 0,
+                    candidates: [],
+                };
+            }
+
+            backfillAbort?.abort();
+            const abortCtrl = new AbortController();
+            backfillAbort = abortCtrl;
+            const epoch = sessionEpoch;
+            const chatId = currentChatId;
+            const candidates = [];
+            const workingLedger = structuredClone(currentLedger);
+            let completedBatches = 0;
+            let failedBatches = 0;
+
+            try {
+                for (const batch of plan.batches) {
+                    if (abortCtrl.signal.aborted || epoch !== sessionEpoch || chatId !== getChatId() || disposed) {
+                        return {
+                            ok: false,
+                            aborted: true,
+                            scannedFloors: plan.totalFloorsScanned,
+                            screenedEvents: plan.totalCandidates,
+                            candidates,
+                        };
+                    }
+                    onProgress?.({
+                        batchIndex: completedBatches + 1,
+                        totalBatches: plan.batches.length,
+                        screenedEvents: plan.totalCandidates,
+                        foundCount: candidates.length,
+                    });
+
+                    const spec = buildBackfillBatchProbes(batch, workingLedger.facts);
+                    const res = await runDecision({
+                        input: spec.input,
+                        questions: spec.questions,
+                        settings: { ...settings, timeoutMs: Math.max(Number(settings.timeoutMs) || 15000, 18000) },
+                        apiKeysOverride: secretApiKeys,
+                        purpose: 'backfill',
+                        chatId,
+                        bypassBreaker: true,
+                        signal: abortCtrl.signal,
+                    }, 'history_backfill');
+
+                    if (abortCtrl.signal.aborted || epoch !== sessionEpoch || chatId !== getChatId() || disposed) {
+                        return {
+                            ok: false,
+                            aborted: true,
+                            scannedFloors: plan.totalFloorsScanned,
+                            screenedEvents: plan.totalCandidates,
+                            candidates,
+                        };
+                    }
+
+                    completedBatches += 1;
+                    if (!res.ok) {
+                        failedBatches += 1;
+                        continue;
+                    }
+                    const found = evaluateBackfillBatch(batch, res.answers, workingLedger);
+                    for (const item of found) {
+                        candidates.push(item);
+                        workingLedger.facts.push({ id: item.id, truth: item.truth });
+                    }
+                }
+            } finally {
+                if (backfillAbort === abortCtrl) backfillAbort = null;
+            }
+
+            return {
+                ok: failedBatches < plan.batches.length,
+                aborted: false,
+                scannedFloors: plan.totalFloorsScanned,
+                screenedEvents: plan.totalCandidates,
+                failedBatches,
+                candidates,
+            };
+        },
+
+        async importBackfillSecrets(items = []) {
+            assertLedgerEditable();
+            if (!Array.isArray(items) || items.length === 0) return { importedCount: 0 };
+            const next = structuredClone(currentLedger);
+            if (!Array.isArray(next.manualFacts)) next.manualFacts = [];
+            const existingIds = new Set([...(next.facts || []), ...next.manualFacts].map((f) => f.id));
+            let importedCount = 0;
+            for (const raw of items) {
+                if (!raw?.truth) continue;
+                const fact = buildFactFromBackfillCandidate(raw);
+                if (existingIds.has(fact.id)) continue;
+                existingIds.add(fact.id);
+                next.manualFacts.push(fact);
+                next.facts.push(fact);
+                importedCount += 1;
+            }
+            if (importedCount === 0) return { importedCount: 0 };
+            const saved = await replaceActiveLedger(next);
+            if (!saved?.ok) throw new Error(saved?.error || '历史老秘密导入保存失败');
+            return { importedCount };
         },
 
         async removeFact(factId) {
@@ -2867,6 +3207,17 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 model: criticModel,
                 timestamp: Date.now(),
             };
+            lastCriticTrace = buildDecisionTrace('critic', {
+                model: criticModel,
+                protocol: rCritic.protocol || resolveEffectiveProtocol(settingsAtStart.endpoint, criticModel, settingsAtStart.apiProtocol),
+                latencyMs: rCritic.latencyMs,
+                inputTokens: rCritic.usage?.inputTokens,
+                questions: criticSpec.questions,
+                probeMap: criticSpec.probeMap,
+                answers: rCritic.answers,
+                ledger: ledgerBefore,
+                criticResult: lastCritic,
+            });
 
             const severeViolations = (evalRes.violations || []).filter((v) => v.level === 'L3');
             const targetKey = chain[targetIdx]?.nodeKey;

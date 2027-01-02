@@ -267,7 +267,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
                 nf.covert = Boolean(f.covert);
                 nf.originNodeKey = f.originNodeKey || '';
                 nf.originScene = f.originScene || 'main';
-                if (!autoFactOrder.includes(nf.id) && !nf.archived) autoFactOrder.push(nf.id);
+                if (!autoFactOrder.includes(nf.id) && !nf.archived && !nf.pinned) autoFactOrder.push(nf.id);
                 activeFactsMap.set(nf.id, nf);
             }
             for (const [k, v] of Object.entries(ledger.checkpoint.beliefs || {})) {
@@ -351,7 +351,8 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
     const trackedNpcIds = (ledger.characters || []).filter((c) => !c.isPlayer).map((c) => c.id);
     const enforceAutoFactLimit = () => {
         for (let i = autoFactOrder.length - 1; i >= 0; i--) {
-            if (activeFactsMap.get(autoFactOrder[i])?.archived) autoFactOrder.splice(i, 1);
+            const fact = activeFactsMap.get(autoFactOrder[i]);
+            if (fact?.archived || fact?.pinned) autoFactOrder.splice(i, 1);
         }
         while (autoFactOrder.length > 16) {
             let victimIdx = 0;
@@ -465,7 +466,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
                     nf.originNodeKey = rawF.originNodeKey || delta.nodeKey;
                     nf.originScene = rawF.originScene || 'main';
                     nf.originTurn ??= i;
-                    if (!autoFactOrder.includes(nf.id) && !nf.archived) autoFactOrder.push(nf.id);
+                    if (!autoFactOrder.includes(nf.id) && !nf.archived && !nf.pinned) autoFactOrder.push(nf.id);
                     activeFactsMap.set(nf.id, nf);
                 }
             }

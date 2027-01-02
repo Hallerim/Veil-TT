@@ -758,7 +758,7 @@ function buildCharBigrams(str) {
     return set;
 }
 
-function isNearDuplicateTruth(a, b) {
+export function isNearDuplicateTruth(a, b) {
     const sa = String(a || '').trim();
     const sb = String(b || '').trim();
     if (!sa || !sb) return false;
@@ -774,7 +774,7 @@ function isNearDuplicateTruth(a, b) {
     return union > 0 && inter / union >= 0.55;
 }
 
-function formatAutoSecretTitle(truth) {
+export function formatAutoSecretTitle(truth) {
     const leadingPunctuation = /^[\p{P}\s]+/u;
     const trailingPunctuation = /[\p{P}\s]+$/u;
     const original = truth.replace(leadingPunctuation, '').replace(/\s+/g, ' ').trim();
@@ -893,11 +893,16 @@ export function evaluateAutoSecretDetections({
         if (!isMw && !isCovertMain && !hasAbsentChar && p < 0.85) continue;
 
         const titleCore = formatAutoSecretTitle(cleanTruth);
+        const mentionedEntities = characters
+            .filter((ch) => [ch.name, ...(ch.aliases || [])].some((nm) => nm && nm.length >= 2 && cleanTruth.includes(nm)))
+            .map((ch) => ch.name)
+            .slice(0, 6);
         const fact = normalizeFact({
             id: factId,
             title: titleCore ? `${isMw ? '幕后事件' : '私密事件'}：${titleCore}` : isMw ? '幕后事件' : '私密事件',
             publicLabel: isMw ? '另一处发生的不明动静' : '某件私下发生的异常之事',
             truth: cleanTruth,
+            entities: mentionedEntities,
             clues: [],
             sensitivity: 'secret',
         });
