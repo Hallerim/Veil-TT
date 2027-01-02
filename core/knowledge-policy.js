@@ -68,19 +68,19 @@ export function isSafeFalseNarrative(text, facts = []) {
 export function listPrivateProjectionFacts(ledger) {
     const result = (ledger?.facts || []).filter((fact) => fact.archived || fact.sensitivity !== 'public');
     const seen = new Set(result.map((fact) => JSON.stringify([fact.id, fact.truth || fact.canonicalTruth, fact.archived === true])));
-    const addArchived = (records) => {
+    const addPrivate = (records) => {
         if (!Array.isArray(records)) return;
         for (const fact of records) {
-            if (!fact?.archived) continue;
-            const key = JSON.stringify([fact.id, fact.truth || fact.canonicalTruth, true]);
+            if (!fact || (fact.sensitivity === 'public' && !fact.archived)) continue;
+            const key = JSON.stringify([fact.id, fact.truth || fact.canonicalTruth, fact.archived === true]);
             if (!seen.has(key)) {
                 seen.add(key);
                 result.push(fact);
             }
         }
     };
-    addArchived(ledger?.checkpoint?.autoFacts);
-    for (const delta of Object.values(ledger?.nodeDeltas || {})) addArchived(delta?.addedFacts);
+    addPrivate(ledger?.checkpoint?.autoFacts);
+    for (const delta of Object.values(ledger?.nodeDeltas || {})) addPrivate(delta?.addedFacts);
     return result;
 }
 
@@ -164,6 +164,8 @@ export function normalizeFact(raw = {}) {
         falseNarrative: String(raw.falseNarrative || '').trim(),
         archived: raw.archived === true,
         pinned: raw.pinned === true,
+        ...(typeof raw.covert === 'boolean' ? { covert: raw.covert } : {}),
+        ...(raw.originScene === 'main' || raw.originScene === 'meanwhile' ? { originScene: raw.originScene } : {}),
         ...(Number.isSafeInteger(raw.originTurn) && raw.originTurn >= 0 ? { originTurn: raw.originTurn } : {}),
         ...(Number.isFinite(raw.restoredAt) && raw.restoredAt > 0 ? { restoredAt: raw.restoredAt } : {}),
         sensitivity: raw.sensitivity === 'public' ? 'public' : 'secret',

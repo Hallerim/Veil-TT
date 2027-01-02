@@ -774,6 +774,90 @@ export function isNearDuplicateTruth(a, b) {
     return union > 0 && inter / union >= 0.55;
 }
 
+export function findMentionedCharacters(text, characters = []) {
+    const body = normalizeCharacterName(String(text || '').normalize('NFKC'));
+    const names = new Map();
+    for (const ch of characters.filter((item) => !item.isPlayer)) {
+        for (const name of [ch.name, ...(ch.aliases || [])]) {
+            const key = normalizeCharacterName(String(name || '').normalize('NFKC'));
+            if (!key) continue;
+            if (!names.has(key)) names.set(key, new Set());
+            names.get(key).add(ch);
+        }
+    }
+    const mentions = [];
+    for (const [key, matches] of names) {
+        const literal = key.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
+        const pattern = /\p{Script=Han}/u.test(key) ? literal : '(?<![\\p{Script=Latin}\\p{N}_])' + literal + '(?![\\p{Script=Latin}\\p{N}_])';
+        const character = matches.size === 1 ? matches.values().next().value : null;
+        for (const match of body.matchAll(new RegExp(pattern, 'gu'))) {
+            mentions.push({ start: match.index, end: match.index + key.length, character });
+        }
+    }
+    const ordered = mentions.sort((left, right) => left.start - right.start || right.end - left.end);
+    const found = new Set();
+    let end = 0;
+    for (const mention of ordered) {
+        if (mention.start < end) continue;
+        end = mention.end;
+        if (mention.character) found.add(mention.character);
+    }
+    return [...found];
+}
+
+const SECRET_ENTITY_STOP = new Set([
+    '秘密', '私密', '私下', '密谋', '计划', '真相', '内幕', '事件', '事情', '行动', '消息', '东西', '一起',
+    '偷偷', '悄悄', '暗中', '隐瞒', '知道', '决定', '准备', '藏进', '藏在', '达成', '交易', '告诉', '交给',
+    '一枚', '一份', '一张', '一把', '一封', '那个', '他们', '她们', '当时', '然后', '一个人', '参与者', '知情人',
+]);
+const SECRET_ENGLISH_STOP = new Set(
+    'about after again along another asked before behind being could decided everyone from going handed have herself himself hidden inside into just knew know later made might must never nothing only other outside over people planned replied right round said secret secretly should someone something still that their them then there these they thing this those together told turned under until upon very wanted were what when where which while whispered will with without would your'.split(' '),
+);
+const secretWordSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('zh', { granularity: 'word' }) : null;
+
+export function extractSecretEntities(text, characters = []) {
+    const body = String(text || '').normalize('NFKC').slice(0, 360);
+    const mentioned = findMentionedCharacters(body, characters);
+    const characterKeys = new Set(mentioned.flatMap((ch) => [ch.name, ...(ch.aliases || [])]).map(normalizeCharacterName));
+    const tokens = [...(secretWordSegmenter?.segment(body) || [])].filter(({ isWordLike }) => isWordLike).map(({ segment }) => segment);
+    const terms = new Map();
+    const add = (term, score) => {
+        const key = normalizeCharacterName(term);
+        if (!key || characterKeys.has(key) || SECRET_ENTITY_STOP.has(key) || SECRET_ENGLISH_STOP.has(key)) return;
+        if (score > (terms.get(key)?.score || 0)) terms.set(key, { term, score });
+    };
+    for (const [, term] of body.matchAll(/[《「『“]([\p{L}\p{N}· -]{2,24})[》」』”]/gu)) add(term, 10);
+    const objectSuffix = /(?:档案|账本|账册|钥匙|印章|卷轴|名册|密函|药剂|证物|仓库|钟楼|地窖|密室|书架|夹层|暗格|港口|遗迹|据点)$/u;
+    for (const match of body.matchAll(/\b[A-Z][a-z]{2,}(?:[ -][A-Z][a-z]{2,}){1,2}\b/g)) add(match[0], 8);
+    for (const [index, word] of tokens.entries()) {
+        if (/^[\p{Script=Han}]{2,10}$/u.test(word)) {
+            const previous = tokens[index - 1];
+            if (objectSuffix.test(word)) {
+                if (word.length >= 3) add(word, 5);
+                if (previous && /^[\p{Script=Han}]{2,6}$/u.test(previous) &&
+                    !STOP_ENTITY_WORDS.has(previous) && !SECRET_ENTITY_STOP.has(previous) &&
+                    !characterKeys.has(normalizeCharacterName(previous)) && body.includes(previous + word)) {
+                    add(previous + word, 9);
+                    if (terms.get(normalizeCharacterName(word))?.score === 5) terms.delete(normalizeCharacterName(word));
+                }
+            } else if (!STOP_ENTITY_WORDS.has(word) && word.length >= 3) {
+                add(word, 4);
+            }
+        } else if (/^[a-z][a-z\d-]{4,23}$/i.test(word)) {
+            add(word, /^[A-Z]/.test(word) ? 6 : 3);
+        }
+    }
+    const names = mentioned.slice(0, 3).map((ch) => ch.name);
+    const ranked = [...terms.values()].sort((a, b) => b.score - a.score);
+    const selected = [];
+    for (const { term } of ranked) {
+        const key = normalizeCharacterName(term);
+        if (selected.some((known) => normalizeCharacterName(known).includes(key))) continue;
+        selected.push(term);
+    }
+    return [...names, ...selected].slice(0, 8);
+}
+
 export function formatAutoSecretTitle(truth) {
     const leadingPunctuation = /^[\p{P}\s]+/u;
     const trailingPunctuation = /[\p{P}\s]+$/u;
@@ -893,16 +977,12 @@ export function evaluateAutoSecretDetections({
         if (!isMw && !isCovertMain && !hasAbsentChar && p < 0.85) continue;
 
         const titleCore = formatAutoSecretTitle(cleanTruth);
-        const mentionedEntities = characters
-            .filter((ch) => [ch.name, ...(ch.aliases || [])].some((nm) => nm && nm.length >= 2 && cleanTruth.includes(nm)))
-            .map((ch) => ch.name)
-            .slice(0, 6);
         const fact = normalizeFact({
             id: factId,
             title: titleCore ? `${isMw ? '幕后事件' : '私密事件'}：${titleCore}` : isMw ? '幕后事件' : '私密事件',
             publicLabel: isMw ? '另一处发生的不明动静' : '某件私下发生的异常之事',
             truth: cleanTruth,
-            entities: mentionedEntities,
+            entities: extractSecretEntities(info.text, characters),
             clues: [],
             sensitivity: 'secret',
         });

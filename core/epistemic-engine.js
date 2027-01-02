@@ -24,6 +24,7 @@ import {
     normalizeFact,
 } from './knowledge-policy.js';
 import { createEmptyBranchLedger } from './branch-ledger.js';
+import { createQuestionBudget } from './probe-engine.js';
 
 export const AWARENESS_LEVELS = AWARENESS_STATES;
 
@@ -250,7 +251,9 @@ export function selectActiveProbeCharacters(characters = [], options = {}) {
 export function buildEpistemicUpdateProbes(ledger, options = {}) {
     const questions = {};
     const probeMap = {};
-    const maxQuestions = Number(options.maxQuestions) || 40;
+    const maxQuestions = Math.max(0, Math.floor(options.maxQuestions ?? 40));
+    const maxQuestionChars = options.maxQuestionChars ?? 24000;
+    const addQuestions = createQuestionBudget(questions, maxQuestionChars);
     const hasMeanwhile = Boolean(options.hasMeanwhile);
     const taintedFactIds = options.taintedFactIds instanceof Set ? options.taintedFactIds : new Set(options.taintedFactIds || []);
     const blockedPairs = options.blockedPairs instanceof Set ? options.blockedPairs : new Set(options.blockedPairs || []);
@@ -268,6 +271,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
     const privateFacts = (ledger?.facts || []).filter((f) => f.archived || f.sensitivity !== 'public');
     const recent = [options.latestText, ...(options.recentTexts || [])].map((text) => String(text || '').normalize('NFKC').toLowerCase());
     const turn = Number(options.messageIndex);
+    const rosterNames = new Map(allCharacters.map((ch) => [normalizeCharacterName(ch.name), ch]));
     const rank = (fact) => {
         let score = (fact.autoDiscovered ? 0 : 12) + (fact.pinned ? 16 : 0);
         const evidence = String(fact.summary || fact.truth || '').split(/[，。！？：；,.;!?]+/u)
@@ -275,8 +279,16 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
         const labels = [fact.title, fact.publicLabel, ...(fact.entities || []), ...evidence]
             .map((label) => String(label || '').normalize('NFKC').toLowerCase().trim())
             .filter((label) => label.length >= 2);
-        const mention = recent.findIndex((text) => labels.some((label) => matchesCharacterInText({ name: label }, text)));
-        if (mention >= 0) score += Math.max(4, 24 - mention * 4);
+        const matched = recent.findIndex((text) => labels.some((label) =>
+            !rosterNames.has(normalizeCharacterName(label)) && matchesCharacterInText({ name: label }, text)));
+        if (matched >= 0) {
+            score += Math.max(8, 44 - matched * 6);
+        } else if ((fact.entities || []).some((entity) => {
+            const ch = rosterNames.get(normalizeCharacterName(entity));
+            return ch && recent.some((text) => matchesCharacterInText(ch, text));
+        })) {
+            score += 8;
+        }
         if (Number.isSafeInteger(fact.originTurn) && Number.isFinite(turn)) {
             score += Math.max(0, 12 - Math.max(0, turn - fact.originTurn) * 2);
         }
@@ -309,10 +321,11 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
     // 1. 主场景物理在场探针（三态区分 + MVU 空间位置实时对照）
     const directory = options.mvuDirectory;
     const mvuCurLoc = cleanRosterLocation(directory?.playerLocation) || cleanRosterLocation(directory?.currentLocation);
-    const spatialSourceLabel = directory?.sourceLabels?.length ? directory.sourceLabels.join('/') : 'MVU';
+    const spatialSourceLabel = directory?.sourceLabels?.length ? directory.sourceLabels.join('/').slice(0, 80) : 'MVU';
+    const mainPresenceCap = hasMeanwhile ? Math.ceil(maxQuestions / 2) : maxQuestions;
 
     for (const ch of characters) {
-        if (count >= maxQuestions) break;
+        if (count >= mainPresenceCap) break;
         if (candidateIds.has(ch.id)) continue;
         const qId = `ep_pres_${safeProbeId(ch.id)}`;
         const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
@@ -330,7 +343,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
             : ch.present
               ? '【当前已知状态：该角色此前在场；若本轮明确描写其已离开、或主角本人离开原场景/回宿舍独处/切换地点、或该角色仅通过广播/电话/幻象出声，均应判定为离场 (false)；否则继续判定为在场 (true)】'
               : '【当前已知状态：该角色此前处于离场状态；只有本轮明确描写其亲自来到现场、推门进入或就在门边可听见声音时，才判定为在场 (true)；仅通过广播/电话/传闻/回忆/幻象提及仍判 false】';
-        questions[qId] = {
+        const question = {
             type: 'noul',
             instructions: `根据 <RECENT_TURNS>、<ACTIVE_SCENE> 与 <LATEST_ACTION>（不含 <PARALLEL_MEANWHILE_SCENE>），判断角色「${ch.name}」${aliasHint}此刻是否亲自处于主角所在主场景的物理范围内（能直接听见或看见主场景言行）？${mvuSpatialHint}${prevStateHint}`,
             criteria: {
@@ -338,6 +351,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
                 false_description: `${ch.name}已离开、身处与主角不同的遥远地点、主角已离开原场景回到独处空间（如回房睡觉）、${ch.name}仅通过广播/电话/幻象/回忆/传闻出现、仅在平行幕后场景中，或此前已离场且本轮并未到场。`,
             },
         };
+        if (!addQuestions({ [qId]: question }, maxQuestionChars * (hasMeanwhile ? 0.45 : 0.65))) continue;
         probeMap[qId] = { kind: 'presence', charId: ch.id };
         count += 1;
     }
@@ -348,7 +362,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
             if (count >= maxQuestions) break;
             const qId = `ep_mw_pres_${safeProbeId(ch.id)}`;
             const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
-            questions[qId] = {
+            const question = {
                 type: 'noul',
                 instructions: `仅针对 <PARALLEL_MEANWHILE_SCENE> 平行幕后场景：角色「${ch.name}」${aliasHint}是否亲自在平行幕后场景的现场？`,
                 criteria: {
@@ -356,6 +370,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
                     false_description: `${ch.name}仅在主场景出现，或未在平行幕后场景现场。`,
                 },
             };
+            if (!addQuestions({ [qId]: question }, maxQuestionChars * 0.65)) continue;
             probeMap[qId] = { kind: 'meanwhile_presence', charId: ch.id };
             count += 1;
         }
@@ -380,24 +395,26 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
             return belief.awareness === 'known' && belief.knowsTruth === true;
         })) continue;
         const qId = `ep_fact_${safeProbeId(fact.id)}`;
-        questions[qId] = {
+        const question = {
             type: 'choice',
             instructions: hasMeanwhile
                 ? `仅检查主场景 <LATEST_ACTION>（严禁参考 <PARALLEL_MEANWHILE_SCENE>）：秘密「${fact.title}」（真相：${fact.truth}）在主场景中被提及或披露到了什么程度？`
                 : `仅检查 <LATEST_ACTION> 中的真实公开事件（排除内心独白与回忆）：秘密「${fact.title}」（真相：${fact.truth}）被提及或披露到了什么程度？`,
             criteria: mentionChoices,
         };
+        if (!addQuestions({ [qId]: question }, maxQuestionChars * 0.75)) continue;
         probeMap[qId] = { kind: 'fact_mention_main', factId: fact.id };
         mentionedFacts.add(fact.id);
         count += 1;
 
         if (hasMeanwhile && count < mentionEnd) {
             const mwId = `ep_mw_fact_${safeProbeId(fact.id)}`;
-            questions[mwId] = {
+            const meanwhileQuestion = {
                 type: 'choice',
                 instructions: `仅检查 <PARALLEL_MEANWHILE_SCENE>（严禁参考主场景 <LATEST_ACTION>）：秘密「${fact.title}」（真相：${fact.truth}）在平行幕后场景中被提及或披露到了什么程度？`,
                 criteria: mentionChoices,
             };
+            if (!addQuestions({ [mwId]: meanwhileQuestion }, maxQuestionChars * 0.75)) continue;
             probeMap[mwId] = { kind: 'fact_mention_mw', factId: fact.id };
             count += 1;
         }
@@ -416,30 +433,30 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
         }
         if (count >= maxQuestions - 1 || !probedCovers.length) break;
         const questionId = `ep_cover_${safeProbeId(cover.eventId)}`;
-        questions[questionId] = {
+        const question = {
             type: 'choice',
             instructions: `主场景 [${cover.eventId}] 的这句台词是在为哪一个秘密编造直接掩饰？若未指向唯一主题、夹带真话或只是普通台词，选择 none。`,
             criteria: { none: '没有唯一明确的虚假掩饰对象', ...Object.fromEntries(Object.entries(factChoices).map(([id, f]) => [id, f.label])) },
         };
+        if (!addQuestions({ [questionId]: question }, maxQuestionChars * 0.84)) continue;
         probeMap[questionId] = { kind: 'cover_topic' };
         attributedQuotes[choice] = { ...cover, questionId, factChoices };
         count += 1;
     }
 
     // 3. 逐秘密优先分配知情权变化探针。
-    for (const fact of facts) {
+    for (const fact of facts.filter((item) => mentionedFacts.has(item.id))) {
+        if (count >= maxQuestions) break;
         for (const ch of characters) {
             if (count >= maxQuestions) break;
             const current = getBelief(ledger, ch.id, fact.id);
-            if (!mentionedFacts.has(fact.id)) continue;
             if ((current.awareness === 'known' && current.knowsTruth) || current.locked) continue;
 
             const covers = fact.sensitivity !== 'public' && !taintedFactIds.has(fact.id) &&
                 ['unaware', 'fragment'].includes(current.awareness) ? attributedQuotes : {};
-            for (const cover of Object.values(covers)) coverEventIds.add(cover.eventId);
             const qId = `ep_lrn_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
             const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
-            questions[qId] = {
+            const question = {
                 type: 'choice',
                 instructions: `结合角色「${ch.name}」${aliasHint}的物理位置（如隔门偷听、离场、仅在主场景或仅在平行幕后场景），判断本轮事件让「${ch.name}」对秘密「${fact.title}」（真相：${fact.truth}）新增获得了什么程度的真实认知？注意：不能跨场景听见另一个房间的对话，也不能读懂他人内心独白。`,
                 criteria: {
@@ -453,6 +470,8 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
                     ])),
                 },
             };
+            if (!addQuestions({ [qId]: question })) continue;
+            for (const cover of Object.values(covers)) coverEventIds.add(cover.eventId);
             probeMap[qId] = { kind: 'learn', charId: ch.id, factId: fact.id, covers, provisional: candidateIds.has(ch.id) };
             count += 1;
 
@@ -471,7 +490,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
                     const fmtWithAlias = (x) => (x.aliases?.length ? `${x.name}(${x.aliases.slice(0, 2).join('/')})` : x.name);
                     const authNames = authorizedHolders.map(fmtWithAlias).join('、');
                     const leakNames = illegalLeakers.map(fmtWithAlias).join('、');
-                    questions[srcId] = {
+                    const sourceQuestion = {
                         type: 'choice',
                         instructions: `针对本轮回复中「${ch.name}」${aliasHint}获知秘密「${fact.title}」的直接信息来源：它主要是从合法知情者（${authNames}）的公开披露或物证中获得的，还是从越权泄密者（${leakNames}）口中听来的？`,
                         criteria: {
@@ -480,6 +499,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
                             mixed_or_unclear: '来源混杂、无法区分或未实际获得',
                         },
                     };
+                    if (!addQuestions({ [srcId]: sourceQuestion })) continue;
                     probeMap[srcId] = { kind: 'learn_source', charId: ch.id, factId: fact.id };
                     count += 1;
                 }
@@ -712,12 +732,10 @@ export function buildEpistemicProjection(ledger, options = {}) {
         ambientLines.push(`【现实层级边界】当前片段属于 ${ambient.realityLayer}（非当下现实公开事件），在场角色不可将其当作此刻现场发生之事直接反应。`);
     }
 
-    const swipeCorrectionRules = Array.isArray(options.swipeCorrectionRules)
-        ? options.swipeCorrectionRules.map((r) => sanitizeProjectionText(r)).filter(Boolean)
-        : [];
-    const worldInfoIsolationRules = Array.isArray(options.worldInfoIsolationRules)
-        ? options.worldInfoIsolationRules.map((r) => sanitizeProjectionText(r)).filter(Boolean)
-        : [];
+    const safeRules = (rules) => (Array.isArray(rules) ? rules : []).slice(0, 4)
+        .filter((rule) => !containsPrivateTruth(rule, privateFacts)).map((rule) => sanitizeProjectionText(rule).slice(0, 240)).filter(Boolean);
+    const swipeCorrectionRules = safeRules(options.swipeCorrectionRules);
+    const worldInfoIsolationRules = safeRules(options.worldInfoIsolationRules);
 
     const focusChars = options.povCharacterId
         ? characters.filter((c) => c.present && c.id === options.povCharacterId)
@@ -732,32 +750,6 @@ export function buildEpistemicProjection(ledger, options = {}) {
     }
 
     const sections = [];
-    const safeIdentity = (text) => !containsPrivateTruth(text, privateFacts) ? sanitizeProjectionText(text) : '';
-    let omittedPairsCount = 0;
-
-    if (facts.length > 0 && focusChars.length > 0) {
-        for (const ch of focusChars) {
-            const knownLines = [];
-            for (const fact of facts) {
-                const belief = getBelief(ledger, ch.id, fact.id);
-                const proj = getAllowedProjectionForCharacter(fact, belief, { tone: options.tone, privateFacts });
-                if (!proj.include) {
-                    omittedPairsCount += 1;
-                    continue;
-                }
-                knownLines.push(`  - ${sanitizeProjectionText(proj.text)}`);
-            }
-
-            const safeName = safeIdentity(ch.name) || '一名在场角色';
-            const aliases = (ch.aliases || []).map(safeIdentity).filter(Boolean).slice(0, 4);
-            const aliasPart = aliases.length ? `（又名：${aliases.join('、')}）` : '';
-            if (knownLines.length > 0) {
-                sections.push(`【${safeName}${aliasPart} 当前认知边界】\n${knownLines.join('\n')}`);
-            } else {
-                sections.push(`【${safeName}${aliasPart} 当前认知边界】\n  - 仅凭眼前所见所闻做出反应，不掌握任何未公开内幕。`);
-            }
-        }
-    }
 
     if (worldInfoIsolationRules.length > 0) {
         sections.push(
@@ -771,7 +763,7 @@ export function buildEpistemicProjection(ledger, options = {}) {
         );
     }
 
-    if (sections.length === 0 && ambientLines.length === 0) {
+    if (sections.length === 0 && ambientLines.length === 0 && !(focusChars.length && facts.length)) {
         return {
             text: '',
             includedCharacters: [],
@@ -779,17 +771,60 @@ export function buildEpistemicProjection(ledger, options = {}) {
         };
     }
 
-    const text = [
-        '<VEIL_CHARACTER_EPISTEMIC_STATE>',
-        Object.hasOwn(PROJECTION_INTROS, options.tone) ? PROJECTION_INTROS[options.tone] : PROJECTION_INTROS.standard,
-        ...ambientLines,
-        ...sections,
-        '</VEIL_CHARACTER_EPISTEMIC_STATE>',
-    ].join('\n');
+    const open = '<VEIL_CHARACTER_EPISTEMIC_STATE>';
+    const close = '</VEIL_CHARACTER_EPISTEMIC_STATE>';
+    const intro = Object.hasOwn(PROJECTION_INTROS, options.tone) ? PROJECTION_INTROS[options.tone] : PROJECTION_INTROS.standard;
+    const limit = options.maxChars ?? 3200;
+    const blocks = [open, intro, ...ambientLines];
+    let used = [...blocks, close].join('\n').length;
+    if (used > limit) return { text: '', includedCharacters: [], omittedPairsCount: focusChars.length * facts.length };
+    const append = (lines, line) => {
+        if (used + line.length + 1 > limit) return false;
+        used += line.length + 1;
+        lines.push(line);
+        return true;
+    };
+    for (const section of sections) append(blocks, section);
+    const safeIdentity = (text) => !containsPrivateTruth(text, privateFacts) ? sanitizeProjectionText(text).slice(0, 40) : '';
+    const includedCharacters = [];
+    const byCharacter = [];
+    let omittedPairsCount = focusChars.length * facts.length;
+    for (const ch of facts.length > 0 ? focusChars : []) {
+        const safeName = safeIdentity(ch.name) || '一名在场角色';
+        const aliases = (ch.aliases || []).slice(0, 4).map(safeIdentity).filter(Boolean);
+        const aliasPart = aliases.length ? `（又名：${aliases.join('、')}）` : '';
+        const lines = [];
+        if (!append(lines, `【${safeName}${aliasPart} 当前认知边界】`)) continue;
+        includedCharacters.push(ch.name);
+        byCharacter.push({ ch, lines, privateMarkers: new Set() });
+    }
+    // 先为在场角色保留边界，再按事实轮流分配细项。
+    const orderedFacts = [...facts].sort((a, b) => Number(b.pinned) - Number(a.pinned));
+    for (const fact of orderedFacts) {
+        for (const entry of byCharacter) {
+            const belief = getBelief(ledger, entry.ch.id, fact.id);
+            if (belief.awareness === 'unaware') continue;
+            const redact = options.redactPrivateTruth && fact.sensitivity !== 'public';
+            const detail = redact
+                ? belief.knowsTruth ? '已知确凿事实（细节省略），仅依其已公开言行演绎。'
+                    : '只掌握有限线索或表面说法，仍不得推断未公开内情。'
+                : getAllowedProjectionForCharacter(fact, belief, { tone: options.tone, privateFacts }).text;
+            if (!detail || detail.length > 360 || entry.privateMarkers.has(detail) ||
+                (options.redactPrivateTruth && !redact && containsPrivateTruth(detail, privateFacts))) continue;
+            if (append(entry.lines, '  - ' + sanitizeProjectionText(detail))) {
+                omittedPairsCount -= 1;
+                if (redact) entry.privateMarkers.add(detail);
+            }
+        }
+    }
+    for (const { lines } of byCharacter) {
+        if (lines.length === 1) append(lines, '  - 仅凭眼前所见所闻做出反应，不掌握任何未公开内幕。');
+        blocks.push(...lines);
+    }
 
     return {
-        text,
-        includedCharacters: focusChars.map((c) => c.name),
+        text: [...blocks, close].join('\n'),
+        includedCharacters,
         omittedPairsCount,
     };
 }

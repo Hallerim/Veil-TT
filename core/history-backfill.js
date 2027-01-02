@@ -1,5 +1,5 @@
 /**
- * Veil-TT 历史老秘密两阶段回溯扫描引擎 (v1.7.0)
+ * Veil-TT 历史老秘密两阶段回溯扫描引擎
  *
  * 1) 零 Token 本地智能初筛：扫描选定历史楼层区间，跳过寒暄流水账与已入账秘密，
  *    仅保留含平行幕后 (<meanwhile>) 或明确私密/隐瞒/密谋/暗中行动线索的高密事件；
@@ -10,7 +10,7 @@
 import { shortHash } from './store.js';
 import { cleanMessageText, segmentEvents } from './context-framer.js';
 import { normalizeFact } from './knowledge-policy.js';
-import { formatAutoSecretTitle, isNearDuplicateTruth } from './auto-discovery.js';
+import { extractSecretEntities, findMentionedCharacters, formatAutoSecretTitle, isNearDuplicateTruth } from './auto-discovery.js';
 
 const HISTORY_SECRET_SIGNAL_RE =
     /(?:偷偷|悄悄|暗中|暗自|暗地|私下|私密|瞒着|隐瞒|秘密|密谋|背着|偷听|偷看|偷藏|偷走|潜入|下毒|投毒|毒死|谋杀|暗杀|陷害|嫁祸|伪造|假扮|伪装|谎称|编造|掩盖|销毁|毁尸|灭迹|真相|内幕|卧底|叛徒|内鬼|密信|密室|暗格|暗门|密钥|藏进|藏在|交易|约定|不可告人|别告诉|不要告诉|不能让.{0,8}知道|没人看见|无人看见|趁.{0,12}(?:不注意|不备|转身|离开|睡着)|心想|暗想|心中暗道|表面上.{0,16}(?:实则|其实))/iu;
@@ -18,17 +18,40 @@ const HISTORY_SECRET_SIGNAL_RE =
 const COVERT_ACTION_CUE_RE =
     /(?:偷偷|悄悄|暗中|暗自|背着|趁.{0,12}(?:不注意|不备|转身|背身|离开|没看|没注意|睡着)|没人看见|无人看见|偷藏|暗自藏|藏进|偷听|偷看)/iu;
 
+const ENGLISH_SECRET_RE = /\b(?:secret(?:ly|s)?|whisper(?:ed|ing)?|hid|hidden|poison(?:ed|ing)?|conspir(?:acy|ed|ing)|cover[- ]?up|concealed|behind\b[^.!?\n]{0,45}\bback|unbeknownst)\b/iu;
+const SOLO_ACTION_RE = /(?:独自|单独|只身|没人看见|无人看见|趁.{0,20}(?:转身|背身|不注意|不备|离开|睡着)|背着|瞒着|偷(?:偷|藏)|悄悄.{0,20}(?:藏|溜|潜|下毒)|\b(?:alone|secretly\s+(?:hid|concealed|poisoned|slipped)|by (?:himself|herself|myself)|behind\b[^.!?\n]{0,45}\bback|unbeknownst)\b)/iu;
+const SHARED_ACTION_RE = /(?:一起|共同|联手|合谋|对.{1,14}(?:耳语|低语|低声)|(?:与|和|同).{1,20}(?:密谋|密谈|交易|约定|商定|商量)|低声(?:告诉|商量)|告诉了|交给了|\b(?:together|conspired\s+with|whispered\s+to|agreed|confided|told|handed)\b)/iu;
+
+function historicalParticipants(event, characters) {
+    if (SOLO_ACTION_RE.test(event.text) && !SHARED_ACTION_RE.test(event.text)) return [];
+    return findMentionedCharacters(event.text, characters).slice(0, 3);
+}
+
+export function parseBackfillFloorRange(start, end, totalFloors, firstFloor = 1) {
+    const parse = (value) => {
+        const text = String(value ?? '').trim();
+        return /^\d+$/u.test(text) ? Number(text) - firstFloor : NaN;
+    };
+    const startFloor = parse(start);
+    const endFloor = parse(end);
+    if (!Number.isSafeInteger(startFloor) || !Number.isSafeInteger(endFloor) ||
+        startFloor < 0 || endFloor >= totalFloors || startFloor > endFloor) {
+        throw new Error('请输入有效的起止楼层，起始楼不得超过结束楼，两者均须在当前聊天范围内。');
+    }
+    return { startFloor, endFloor };
+}
+
 /**
  * 第一阶段：纯本地 0 Token 初筛历史楼层中的高密私密候选事件并分批打包
  */
 export function collectBackfillCandidates(chat = [], options = {}) {
     const arr = Array.isArray(chat) ? chat : [];
     const totalLen = arr.length;
-    if (totalLen === 0) {
+    const mode = options.mode || 'recent_30';
+    if (totalLen === 0 && mode !== 'custom') {
         return { startFloor: 0, endFloor: -1, totalFloorsScanned: 0, totalCandidates: 0, batches: [] };
     }
 
-    const mode = options.mode || 'recent_30';
     let startFloor = 0;
     let endFloor = totalLen - 1;
     if (mode === 'recent_20') {
@@ -36,12 +59,7 @@ export function collectBackfillCandidates(chat = [], options = {}) {
     } else if (mode === 'recent_50') {
         startFloor = Math.max(0, totalLen - 50);
     } else if (mode === 'custom') {
-        const rawStart = Number.parseInt(options.startFloor, 10);
-        const rawEnd = Number.parseInt(options.endFloor, 10);
-        const s = Number.isFinite(rawStart) ? Math.max(0, rawStart) : 0;
-        const e = Number.isFinite(rawEnd) ? Math.min(totalLen - 1, rawEnd) : totalLen - 1;
-        startFloor = Math.min(s, e);
-        endFloor = Math.max(s, e);
+        ({ startFloor, endFloor } = parseBackfillFloorRange(options.startFloor, options.endFloor, totalLen, 0));
     } else {
         startFloor = Math.max(0, totalLen - 30);
     }
@@ -75,9 +93,9 @@ export function collectBackfillCandidates(chat = [], options = {}) {
             if (text.length < 14) continue;
 
             const isMw = ev.scene === 'meanwhile';
-            if (!isMw && !HISTORY_SECRET_SIGNAL_RE.test(text)) continue;
+            if (!isMw && !HISTORY_SECRET_SIGNAL_RE.test(text) && !ENGLISH_SECRET_RE.test(text)) continue;
 
-            const normalizedTruth = text.slice(0, 120);
+            const normalizedTruth = cleanMessageText(text).slice(0, 220);
             if (seenTruths.some((t) => isNearDuplicateTruth(t, normalizedTruth))) continue;
 
             seenTruths.push(normalizedTruth);
@@ -88,7 +106,7 @@ export function collectBackfillCandidates(chat = [], options = {}) {
                 isUser: Boolean(msg.is_user),
                 scene: isMw ? 'meanwhile' : 'main',
                 channel: ev.channel || 'action',
-                text: cleanMessageText(text).slice(0, 220),
+                text: normalizedTruth,
                 truthCandidate: normalizedTruth,
             });
         }
@@ -112,7 +130,7 @@ export function collectBackfillCandidates(chat = [], options = {}) {
 /**
  * 构建单批历史候选事件的轻量判别输入与探针
  */
-export function buildBackfillBatchProbes(batch = [], existingFacts = []) {
+export function buildBackfillBatchProbes(batch = [], existingFacts = [], characters = []) {
     const items = Array.isArray(batch) ? batch : [];
     const questions = {};
     const probeMap = {};
@@ -120,11 +138,11 @@ export function buildBackfillBatchProbes(batch = [], existingFacts = []) {
     const existingSummary = (existingFacts || [])
         .filter((f) => !f.archived && f.title)
         .slice(0, 12)
-        .map((f) => `- ${f.title}`)
+        .map((f) => '- ' + String(f.title).replace(/[\r\n<>]/g, ' ').slice(0, 80))
         .join('\n');
 
     const excerptLines = items.map(
-        (ev) => `[${ev.bid} | 第${ev.floor + 1}楼 | ${ev.scene === 'meanwhile' ? '平行幕后' : '主场景'} | ${ev.speaker}] ${ev.text}`,
+        (ev) => `[${ev.bid} | 第${ev.floor + 1}楼 | ${ev.scene === 'meanwhile' ? '平行幕后' : '主场景'} | ${String(ev.speaker).replace(/[\r\n<>\[\]]/g, ' ').slice(0, 60)}] ${String(ev.text).replace(/[<>]/g, (char) => char === '<' ? '＜' : '＞')}`,
     );
 
     const input = [
@@ -168,6 +186,18 @@ export function buildBackfillBatchProbes(batch = [], existingFacts = []) {
             };
         }
 
+        const participants = historicalParticipants(ev, characters);
+        for (const [idx, ch] of participants.entries()) {
+            const name = [ch.name, ...(ch.aliases || []).slice(0, 4)].map((value) => String(value).slice(0, 60)).join(' / ');
+            questions['bf_know_' + ev.bid + '_' + idx] = {
+                type: 'noul',
+                instructions: '只看历史片段 [' + ev.bid + ']。正文是否明确证明「' + name + '」当年亲手参与、亲眼目睹、亲耳听见完整秘密，或当时被明确告知完整秘密？',
+                criteria: {
+                    true_description: '角色亲历、参与或明确获知了该秘密的完整内容。',
+                    false_description: '角色只是被提到、是被隐瞒的对象、虽在场却未察觉、事后才得知，或证据不足。',
+                },
+            };
+        }
         probeMap[secId] = {
             kind: 'backfill_secret',
             item: ev,
@@ -195,25 +225,27 @@ export function evaluateBackfillBatch(batch = [], answers = {}, ledger = null, o
         const pSec = answers?.[`bf_sec_${ev.bid}`]?.noul;
         const pPub = ev.scene === 'meanwhile' ? 0 : answers?.[`bf_pub_${ev.bid}`]?.noul;
 
-        if (typeof pReal !== 'number' || !Number.isFinite(pReal) || pReal < minReal) continue;
-        if (typeof pSec !== 'number' || !Number.isFinite(pSec) || pSec < minSecret) continue;
+        if (!Number.isFinite(pReal) || pReal < minReal || pReal > 1) continue;
+        if (!Number.isFinite(pSec) || pSec < minSecret || pSec > 1) continue;
+        if (!Number.isFinite(pPub) || pPub < 0 || pPub > 1) continue;
 
-        const hasCovertCue = COVERT_ACTION_CUE_RE.test(ev.text);
+        const hasCovertCue = COVERT_ACTION_CUE_RE.test(ev.text) || ENGLISH_SECRET_RE.test(ev.text);
         const isCovert = ev.scene === 'meanwhile' || hasCovertCue || (typeof pPub === 'number' && pPub < 0.60);
         // 如果主场景被判定高度公开 (>=0.80) 且无隐蔽词，但秘密置信度极高 (>=0.88) 仍保留（因为当时不在场的人依然不知情）
         if (ev.scene !== 'meanwhile' && !isCovert && typeof pPub === 'number' && pPub >= 0.80 && pSec < 0.88) {
             continue;
         }
 
-        const cleanTruth = String(ev.truthCandidate || ev.text || '').trim().slice(0, 120);
+        const cleanTruth = String(ev.truthCandidate || ev.text || '').trim().slice(0, 220);
         if (cleanTruth.length < 10) continue;
         const factId = `hist_f_${shortHash(`${ev.floor}::${cleanTruth}`).slice(0, 8)}`;
         if (existingIds.has(factId) || existingTruths.some((t) => isNearDuplicateTruth(t, cleanTruth))) continue;
 
         const titleCore = formatAutoSecretTitle(cleanTruth);
-        const mentionedChars = characters
-            .filter((ch) => [ch.name, ...(ch.aliases || [])].some((nm) => nm && nm.length >= 2 && ev.text.includes(nm)))
-            .map((ch) => ch.name);
+        const knownCharacters = historicalParticipants(ev, characters).filter((ch, index) => {
+            const confidence = answers?.['bf_know_' + ev.bid + '_' + index]?.noul;
+            return Number.isFinite(confidence) && confidence >= 0.82 && confidence <= 1;
+        });
 
         results.push({
             id: factId,
@@ -226,7 +258,9 @@ export function evaluateBackfillBatch(batch = [], answers = {}, ledger = null, o
             publicLabel: ev.scene === 'meanwhile' ? '早先另一处发生的不明动静' : '早先私下发生的一桩隐秘旧事',
             truth: cleanTruth,
             summary: `[第${ev.floor + 1}楼] ${cleanTruth}`,
-            entities: mentionedChars.slice(0, 6),
+            entities: extractSecretEntities(ev.text, characters),
+            knownCharIds: knownCharacters.map((ch) => ch.id),
+            knownCharNames: knownCharacters.map((ch) => ch.name),
             confidence: Number(pSec.toFixed(3)),
             nowReal: Number(pReal.toFixed(3)),
         });

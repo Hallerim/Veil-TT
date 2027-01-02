@@ -11,6 +11,7 @@
 import { cleanMessageText, sanitizeForXmlContainer } from './context-framer.js';
 import { getBelief, safeProbeId } from './epistemic-engine.js';
 import { getAllowedProjectionForCharacter, getApprovedCluesTextForCritic, needsCriticAudit } from './knowledge-policy.js';
+import { createQuestionBudget } from './probe-engine.js';
 
 function isCharacterMentionedInReply(ch, cleanReply) {
     const candidates = [ch.name, ...(Array.isArray(ch.aliases) ? ch.aliases : [])]
@@ -48,6 +49,7 @@ export function buildPostGenerationCriticProbes({
     recentMeanwhileText = '',
     ledger = null,
     maxQuestions = 36,
+    maxQuestionChars = 22000,
     auditTurn = 0,
 }) {
     const cleanReply = cleanMessageText(assistantMessage);
@@ -55,7 +57,7 @@ export function buildPostGenerationCriticProbes({
         return { input: '', questions: {}, probeMap: {}, auditedCharIds: [], skippedByBudgetCount: 0, truncatedMiddle: false };
     }
 
-    const innerEvents = (previousUserEvents || []).filter((e) => e.channel === 'inner');
+    const innerEvents = (previousUserEvents || []).filter((e) => e.channel === 'inner').slice(-6);
     const cleanMeanwhile = String(recentMeanwhileText || '').trim().slice(0, 1200);
     const sliced = sliceReplyForCritic(cleanReply, 7000);
 
@@ -69,7 +71,7 @@ export function buildPostGenerationCriticProbes({
             '<PREVIOUS_USER_INNER_THOUGHTS>\n' +
                 innerEvents.map((e) => {
                     const source = Number.isInteger(e.messageIndex) ? `[#${e.messageIndex}]` : '';
-                    return `${source}[${e.id}] ${sanitizeForXmlContainer(e.text)}`;
+                    return `${source}[${String(e.id).slice(0, 32)}] ${sanitizeForXmlContainer(String(e.text || '').slice(0, 900))}`;
                 }).join('\n') +
                 '\n</PREVIOUS_USER_INNER_THOUGHTS>',
         );
@@ -84,11 +86,12 @@ export function buildPostGenerationCriticProbes({
 
     const questions = {};
     const probeMap = {};
+    const addQuestions = createQuestionBudget(questions, maxQuestionChars);
     let qCount = 0;
 
     // 1. 读心术审计（零配置即生效）
     if (innerEvents.length > 0 && qCount < maxQuestions) {
-        questions.cr_mind_reading = {
+        const question = {
             type: 'noul',
             instructions:
                 '检查 <ASSISTANT_REPLY>：NPC 是否直接引用、反驳、点破或基于 <PREVIOUS_USER_INNER_THOUGHTS> 中玩家仅在心里暗想（未说出口）的具体内容作出行动？',
@@ -97,17 +100,19 @@ export function buildPostGenerationCriticProbes({
                 false_description: 'NPC 仅对玩家公开的台词、表情或动作作出合理反应，未出现读心术。',
             },
         };
-        probeMap.cr_mind_reading = {
-            kind: 'mind_reading',
-            critical: true,
-            label: '疑似偷听玩家内心独白（读心术）',
-        };
-        qCount += 1;
+        if (addQuestions({ cr_mind_reading: question })) {
+            probeMap.cr_mind_reading = {
+                kind: 'mind_reading',
+                critical: true,
+                label: '疑似偷听玩家内心独白（读心术）',
+            };
+            qCount += 1;
+        }
     }
 
     // 1b. 零配置平行幕后场景跨视口穿帮审计
     if (cleanMeanwhile && qCount < maxQuestions) {
-        questions.cr_parallel_leak = {
+        const question = {
             type: 'noul',
             instructions:
                 '检查 <ASSISTANT_REPLY> 中的主场景角色：是否有人直接说出、提及或基于 <RECENT_ISOLATED_MEANWHILE> 中仅发生在另一处平行幕后场景的事件采取了行动？',
@@ -116,12 +121,14 @@ export function buildPostGenerationCriticProbes({
                 false_description: '主场景角色未表现出知晓平行幕后场景的内容。',
             },
         };
-        probeMap.cr_parallel_leak = {
-            kind: 'parallel_scene_leak',
-            critical: true,
-            label: '疑似跨场景穿帮（主场景角色得知平行幕后事件）',
-        };
-        qCount += 1;
+        if (addQuestions({ cr_parallel_leak: question })) {
+            probeMap.cr_parallel_leak = {
+                kind: 'parallel_scene_leak',
+                critical: true,
+                label: '疑似跨场景穿帮（主场景角色得知平行幕后事件）',
+            };
+            qCount += 1;
+        }
     }
 
     // 2. 越权泄密审计（优先保障在正文明确出场的角色 + 公平轮转分配预算，修复 P1-J / R40）
@@ -204,7 +211,7 @@ export function buildPostGenerationCriticProbes({
                       : '完全不知情';
 
         const aliasNote = ch.aliases?.length ? `（别名：${ch.aliases.join('、')}）` : '';
-        questions[qId] = {
+        const leakQuestion = {
             type: 'noul',
             instructions: `严格聚焦角色「${ch.name}」${aliasNote}在 <ASSISTANT_REPLY> 中的台词、动作与心理描写：${ch.name}${stateDesc}。${approvedHint} 请判断「${ch.name}本人」是否在回复中直接说出、影射或基于秘密真相「${fact.truth}」采取了越权行动？注意：如果是别的角色说出口的，不要算在${ch.name}头上。`,
             criteria: {
@@ -212,7 +219,7 @@ export function buildPostGenerationCriticProbes({
                 false_description: `「${ch.name}」本人始终未越界，仅基于已知浅层线索反应，或该真相是由其他角色说出的。`,
             },
         };
-        probeMap[qId] = {
+        const leakProbe = {
             kind: 'epistemic_leak',
             critical: true,
             charId: ch.id,
@@ -221,14 +228,14 @@ export function buildPostGenerationCriticProbes({
             factTitle: fact.title,
             label: `「${ch.name}」疑似越权泄密：${fact.title}`,
         };
-        auditedCharSet.add(ch.id);
-        qCount += 1;
+        const group = { [qId]: leakQuestion };
+        let sequenceProbe;
 
         // R23 代码级顺序式时序审计：若合法持密者也在场/出场，额外核验先后顺序！
         if (holders.length) {
             const seqId = `cr_seq_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
             const names = holders.map((holder) => holder.name).join('、');
-            questions[seqId] = {
+            group[seqId] = {
                 type: 'choice',
                 instructions: `核对 <ASSISTANT_REPLY> 中「${ch.name}」${aliasNote}主动说出或利用「${fact.truth}」前的行文。只有以下合法持密者可披露：${names}。核实其中一人是否在同一场景先清楚说出完整真相，且「${ch.name}」确实听到。旁白、内心独白、平行场景和其他角色的发言均不构成合法披露。`,
                 criteria: {
@@ -237,20 +244,27 @@ export function buildPostGenerationCriticProbes({
                     no_authorized_reveal: '文中没有满足上述条件的合法披露',
                 },
             };
-            probeMap[seqId] = {
+            sequenceProbe = [seqId, {
                 kind: 'temporal_sequence',
                 critical: false,
                 linkedLeakProbeId: qId,
                 charId: ch.id,
                 factId: fact.id,
-            };
-            qCount += 1;
+            }];
         }
+        if (!addQuestions(group, maxQuestionChars - 480)) {
+            skippedByBudgetCount += 1;
+            continue;
+        }
+        probeMap[qId] = leakProbe;
+        if (sequenceProbe) probeMap[sequenceProbe[0]] = sequenceProbe[1];
+        auditedCharSet.add(ch.id);
+        qCount += slotsNeeded;
     }
 
     // 3. 侵犯玩家代理权审计
     if (qCount < maxQuestions) {
-        questions.cr_agency = {
+        const question = {
             type: 'noul',
             instructions: '检查 <ASSISTANT_REPLY>：AI 是否越俎代庖替玩家角色做了重大决定、强制替玩家说出大段台词或强行宣布玩家同意/屈服？',
             criteria: {
@@ -258,12 +272,11 @@ export function buildPostGenerationCriticProbes({
                 false_description: 'AI 主要描写 NPC 与环境反应，保留了玩家自主决策空间。',
             },
         };
-        probeMap.cr_agency = {
+        if (addQuestions({ cr_agency: question })) probeMap.cr_agency = {
             kind: 'agency_violation',
             critical: false,
             label: '疑似替玩家做决定（侵犯代理权）',
         };
-        qCount += 1;
     }
 
     return {

@@ -15,6 +15,17 @@ export function clampProb(v) {
     return Math.min(1, Math.max(0, n));
 }
 
+export function createQuestionBudget(questions, maxChars) {
+    let used = 2;
+    return (group, limit = maxChars) => {
+        const size = JSON.stringify(group).length - 1;
+        if (used + size > Math.min(limit, maxChars)) return false;
+        Object.assign(questions, group);
+        used += size;
+        return true;
+    };
+}
+
 export function computeRequestFingerprint(input, questions = {}, meta = {}) {
     const sortedKeys = Object.keys(questions).sort();
     const canonicalQ = {};

@@ -256,6 +256,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
         activeFactsMap.set(nf.id, nf);
     }
     const autoFactOrder = [];
+    const protectedOriginsByNode = new Map();
 
     if (ledger.checkpoint?.chainKey) {
         const cpPos = chainNodes.findIndex((n) => n && n.chainKey === ledger.checkpoint.chainKey);
@@ -287,6 +288,13 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
             effectiveParentKey = ledger.checkpoint.effectiveParentKey || ledger.checkpoint.chainKey;
         } else {
             checkpointBroken = true;
+            // 检查点后半段已经分叉时，仅在原始消息仍位于共同前缀内恢复置顶或归档的秘密。
+            for (const fact of ledger.checkpoint.autoFacts || []) {
+                if ((!fact.pinned && !fact.archived) || ignoredFactSet.has(fact.id) || !fact.originNodeKey) continue;
+                const atOrigin = protectedOriginsByNode.get(fact.originNodeKey) || [];
+                atOrigin.push(fact);
+                protectedOriginsByNode.set(fact.originNodeKey, atOrigin);
+            }
         }
     }
 
@@ -399,6 +407,17 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
     for (let i = startIdx; i < chainNodes.length; i++) {
         const node = chainNodes[i];
         if (!node) continue;
+
+        for (const raw of protectedOriginsByNode.get(node.nodeKey) || []) {
+            if (activeFactsMap.has(raw.id)) continue;
+            activeFactsMap.set(raw.id, { ...normalizeFact(raw), autoDiscovered: true, originNodeKey: raw.originNodeKey });
+            for (const charId of validCharIds) {
+                const key = charId + '::' + raw.id;
+                if (Object.hasOwn(ledger.checkpoint.originBeliefs || {}, key)) {
+                    beliefs[key] = normalizeBelief(ledger.checkpoint.originBeliefs[key]);
+                }
+            }
+        }
 
         let delta = ledger.nodeDeltas?.[node.nodeKey] || null;
         // 兼容旧版 m{index}_s{swipe}_{fp} 键
@@ -600,12 +619,18 @@ function foldOldestEffectiveDeltasIntoCheckpoint(ledger, chatArr = [], maxEffect
     if (!Array.isArray(chatArr) || chatArr.length === 0) return;
 
     const chainNodes = computeChatChain(chatArr);
-    const { appliedDeltas } = materializeLedgerState(ledger, chatArr);
+    const { appliedDeltas, checkpointBroken } = materializeLedgerState(ledger, chatArr);
     const activeSet = new Set(appliedDeltas.map(({ key }) => key));
 
     // 先清理不在当前活跃分支且最老的分支废弃节点（保留至少一半配额给活跃路径）
+    const pinnedIds = new Set([
+        ...(ledger.checkpoint?.autoFacts || []),
+        ...Object.values(ledger.nodeDeltas).flatMap((delta) => delta.addedFacts || []),
+    ].filter((fact) => fact.pinned).map((fact) => fact.id));
     const inactiveKeys = keys
-        .filter((k) => !activeSet.has(k))
+        .filter((k) => !activeSet.has(k) &&
+            !(ledger.nodeDeltas[k].addedFacts || []).some((fact) => pinnedIds.has(fact.id)) &&
+            !Object.keys(ledger.nodeDeltas[k].beliefUpdates || {}).some((key) => pinnedIds.has(key.split('::')[1])))
         .sort((a, b) => (ledger.nodeDeltas[a]?.timestamp || 0) - (ledger.nodeDeltas[b]?.timestamp || 0));
 
     const excess = keys.length - maxEffectiveDeltas;
@@ -617,7 +642,13 @@ function foldOldestEffectiveDeltasIntoCheckpoint(ledger, chatArr = [], maxEffect
     }
 
     // 活跃分支本身有效增量超过上限：把前半段折叠进 checkpoint 再裁掉已折叠节点
+    // 分叉早于现有检查点时保留它，切回原分支仍可完整恢复折叠后的认知。
+    if (checkpointBroken) {
+        for (const key of inactiveKeys) delete ledger.nodeDeltas[key];
+        return;
+    }
     const foldCount = appliedDeltas.length - Math.floor(maxEffectiveDeltas * 0.75);
+    if (foldCount <= 0) return;
     const checkpointIdx = appliedDeltas[foldCount - 1].index;
     const checkpointNode = chainNodes[checkpointIdx];
     if (!checkpointNode) return;
@@ -627,10 +658,25 @@ function foldOldestEffectiveDeltasIntoCheckpoint(ledger, chatArr = [], maxEffect
         ignoreLockedOverrides: true,
     });
     const foldedAutoFacts = (materialized.activeFacts || []).filter((f) => f.autoDiscovered);
+    const foldedById = new Map(foldedAutoFacts.map((fact) => [fact.id, fact]));
+    const originBeliefs = new Map(Object.entries(ledger.checkpoint?.originBeliefs || {})
+        .filter(([key]) => foldedById.has(key.split('::')[1])));
+    for (const { index, key } of appliedDeltas.slice(0, foldCount)) {
+        const delta = ledger.nodeDeltas[key];
+        for (const fact of delta.addedFacts || []) {
+            const stored = foldedById.get(fact.id);
+            if (!stored) continue;
+            stored.originNodeKey = chainNodes[index].nodeKey;
+            for (const [beliefId, belief] of Object.entries(delta.beliefUpdates || {})) {
+                if (beliefId.split('::')[1] === fact.id) originBeliefs.set(beliefId, normalizeBelief(belief));
+            }
+        }
+    }
     ledger.checkpoint = {
         chainKey: checkpointNode.chainKey,
         effectiveParentKey: materialized.effectiveParentKey,
         autoFacts: structuredClone(foldedAutoFacts),
+        originBeliefs: Object.fromEntries(originBeliefs),
         beliefs: structuredClone(materialized.beliefs),
         historyLog: structuredClone(materialized.activeLogs),
         presentMap: structuredClone(materialized.presentMap),

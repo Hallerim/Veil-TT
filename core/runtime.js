@@ -14,7 +14,7 @@
  *  - 适配 gemini-decision-1 / gemini-decision-2 快慢双模型分工。
  */
 
-import { DEFAULT_SETTINGS, PORTABLE_SETTINGS, getHostPlatformLabel, getOriginSafe, normalizeSettingsPatch, sanitizeStoreKey } from './store.js';
+import { DEFAULT_SETTINGS, PORTABLE_SETTINGS, getHostPlatformLabel, getOriginSafe, normalizeSettingsPatch, sanitizeStoreKey, shortHash } from './store.js';
 import { isLocalEndpoint, RECOMMENDED_DECISION_MODELS, resolveEffectiveProtocol } from './decisions-client.js';
 import { VEIL_VERSION } from './semantic-bus.js';
 import {
@@ -33,6 +33,7 @@ import {
     evaluateAutoSecretDetections,
     equivalentCharacterNames,
     isLikelyNonPersonNoise,
+    isNearDuplicateTruth,
     normalizeCharacterName,
     proposeEntityCandidates,
 } from './auto-discovery.js';
@@ -71,6 +72,7 @@ import {
     evaluateWorldInfoProbes,
     loadNativeWorldInfoEntries,
     loadSingleWorldEntries,
+    scanWorldInfoSpoilerRisks,
 } from './worldinfo-bridge.js';
 import { containsPrivateTruth, isSafeFalseNarrative, listPrivateProjectionFacts, needsCriticAudit, normalizeBelief, normalizeFact, preferMergedBelief } from './knowledge-policy.js';
 
@@ -88,6 +90,38 @@ const DIAGNOSTIC_SKIPS = new Set([
     'not_assistant_message', 'api_error_message', 'empty_assistant_content',
     'skipped_assistant_message', 'nothing_to_do', 'critic_inconclusive', 'manual_critic_blocked',
 ]);
+const TRACE_REASONS = {
+    missing_api_key: '未填写 API Key',
+    invalid_endpoint: '接口地址无效',
+    breaker_open: '接口熔断，稍后重试',
+    key_cooldown: '凭据处于冷却期',
+    safety_blocked: '请求被安全过滤拦截',
+    safety_cooldown: '安全过滤冷却中',
+    timeout: '请求超时',
+    rate_limited: '接口限流',
+    auth_error: '接口认证失败',
+    coverage_low: '有效答卷覆盖率不足',
+    critic_inconclusive: '审计未通过有效答卷校验，暂缓入账',
+    manual_critic_blocked: '手动复审拦截了本次入账',
+    disabled: '扩展已关闭',
+    demo_sandbox: '试玩沙盒处于启用状态',
+    secret_origin_mismatch: '接口地址与凭据绑定不一致',
+    empty_chat: '当前聊天为空',
+    no_valid_message: '没有有效剧情消息',
+    load_failed: '账本加载失败',
+    load_error: '账本加载失败',
+    loading: '账本尚未就绪',
+    no_reply: '没有可审计的回复',
+    no_probes: '本轮没有适用探针',
+    critic_disabled: '生成后审计已关闭',
+    ingestion_disabled: 'AI 回复入账已关闭',
+    already_committed: '该回复已入账',
+    api_error_message: '宿主报告回复生成失败',
+    not_assistant_message: '当前消息不是 AI 回复',
+    l3_auto_retry: '严重越权，已触发重新生成',
+    request_failed: '判别请求失败',
+    runtime_error: '阶段执行失败',
+};
 
 export function createVeilRuntime({ store, client, bus, host = {} }) {
     const getChatId = host.getChatId || (() => 'default_chat');
@@ -108,7 +142,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     const notifyUser = host.notifyUser || (() => {});
 
     let settings = { ...DEFAULT_SETTINGS };
-    const buildProjection = (ledger, options) => buildEpistemicProjection(ledger, { ...options, tone: settings.projectionTone });
+    const buildProjection = (ledger, options) => buildEpistemicProjection(ledger, {
+        ...options, tone: settings.projectionTone, redactPrivateTruth: true,
+    });
     let secretApiKeys = '';
     let settingsWrite = Promise.resolve();
     let usingTTStore = false;
@@ -140,6 +176,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     let latestCriticRequestId = 0;
     let lastPreGenTrace = null;
     let lastCriticTrace = null;
+    let lastPostGenTrace = null;
     let lastWiAudit = null;
     let nativeWiAuditId = 0;
     let nativeWiAbort = null;
@@ -162,6 +199,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     let disposed = false;
     let preGenTaskId = 0;
     let postGenTaskId = 0;
+    const generationTraceRuns = {};
     let preGenAbort = null;
     let postGenAbort = null;
     let manualCriticAbort = null;
@@ -206,9 +244,23 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         if (disposed) return { skipped: true, reason: 'stale_disposed' };
         const chatId = getChatId();
         const epoch = sessionEpoch;
+        const appliedSettings = settings;
+        const criticRequestId = latestCriticRequestId;
+        const run = Symbol(stage);
+        generationTraceRuns[stage] = run;
         const previousFailureCount = decisionFailureCount;
         const result = await operation(chat);
-        if (epoch !== sessionEpoch || getChatId() !== chatId || result.reason?.startsWith('stale')) return result;
+        if (epoch !== sessionEpoch || getChatId() !== chatId || appliedSettings !== settings ||
+            generationTraceRuns[stage] !== run || result.reason?.startsWith('stale')) return result;
+        if (result.skipped && !result.traced) {
+            if (stage === 'pre_generation') lastPreGenTrace = buildDecisionTrace('pregen', { status: 'skipped', reason: result.reason });
+            else {
+                lastPostGenTrace = buildDecisionTrace('postgen', { status: 'skipped', reason: result.reason });
+                if (criticRequestId === latestCriticRequestId) {
+                    lastCriticTrace = buildDecisionTrace('critic', { status: 'skipped', reason: result.reason });
+                }
+            }
+        }
         const reason = DIAGNOSTIC_SKIPS.has(result.reason) ? result.reason
             : result.skipped ? 'skipped'
             : result.autoRetried ? 'l3_auto_retry'
@@ -237,6 +289,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         return `${Math.round(val * 100)}%`;
     }
 
+    function decisionTraceStatus(result, inconclusive = false) {
+        if (!result.ok) return { status: 'failed', reason: result.errorType || 'request_failed' };
+        if (inconclusive || (result.coverageRate ?? 1) < 0.8) return { status: 'inconclusive', reason: 'coverage_low' };
+        return { status: 'completed' };
+    }
+
     function buildDecisionTrace(stage, {
         model = '',
         protocol = '',
@@ -249,15 +307,18 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         sceneSummary = null,
         criticResult = null,
         cached = false,
-        error = '',
+        status = 'completed',
+        reason = '',
+        source = '',
     } = {}) {
         const charById = new Map((ledger?.characters || []).map((c) => [c.id, c.name]));
         const factById = new Map((ledger?.facts || []).map((f) => [f.id, f.title]));
+        const explained = new Set();
         const items = [];
         const totalQuestions = Object.keys(questions || {}).length;
-        const answeredCount = Object.keys(answers || {}).length;
+        const answeredCount = Object.keys(questions).filter((key) => Object.hasOwn(answers || {}, key)).length;
 
-        if (stage === 'pregen') {
+        if (stage === 'pregen' || stage === 'postgen') {
             if (sceneSummary?.realityLayer) {
                 const rc = answers?.sc_reality?.confidence;
                 items.push({
@@ -271,12 +332,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             for (const [qId, info] of Object.entries(probeMap || {})) {
                 const ans = answers?.[qId];
                 if (!info) continue;
-                if (info.kind === 'presence' || info.kind === 'auto_entity_mvu_presence' || info.kind === 'auto_entity_presence') {
+                if (['presence', 'meanwhile_presence', 'auto_entity_mvu_presence', 'auto_entity_presence'].includes(info.kind)) {
                     const name = info.name || charById.get(info.charId || info.candId) || info.charId || info.candId;
                     const p = ans?.noul;
                     items.push({
                         category: '在场判定',
-                        label: `${name}${info.kind === 'auto_entity_mvu_presence' ? '（名录）' : ''}`,
+                        label: `${name}${info.kind === 'meanwhile_presence' ? '（幕后）' : info.kind === 'auto_entity_mvu_presence' ? '（名录）' : ''}`,
                         scoreText: formatTracePct(p),
                         verdict: typeof p === 'number' ? (p >= 0.65 ? '在场' : p <= 0.40 ? '离场' : '保持原态') : '缺答',
                         tone: typeof p === 'number' ? (p >= 0.65 ? 'ok' : p <= 0.40 ? 'muted' : 'warn') : 'warn',
@@ -294,26 +355,27 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     const p = ans?.noul;
                     items.push({
                         category: info.kind === 'auto_secret_mw' ? '幕后捕获' : '私密捕获',
-                        label: `${info.eventId} · ${String(info.text || '').slice(0, 20)}`,
+                        label: info.eventId,
                         scoreText: formatTracePct(p),
                         verdict: typeof p === 'number' ? (p >= 0.78 ? '捕获秘密' : '普通剧情') : '缺答',
                         tone: typeof p === 'number' && p >= 0.78 ? 'warn' : 'muted',
                     });
                 } else if (info.kind === 'learn') {
-                    const ch = ans?.choice || 'none';
-                    if (ch !== 'none') {
-                        const cName = charById.get(info.charId) || info.charId;
-                        const fTitle = factById.get(info.factId) || info.factId;
-                        items.push({
-                            category: '认知变化',
-                            label: `${cName} × ${fTitle}`,
-                            scoreText: formatTracePct(ans?.confidence),
-                            verdict: String(ch).startsWith('misled_') ? '听信托词' : ch,
-                            tone: 'ok',
-                        });
-                    }
+                    const choice = ans?.choice;
+                    const cName = charById.get(info.charId) || info.charId;
+                    const fTitle = factById.get(info.factId) || info.factId;
+                    items.push({
+                        category: '认知变化',
+                        label: `${cName} × ${fTitle}`,
+                        scoreText: formatTracePct(ans?.confidence),
+                        verdict: String(choice).startsWith('misled_') ? '听信托词' : choice || '缺答',
+                        tone: !choice ? 'warn' : choice === 'none' ? 'muted' : 'ok',
+                    });
                 }
+                if (['presence', 'meanwhile_presence', 'auto_entity_mvu_presence', 'auto_entity_presence',
+                    'auto_entity_verify', 'auto_secret_main', 'auto_secret_mw', 'learn'].includes(info.kind)) explained.add(qId);
             }
+            if (sceneSummary?.realityLayer) explained.add('sc_reality');
         } else {
             for (const [qId, info] of Object.entries(probeMap || {})) {
                 const ans = answers?.[qId];
@@ -353,6 +415,22 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         tone: typeof p === 'number' ? (p >= threshold ? 'warn' : 'ok') : 'warn',
                     });
                 }
+                if (['epistemic_leak', 'mind_reading', 'parallel_scene_leak', 'agency_violation'].includes(info.kind)) explained.add(qId);
+            }
+        }
+        if (status === 'completed' || (status === 'inconclusive' && answeredCount > 0)) {
+            for (const [key, question] of Object.entries(questions)) {
+                if (explained.has(key)) continue;
+                const answer = answers?.[key];
+                const verdict = question.type === 'choice' ? answer?.choice :
+                    question.type === 'score' ? answer?.score : Number.isFinite(answer?.noul) ? '已作答' : undefined;
+                items.push({
+                    category: '辅助探针',
+                    label: key,
+                    scoreText: formatTracePct(question.type === 'noul' ? answer?.noul : answer?.confidence),
+                    verdict: String(verdict ?? '缺答'),
+                    tone: verdict === undefined ? 'warn' : 'muted',
+                });
             }
         }
 
@@ -367,8 +445,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             totalQuestions,
             answeredCount,
             overallLevel: criticResult?.overallLevel || '',
-            error: String(error || ''),
-            items: items.slice(0, 28),
+            status,
+            source,
+            error: Object.hasOwn(TRACE_REASONS, reason) ? TRACE_REASONS[reason]
+                : status === 'failed' ? TRACE_REASONS.request_failed : status === 'skipped' ? '本轮未运行此阶段' : '',
+            skippedByBudgetCount: criticResult?.skippedByBudgetCount || 0,
+            items,
         };
     }
 
@@ -523,7 +605,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     }
 
     function getCharacterBeliefMaps(ledger) {
-        return [ledger.initialBeliefs, ledger.beliefs, ledger.manualOverrides, ledger.checkpoint?.beliefs,
+        return [ledger.initialBeliefs, ledger.beliefs, ledger.manualOverrides, ledger.checkpoint?.beliefs, ledger.checkpoint?.originBeliefs,
             ...Object.values(ledger.nodeDeltas || {}).map((delta) => delta?.beliefUpdates)].filter(Boolean);
     }
 
@@ -624,7 +706,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 delete bucket[key];
             }
         };
-        for (const bucket of [workLedger.initialBeliefs, workLedger.beliefs, workLedger.checkpoint?.beliefs]) {
+        for (const bucket of [workLedger.initialBeliefs, workLedger.beliefs, workLedger.checkpoint?.beliefs, workLedger.checkpoint?.originBeliefs]) {
             moveBeliefs(bucket);
         }
         moveBeliefs(workLedger.manualOverrides, (target, source) => {
@@ -881,7 +963,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     function applyEpistemicPromptInjection(text) {
         const rawDepth = settings.projectionDepth;
         const depth = rawDepth === 0 || rawDepth === '0' ? 0 : Math.max(0, Number(rawDepth) || 1);
-        return setExtensionPrompt(PROMPT_INJECT_KEY, text || '', depth);
+        const safeText = containsPrivateTruth(text, listPrivateProjectionFacts(currentLedger)) ? '' : text;
+        return setExtensionPrompt(PROMPT_INJECT_KEY, safeText || '', depth);
     }
 
     function applyWorldInfoAugmentInjection(text) {
@@ -1066,6 +1149,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         lastCritic = null;
         lastPreGenTrace = null;
         lastCriticTrace = null;
+        lastPostGenTrace = null;
         lastWiAudit = null;
         lastProjectionAmbient = null;
         lastProjectionSwipeRules = [];
@@ -1174,6 +1258,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         lastCritic = null;
         lastPreGenTrace = null;
         lastCriticTrace = null;
+        lastPostGenTrace = null;
         lastProjection = projection;
         if (!isDemoSandbox) {
             applyWorldInfoAugmentInjection('');
@@ -1299,6 +1384,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         }
         const abortCtrl = new AbortController();
         preGenAbort = abortCtrl;
+        lastPreGenTrace = buildDecisionTrace('pregen', { status: 'running', model: settings.model });
+        notifyUI();
 
         const taskToken = {
             chatId: currentChatId,
@@ -1361,7 +1448,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             }
                         } else if (prevStatus === NODE_STATUS.PENDING) {
                             // MESSAGE_RECEIVED 防抖尚未触发就被用户极速抢发：补跑完整的 Critic + Ingest 通道（绝不绕过 Critic！）
-                            await handlePostGeneration(chatArr.slice(0, latestIdx));
+                            await observeGeneration('post_generation', handlePostGeneration, chatArr.slice(0, latestIdx));
                         }
                         if (!isPreCurrent()) {
                             return { skipped: true, reason: 'stale_after_prev_ai_catchup' };
@@ -1487,9 +1574,18 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 return { skipped: true, reason: 'stale_or_aborted' };
             }
 
-            if (!result.ok) {
+            if (!result.ok || (result.coverageRate ?? 1) < 0.8) {
+                lastPreGenTrace = buildDecisionTrace('pregen', {
+                    model: settings.model,
+                    protocol: result.protocol,
+                    latencyMs: result.latencyMs,
+                    inputTokens: result.usage?.inputTokens,
+                    questions: mergedQuestions,
+                    answers: result.answers,
+                    ...decisionTraceStatus(result),
+                });
                 applyWorldInfoAugmentInjection('');
-                lastError = '判别请求失败';
+                lastError = lastPreGenTrace.error;
                 lastProjectionAmbient = extractRecentAmbientConstraints(chatArr, framed.events);
                 lastProjectionSwipeRules = getSwipeRules(chatArr, chain);
                 lastProjection = buildProjection(workLedger, {
@@ -1619,9 +1715,22 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 lastWiEvaluations = wiEval.evaluations;
 
                 if (!settings.shadowMode && wiEval.selectedEntries.length > 0) {
-                    const augText = buildWorldInfoAugmentPrompt(wiEval.selectedEntries);
+                    const privateFacts = listPrivateProjectionFacts(workLedger);
+                    const safeEntries = wiEval.selectedEntries.filter((entry) => {
+                        const blocked = containsPrivateTruth([entry.comment, entry.content].join('\n'), privateFacts) ||
+                            scanWorldInfoSpoilerRisks([entry], privateFacts).length > 0;
+                        if (blocked) {
+                            const evaluation = wiEval.evaluations.find((item) => item.entryKey === entry.world + '::' + entry.uid);
+                            if (evaluation) {
+                                evaluation.candidateSelected = false;
+                                evaluation.gateReason = 'private_content';
+                            }
+                        }
+                        return !blocked;
+                    });
+                    const augText = buildWorldInfoAugmentPrompt(safeEntries);
                     applyWorldInfoAugmentInjection(augText);
-                    await emitWorldInfoExtra(wiEval.selectedEntries);
+                    if (safeEntries.length > 0) await emitWorldInfoExtra(safeEntries);
                     if (!isPreCurrent()) {
                         return { skipped: true, reason: 'stale_after_wi_emit' };
                     }
@@ -1652,6 +1761,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             return { ok: true, scene: sceneSummary, projection: lastProjection };
         } catch {
             if (!isTaskValid(taskToken) || myTaskId !== preGenTaskId) return { skipped: true, reason: 'stale_or_aborted' };
+            lastPreGenTrace = buildDecisionTrace('pregen', { model: settings.model, status: 'failed', reason: 'runtime_error' });
             lastError = '生成前判别失败';
             notifyUI();
             return { ok: false, error: lastError };
@@ -1733,6 +1843,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         let reviewingStatus;
         let alreadyCommitted;
         let criticResult = null;
+        let criticRequestId = latestCriticRequestId;
+        const postGenSkipped = (reason) => {
+            lastPostGenTrace = buildDecisionTrace('postgen', { status: 'skipped', reason });
+        };
         const runBody = async () => {
             try {
                 if (!isPostCurrent()) return { skipped: true, reason: 'stale_or_aborted' };
@@ -1782,9 +1896,17 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         !alreadyCommitted &&
                         (workLedger.characters.length > 0 || settings.enableAutoDiscovery !== false),
                 );
+                const ingestSkipReason = !settings.enableAssistantIngestion ? 'ingestion_disabled' : alreadyCommitted ? 'already_committed' : 'no_probes';
+                postGenSkipped(ingestSkipReason);
+                if (!needCritic && criticRequestId === latestCriticRequestId) {
+                    lastCriticTrace = buildDecisionTrace('critic', {
+                        status: 'skipped',
+                        reason: settings.enablePostCritic ? 'no_probes' : 'critic_disabled',
+                    });
+                }
 
                 if (!needCritic && !needIngest) {
-                    return { skipped: true, reason: 'nothing_to_do' };
+                    return { skipped: true, reason: 'nothing_to_do', traced: true };
                 }
 
                 setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.REVIEWING, 'post_gen_started');
@@ -1798,7 +1920,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
                 // 1) 执行生成后 Critic 审计
                 if (needCritic) {
-                    const criticRequestId = ++latestCriticRequestId;
+                    criticRequestId = ++latestCriticRequestId;
+                    lastCriticTrace = buildDecisionTrace('critic', { source: 'auto', model: criticModel, status: 'running' });
+                    notifyUI();
                     const rCritic = await runDecision({
                         input: criticSpec.input,
                         questions: criticSpec.questions,
@@ -1819,6 +1943,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         criticResult = evaluatePostGenerationCriticAnswers(rCritic.answers, criticSpec.probeMap, {
                             threshold: settings.criticThreshold,
                         });
+                        criticResult.skippedByBudgetCount = criticSpec.skippedByBudgetCount;
                         if (mayPublish) {
                             lastCriticTrace = buildDecisionTrace('critic', {
                                 model: criticModel,
@@ -1830,11 +1955,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                                 answers: rCritic.answers,
                                 ledger: ledgerBefore,
                                 criticResult,
+                                source: 'auto',
+                                ...decisionTraceStatus(rCritic, criticResult.inconclusive),
                             });
                         }
                         criticResult.model = criticModel;
                         criticResult.auditedCharIds = criticSpec.auditedCharIds;
-                        criticResult.skippedByBudgetCount = criticSpec.skippedByBudgetCount;
                         criticResult.truncatedMiddle = criticSpec.truncatedMiddle;
 
                         for (const v of criticResult.violations) {
@@ -1858,6 +1984,11 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             clearedCorrection = swipeCorrections.delete(parentUserChainKey);
                         }
                     } else {
+                        if (mayPublish) {
+                            lastCriticTrace = buildDecisionTrace('critic', {
+                                model: criticModel, source: 'auto', questions: criticSpec.questions, ...decisionTraceStatus(rCritic),
+                            });
+                        }
                         criticResult = {
                             overallLevel: 'INCONCLUSIVE',
                             passed: false,
@@ -1919,6 +2050,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                                         if (!saved.ok) release(workLedger);
                                         if (isTaskValid(taskToken)) trackRunEvent('retry', saved.ok ? 'stale_reply' : 'save_failed');
                                     } else if (await retryGeneration({ chatId: taskToken.chatId, nodeKey: aiNodeKey, isCurrent: canRetry }) === true) {
+                                        if (canRetry()) postGenSkipped('l3_auto_retry');
                                         return { ok: true, critic: criticResult, ingested: false, autoRetried: true };
                                     } else if (!disposed && workLedger === currentLedger) {
                                         release(workLedger);
@@ -1940,10 +2072,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 }
 
                 if (needIngest && !criticClearedForIngest) {
+                    postGenSkipped('critic_inconclusive');
                     setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.INCONCLUSIVE_PENDING, 'critic_inconclusive');
                     return { ok: true, critic: criticResult, ingested: false, reason: 'critic_inconclusive' };
                 }
                 if (needIngest && manualCriticVetoNode === aiNodeKey) {
+                    postGenSkipped('manual_critic_blocked');
                     setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.BLOCKED_CRITIC, 'manual_critic_blocked');
                     return { ok: true, critic: criticResult, ingested: false, reason: 'manual_critic_blocked' };
                 }
@@ -1999,14 +2133,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         Object.keys(autoAiEntityProbes.probeMap).length > 0 ||
                         Object.keys(autoSecAiProbes.probeMap).length > 0
                     ) {
+                        const questions = { ...coreAiProbes.questions, ...epProbes.questions, ...autoAiEntityProbes.questions, ...autoSecAiProbes.questions };
+                        lastPostGenTrace = buildDecisionTrace('postgen', { model: settings.model, status: 'running', questions });
+                        notifyUI();
                         const rIngest = await runDecision({
                             input: framedAi.input,
-                            questions: {
-                                ...coreAiProbes.questions,
-                                ...epProbes.questions,
-                                ...autoAiEntityProbes.questions,
-                                ...autoSecAiProbes.questions,
-                            },
+                            questions,
                             settings: { ...settings, timeoutMs: criticTimeout },
                             apiKeysOverride: secretApiKeys,
                             purpose: 'critic',
@@ -2018,17 +2150,34 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             return { skipped: true, reason: 'stale_or_aborted_ingest' };
                         }
                         if (manualCriticVetoNode === aiNodeKey) {
+                            postGenSkipped('manual_critic_blocked');
                             setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.BLOCKED_CRITIC, 'manual_critic_blocked');
                             return { ok: true, critic: criticResult, ingested: false, reason: 'manual_critic_blocked' };
                         }
 
-                        if (!rIngest.ok) {
+                        const ingestTrace = {
+                            model: settings.model,
+                            protocol: rIngest.protocol,
+                            latencyMs: rIngest.latencyMs,
+                            inputTokens: rIngest.usage?.inputTokens,
+                            questions,
+                            answers: rIngest.answers,
+                            ...decisionTraceStatus(rIngest),
+                        };
+                        if (ingestTrace.status !== 'completed') {
+                            lastPostGenTrace = buildDecisionTrace('postgen', ingestTrace);
                             setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.INCONCLUSIVE_PENDING, 'ingest_request_failed');
-                            return { ok: false, critic: criticResult, ingested: false, error: rIngest.error };
+                            return { ok: false, critic: criticResult, ingested: false, error: lastPostGenTrace.error };
                         }
 
                         const aiSceneSummary = summarizeCoreSceneAnswers(rIngest.answers, coreAiProbes.activeEvents, {
                             enterThreshold: settings.enterThreshold,
+                        });
+                        lastPostGenTrace = buildDecisionTrace('postgen', {
+                            ...ingestTrace,
+                            probeMap: { ...epProbes.probeMap, ...autoAiEntityProbes.probeMap, ...autoSecAiProbes.probeMap },
+                            ledger: ledgerBefore,
+                            sceneSummary: aiSceneSummary,
                         });
 
                         const hasAuthRosterAi = Boolean(aiMvuDir?.available && aiMvuDir.characters?.length > 0);
@@ -2121,6 +2270,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 return { ok: true, critic: criticResult, ingested: false };
             } catch {
                 if (!isTaskValid(taskToken) || myTaskId !== postGenTaskId) return { skipped: true, reason: 'stale_or_aborted' };
+                if (criticRequestId === latestCriticRequestId && lastCriticTrace?.status === 'running') {
+                    lastCriticTrace = buildDecisionTrace('critic', { status: 'failed', source: 'auto', reason: 'runtime_error' });
+                }
+                lastPostGenTrace = buildDecisionTrace('postgen', { status: 'failed', reason: 'runtime_error' });
                 lastError = '生成后审计失败';
                 notifyUI();
                 return { ok: false, error: lastError };
@@ -2205,6 +2358,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         lastCritic = null;
         lastPreGenTrace = null;
         lastCriticTrace = null;
+        lastPostGenTrace = null;
         lastProjectionAmbient = null;
         lastProjectionSwipeRules = [];
         lastWiEvaluations = [];
@@ -2336,6 +2490,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 settings,
                 hasApiKey: Boolean(secretApiKeys && secretApiKeys.trim()),
                 chatId: isDemoSandbox ? '独立试玩沙盒' : currentChatId,
+                chatFloors: isDemoSandbox ? 0 : getChatArray().length,
                 isDemoSandbox,
                 ledgerLoadState,
                 canEditLedger: isDemoSandbox || canReadRoster(),
@@ -2347,6 +2502,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 decisionTraces: {
                     preGen: lastPreGenTrace,
                     critic: lastCriticTrace,
+                    postGen: lastPostGenTrace,
                 },
                 lastWiAudit,
                 lastWiEvaluations,
@@ -2415,6 +2571,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 secretApiKeys = nextSecret;
                 lastError = warning;
                 cancelAllInFlightTasks();
+                lastPreGenTrace = lastCriticTrace = lastPostGenTrace = null;
 
                 lastProjection = buildProjection(currentLedger, {
                     ambientConstraints: lastProjectionAmbient,
@@ -2487,6 +2644,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             lastProjection = buildProjection(currentLedger);
             lastPreGenTrace = null;
             lastCriticTrace = null;
+            lastPostGenTrace = null;
             clearAllPromptInjections();
             notifyUI();
         },
@@ -2509,6 +2667,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             lastProjection = buildProjection(currentLedger);
             lastPreGenTrace = null;
             lastCriticTrace = null;
+            lastPostGenTrace = null;
             applyEpistemicPromptInjection(
                 settings.enabled && !settings.shadowMode && settings.enableEpistemicProjection ? lastProjection.text : '',
             );
@@ -2562,6 +2721,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 if (!isRecord(parsed.checkpoint)) throw new Error('checkpoint 字段格式不正确');
                 assertRecords(parsed.checkpoint.autoFacts, 'checkpoint.autoFacts');
                 assertRecords(parsed.checkpoint.historyLog, 'checkpoint.historyLog');
+                if (parsed.checkpoint.originBeliefs !== undefined && !isRecord(parsed.checkpoint.originBeliefs)) {
+                    throw new Error('检查点初始知情记录格式不正确');
+                }
                 if (parsed.checkpoint.verifiedPresenceIds !== undefined &&
                     !Array.isArray(parsed.checkpoint.verifiedPresenceIds)) throw new Error('检查点在场记录格式不正确');
             }
@@ -2761,28 +2923,27 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         cancelHistoryBackfill() {
             backfillAbort?.abort();
-            backfillAbort = null;
         },
 
         async scanHistorySecrets({ mode = 'recent_30', startFloor, endFloor, onProgress } = {}) {
             assertLedgerEditable();
             if (isDemoSandbox) throw new Error('试玩沙盒模式不支持扫描真实历史楼层，请先退出沙盒');
+            if (backfillAbort) throw new Error('已有历史扫描正在处理，请等待其结束。');
             const originWarn = getActiveOriginKeyWarning();
             if (originWarn) throw new Error(originWarn);
-            if (!secretApiKeys.trim() && !isLocalEndpoint(settings.endpoint)) {
-                throw new Error('请先在「接口配置」中填写 API Key');
-            }
-
             const chatArr = getChatArray();
             const plan = collectBackfillCandidates(chatArr, {
                 mode,
                 startFloor,
                 endFloor,
-                existingFacts: currentLedger.facts || [],
+                existingFacts: currentLedger.facts,
                 playerName: getPlayerName(),
                 maxCandidates: 24,
                 batchSize: 6,
             });
+            if (!secretApiKeys.trim() && !isLocalEndpoint(settings.endpoint)) {
+                throw new Error('请先在「接口配置」中填写 API Key');
+            }
             if (plan.batches.length === 0) {
                 return {
                     ok: true,
@@ -2793,27 +2954,30 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 };
             }
 
-            backfillAbort?.abort();
             const abortCtrl = new AbortController();
             backfillAbort = abortCtrl;
             const epoch = sessionEpoch;
             const chatId = currentChatId;
+            const originalChain = computeChatChain(chatArr);
+            const tail = originalChain.at(-1)?.nodeKey;
+            const inScope = () => !disposed && !isDemoSandbox && epoch === sessionEpoch &&
+                chatId === getChatId() && backfillAbort === abortCtrl &&
+                tail === computeChatChain(getChatArray()).at(-1)?.nodeKey;
             const candidates = [];
             const workingLedger = structuredClone(currentLedger);
             let completedBatches = 0;
             let failedBatches = 0;
+            const stopped = () => ({
+                ok: false,
+                aborted: true,
+                scannedFloors: plan.totalFloorsScanned,
+                screenedEvents: plan.totalCandidates,
+                candidates: inScope() ? candidates : [],
+            });
 
             try {
                 for (const batch of plan.batches) {
-                    if (abortCtrl.signal.aborted || epoch !== sessionEpoch || chatId !== getChatId() || disposed) {
-                        return {
-                            ok: false,
-                            aborted: true,
-                            scannedFloors: plan.totalFloorsScanned,
-                            screenedEvents: plan.totalCandidates,
-                            candidates,
-                        };
-                    }
+                    if (abortCtrl.signal.aborted || !inScope()) return stopped();
                     onProgress?.({
                         batchIndex: completedBatches + 1,
                         totalBatches: plan.batches.length,
@@ -2821,7 +2985,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         foundCount: candidates.length,
                     });
 
-                    const spec = buildBackfillBatchProbes(batch, workingLedger.facts);
+                    if (abortCtrl.signal.aborted || !inScope()) return stopped();
+                    const spec = buildBackfillBatchProbes(batch, workingLedger.facts, workingLedger.characters);
                     const res = await runDecision({
                         input: spec.input,
                         questions: spec.questions,
@@ -2833,24 +2998,16 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                         signal: abortCtrl.signal,
                     }, 'history_backfill');
 
-                    if (abortCtrl.signal.aborted || epoch !== sessionEpoch || chatId !== getChatId() || disposed) {
-                        return {
-                            ok: false,
-                            aborted: true,
-                            scannedFloors: plan.totalFloorsScanned,
-                            screenedEvents: plan.totalCandidates,
-                            candidates,
-                        };
-                    }
+                    if (abortCtrl.signal.aborted || !inScope()) return stopped();
 
                     completedBatches += 1;
-                    if (!res.ok) {
+                    if (!res.ok || (res.coverageRate ?? 1) < 0.8) {
                         failedBatches += 1;
                         continue;
                     }
                     const found = evaluateBackfillBatch(batch, res.answers, workingLedger);
                     for (const item of found) {
-                        candidates.push(item);
+                        candidates.push({ ...item, sourceChatId: chatId, sourceNodeKey: originalChain[item.floor]?.nodeKey });
                         workingLedger.facts.push({ id: item.id, truth: item.truth });
                     }
                 }
@@ -2870,18 +3027,39 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         async importBackfillSecrets(items = []) {
             assertLedgerEditable();
+            if (isDemoSandbox) throw new Error('试玩沙盒模式不支持导入真实历史秘密。');
             if (!Array.isArray(items) || items.length === 0) return { importedCount: 0 };
             const next = structuredClone(currentLedger);
             if (!Array.isArray(next.manualFacts)) next.manualFacts = [];
-            const existingIds = new Set([...(next.facts || []), ...next.manualFacts].map((f) => f.id));
+            const existing = [...next.facts, ...next.manualFacts];
+            const existingIds = new Set(existing.map((f) => f.id));
+            const ignored = new Set(next.ignoredFactIds);
+            const chain = computeChatChain(getChatArray());
             let importedCount = 0;
             for (const raw of items) {
                 if (!raw?.truth) continue;
+                if (raw.sourceChatId && (raw.sourceChatId !== currentChatId || raw.sourceNodeKey !== chain[raw.floor]?.nodeKey)) {
+                    throw new Error('历史扫描结果已过期，请在当前聊天分支重新扫描。');
+                }
                 const fact = buildFactFromBackfillCandidate(raw);
+                if (!fact.truth || existing.some((f) => isNearDuplicateTruth(f.truth, fact.truth))) continue;
+                // 显式导入使用独立记录，旧自动秘密及其分支知情增量继续失效。
+                if (ignored.has(fact.id)) fact.id = 'hist_f_' + shortHash(JSON.stringify([fact.id, fact.truth, fact.originTurn]));
                 if (existingIds.has(fact.id)) continue;
                 existingIds.add(fact.id);
+                existing.push(fact);
                 next.manualFacts.push(fact);
                 next.facts.push(fact);
+                const known = new Set(Array.isArray(raw.knownCharIds) ? raw.knownCharIds : []);
+                for (const ch of next.characters) {
+                    if (ch.isPlayer || !known.has(ch.id)) continue;
+                    next.initialBeliefs[beliefKey(ch.id, fact.id)] = normalizeBelief({
+                        awareness: 'known',
+                        knowsTruth: true,
+                        evidence: '历史回溯确认：当年亲历、参与或明确获知',
+                        updatedAt: Date.now(),
+                    });
+                }
                 importedCount += 1;
             }
             if (importedCount === 0) return { importedCount: 0 };
@@ -3094,16 +3272,23 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
          */
         async runManualCriticNow() {
             if (disposed) return { ok: false, error: 'Veil 已卸载' };
+            const criticRequestId = ++latestCriticRequestId;
+            manualCriticAbort?.abort();
+            const skip = (reason, error) => {
+                lastCriticTrace = buildDecisionTrace('critic', { status: 'skipped', reason, source: 'manual' });
+                notifyUI();
+                return { ok: false, error };
+            };
             if (isDemoSandbox) {
-                return { ok: false, error: '试玩沙盒模式不支持手动复审真实聊天，请先退出沙盒。' };
+                return skip('demo_sandbox', '试玩沙盒模式不支持手动复审真实聊天，请先退出沙盒。');
             }
             const originWarn = getActiveOriginKeyWarning();
-            if (originWarn) return { ok: false, error: originWarn };
+            if (originWarn) return skip('secret_origin_mismatch', originWarn);
 
-            if (ledgerLoadState !== 'READY' || getChatId() !== currentChatId) return { ok: false, error: '当前聊天账本尚未就绪。' };
+            if (ledgerLoadState !== 'READY' || getChatId() !== currentChatId) return skip('loading', '当前聊天账本尚未就绪。');
             const chatArr = getChatArray();
             if (!Array.isArray(chatArr) || chatArr.length === 0) {
-                return { ok: false, error: '当前聊天还没有消息可审计。' };
+                return skip('empty_chat', '当前聊天还没有消息可审计。');
             }
             let targetIdx = -1;
             for (let i = chatArr.length - 1; i >= 0; i--) {
@@ -3114,7 +3299,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 }
             }
             if (targetIdx < 0) {
-                return { ok: false, error: '未找到有效的 AI 回复可复审。' };
+                return skip('no_reply', '未找到有效的 AI 回复可复审。');
             }
 
             const targetMsg = chatArr[targetIdx];
@@ -3142,17 +3327,17 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 auditTurn: Math.floor(targetIdx / 2),
             });
             if (Object.keys(criticSpec.questions).length === 0) {
-                return { ok: false, error: '当前没有需要审计的角色秘密、内心独白或平行场景。' };
+                return skip('no_probes', '当前没有需要审计的角色秘密、内心独白或平行场景。');
             }
 
-            manualCriticAbort?.abort();
             const abortCtrl = new AbortController();
             manualCriticAbort = abortCtrl;
             const epoch = sessionEpoch;
             const chatId = currentChatId;
             const settingsAtStart = settings;
             const tailKey = chain.filter(Boolean).at(-1)?.nodeKey;
-            const criticRequestId = ++latestCriticRequestId;
+            lastCriticTrace = buildDecisionTrace('critic', { status: 'running', source: 'manual', model: criticModel });
+            notifyUI();
             let rCritic;
             try {
                 rCritic = await runDecision({
@@ -3177,6 +3362,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 return { ok: false, error: '复审期间聊天或设置已变化，请按当前内容重新复审。' };
             }
             if (!rCritic.ok) {
+                lastCriticTrace = buildDecisionTrace('critic', {
+                    model: criticModel, source: 'manual', questions: criticSpec.questions, ...decisionTraceStatus(rCritic),
+                });
                 lastCritic = {
                     passed: false,
                     inconclusive: true,
@@ -3217,6 +3405,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 answers: rCritic.answers,
                 ledger: ledgerBefore,
                 criticResult: lastCritic,
+                source: 'manual',
+                ...decisionTraceStatus(rCritic, lastCritic.inconclusive),
             });
 
             const severeViolations = (evalRes.violations || []).filter((v) => v.level === 'L3');

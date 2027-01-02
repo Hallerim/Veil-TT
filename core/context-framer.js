@@ -27,7 +27,21 @@ const STORY_EXTRACT_RE = /<(?:story)\b[^>]*>([\s\S]*?)<\/(?:story)>/gi;
 const MEANWHILE_EXTRACT_RE = /<(meanwhile|parallel_world|parallel_scene)\b[^>]*>([\s\S]*?)<\/\1>/gi;
 const MEANWHILE_TAGS = new Set(['meanwhile', 'parallel_world', 'parallel_scene']);
 const OOC_LINE_RE = /^\s*(?:\(\s*OOC|\[\s*OOC|（\s*OOC|\/\/\s*OOC|OOC\s*[:：])/i;
-const HEADER_LINE_RE = /^\s*(?:(?:[#*=\-—·◆●✿★■【\[]*\s*)?(?:(?:公元?\d{4}年|第[一二三四五六七八九十百0-9]+[卷章幕节回]|时间[:：]|地点[:：]|场景[:：]|Chapter\s+\d+)[^\n。！？!?]{0,28}$)|[✿◆●★■—\-=【\[\s]*与此同时[—\-=。.\s】\]]*$|[一-龥]{2,6}·[一-龥·]{2,14}[。.]?\s*$)/i;
+const TIME_HEADER_VALUE = String.raw`(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?|\d{1,2}点(?:半|\d{1,2}分)?|凌晨|黎明|清晨|上午|正午|中午|午后|下午|傍晚|黄昏|午夜|深夜|[子丑寅卯辰巳午未申酉戌亥]时)`;
+const PLACE_HEADER = String.raw`(?:地点|场景)[:：]\s*[\p{L}\p{N}· ]{1,24}`;
+const HEADER_LINE_RE = new RegExp(String.raw`^\s*[\s#*=\-—·◆●✿★■【\[]*(?:${[
+    '与此同时',
+    String.raw`公元?\d{4}年(?:\d{1,2}月(?:\d{1,2}日)?)?(?:\s*[|｜]\s*[\p{L}\p{N}· ]{1,28})?`,
+    String.raw`第[一二三四五六七八九十百0-9]+[卷章幕节回]|Chapter\s+\d+`,
+    String.raw`时间[:：]\s*${TIME_HEADER_VALUE}(?:\s*[|｜]\s*${PLACE_HEADER})?`,
+    PLACE_HEADER,
+    String.raw`[\p{Script=Han}]{2,6}·[\p{Script=Han}·]{2,14}`,
+].join('|')})[\s*=\-—◆●✿★■】\].。]*$`, 'iu');
+const HEADER_NARRATION_RE = /(?:然后|随后|接着|突然|忽然|说道|说完|走进|走出|推开|站起|\b(?:then|said|walked|opened)\b)/iu;
+
+function isDecorativeHeader(text) {
+    return HEADER_LINE_RE.test(text) && !HEADER_NARRATION_RE.test(text);
+}
 const INNER_HINT_RE = /(?:心中暗想|心想|心里想|暗自思忖|内心独白|暗暗想到|心里暗暗|心里却|心里暗想|心道|腹诽|心里默念|thought to (?:himself|herself|themselves)|mentally)/i;
 const SPEECH_RESUME_RE = /(?:随后|接着|然后|随即|又|转头|抬头|开口|连忙|故意|大声|低声|冷笑|微笑)?(?:说道|说|喊道|喊|道|问道|问|答道|回道|叫道|低语|笑说|冷声说|开口说|喊了一句)\s*[:：]?\s*(?=[“"「『])/;
 const QUOTE_RE = /[“"「『]([^”"」』]{2,})[”"」』]/;
@@ -434,7 +448,7 @@ function buildRawEventsFromText(cleanText, sceneName, speaker, isUser, preserveT
     const paragraphs = cleanText
         .split(/\n+/)
         .map((p) => p.trim())
-        .filter((p) => p.length > 0 && !HEADER_LINE_RE.test(p));
+        .filter((p) => p.length > 0 && !isDecorativeHeader(p));
 
     for (const para of paragraphs) {
         if (OOC_LINE_RE.test(para)) {
@@ -786,7 +800,7 @@ function compactHistoryTurn(text) {
         return `${start ? '…' : ''}${line.slice(start, start + limit)}${start + limit < line.length ? '…' : ''}`;
     };
     for (const paragraph of text.split(/\n+/)) {
-        if (OOC_LINE_RE.test(paragraph) || HEADER_LINE_RE.test(paragraph)) continue;
+        if (OOC_LINE_RE.test(paragraph) || isDecorativeHeader(paragraph)) continue;
         const segments = paragraph.length > 200 ? splitSentencesPreservingQuotes(paragraph) : [paragraph];
         for (const line of segments) {
             const quote = QUOTE_RE.exec(line);

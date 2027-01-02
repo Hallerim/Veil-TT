@@ -6,6 +6,7 @@
 import { getBelief } from '../core/epistemic-engine.js';
 import { openWorldInfoEntryInTT, resolveSidecarMetaForChat, scanWorldInfoSpoilerRisks } from '../core/worldinfo-bridge.js';
 import { isLocalEndpoint, RECOMMENDED_DECISION_MODELS, resolveActualRequestTarget } from '../core/decisions-client.js';
+import { parseBackfillFloorRange } from '../core/history-backfill.js';
 
 const STYLE_ID = 'veil_tt_styles_v22';
 const DRAWER_ID = 'veil_tt_drawer_card';
@@ -286,6 +287,12 @@ function injectStyles() {
             vertical-align: middle;
         }
         #${MODAL_ID} table.veil-table th { background: #141927; color: #bfd0f5; }
+        #${MODAL_ID} .veil-trace, #${MODAL_ID} .veil-backfill-copy { min-width: 0; overflow-wrap: anywhere; }
+        #${MODAL_ID} .veil-trace table { table-layout: fixed; }
+        #${MODAL_ID} .veil-trace th:nth-child(2) { width: 45%; }
+        #${MODAL_ID} .veil-trace th:nth-child(3) { width: 14%; }
+        #${MODAL_ID} .veil-trace td { white-space: normal; }
+        #${MODAL_ID} .veil-backfill-copy { flex: 1; font-size: 12px; line-height: 1.45; }
         #${MODAL_ID} .veil-matrix-scroll {
             max-width: 100%;
             overflow-x: auto;
@@ -442,6 +449,8 @@ export function createVeilUI(controller) {
     let backfillStatus = '';
     let backfillCandidates = [];
     let backfillMode = 'recent_30';
+    let backfillRange = { start: '', end: '' };
+    let backfillRunId = 0;
 
     function isUserEditingInsideModal() {
         if (!modalEl || !modalEl.classList.contains('open')) return false;
@@ -658,6 +667,7 @@ export function createVeilUI(controller) {
 
     function closeModal() {
         modalSession += 1;
+        resetBackfill();
         modelFetchAbort?.abort();
         const keyInput = modalEl?.querySelector('#veil_set_keys');
         if (keyInput) keyInput.value = '';
@@ -667,6 +677,15 @@ export function createVeilUI(controller) {
         modalEl?.classList.remove('open');
         if (modalOpener?.isConnected) modalOpener.focus?.();
         modalOpener = null;
+    }
+
+    function resetBackfill() {
+        backfillRunId += 1;
+        if (backfillRunning) controller.cancelHistoryBackfill?.();
+        backfillRunning = false;
+        backfillStatus = '';
+        backfillCandidates = [];
+        backfillRange = { start: '', end: '' };
     }
 
     function renderDrawer() {
@@ -769,6 +788,7 @@ export function createVeilUI(controller) {
 
     function renderOverviewTab(container) {
         const state = controller.getState();
+        const inspectorOpen = container.querySelector('#veil_decision_inspector')?.open === true;
         const sc = state.scene;
         const m = state.metrics;
         const proj = state.lastProjection;
@@ -870,29 +890,36 @@ export function createVeilUI(controller) {
                             (it) => `<tr>
                                 <td><span class="veil-badge">${escHtml(it.category)}</span></td>
                                 <td>${escHtml(it.label)}</td>
-                                <td style="white-space:nowrap;"><b>${escHtml(it.scoreText)}</b></td>
-                                <td style="white-space:nowrap;"><span class="veil-badge ${badgeColor(it.tone)}">${escHtml(it.verdict)}</span></td>
+                                <td><b>${escHtml(it.scoreText)}</b></td>
+                                <td><span class="veil-badge ${badgeColor(it.tone)}">${escHtml(it.verdict)}</span></td>
                             </tr>`,
                         )
                         .join('');
-                    return `<div style="margin-top:8px;">
+                    const time = Number.isFinite(tr.timestamp) ? new Date(tr.timestamp).toLocaleString() : '—';
+                    const status = ({ running: '运行中', completed: '已完成', failed: '失败', skipped: '跳过', inconclusive: '答卷不足' })[tr.status] || '';
+                    const source = tr.source === 'manual' ? ' · 手动复审' : tr.source === 'auto' ? ' · 自动审计' : '';
+                    return `<div class="veil-trace" style="margin-top:8px;">
                         <div style="font-size:12px;color:#b8c7eb;margin-bottom:6px;">
-                            <b>${escHtml(title)}</b> · ${escHtml(tr.model || '—')}（${escHtml(tr.protocol || 'auto')}）· ${tr.answeredCount}/${tr.totalQuestions} 题 · ${tr.latencyMs}ms${tr.inputTokens ? ` · ${tr.inputTokens} tok` : ''}${tr.cached ? ' · 命中缓存' : ''}
+                            <b>${escHtml(title)}</b>${source} · ${escHtml(time)} · ${escHtml(status)}
+                            <div>${escHtml(tr.model || '—')}（${escHtml(tr.protocol || 'auto')}）· ${escHtml(tr.answeredCount)}/${escHtml(tr.totalQuestions)} 题 · ${escHtml(tr.latencyMs)}ms${tr.inputTokens ? ' · ' + escHtml(tr.inputTokens) + ' tok' : ''}${tr.cached ? ' · 命中缓存' : ''}</div>
+                            ${tr.skippedByBudgetCount ? '<div>预算外未审角色–秘密组合：' + escHtml(tr.skippedByBudgetCount) + '</div>' : ''}
+                            ${tr.error ? '<div class="veil-badge warn">' + escHtml(tr.error) + '</div>' : ''}
                         </div>
                         ${
                             rows
                                 ? `<div style="overflow-x:auto;"><table class="veil-table"><thead><tr><th>类别</th><th>判别项</th><th>分值</th><th>结论</th></tr></thead><tbody>${rows}</tbody></table></div>`
-                                : '<div style="font-size:12px;color:#8d9ec4;">本轮未生成具体判别细项。</div>'
+                                : ''
                         }
                     </div>`;
                 };
-                const totalItems = (traces.preGen?.items?.length || 0) + (traces.critic?.items?.length || 0);
-                return `<details class="veil-box" id="veil_decision_inspector">
+                const totalItems = (traces.preGen?.items?.length || 0) + (traces.critic?.items?.length || 0) + (traces.postGen?.items?.length || 0);
+                return `<details class="veil-box" id="veil_decision_inspector" ${inspectorOpen ? 'open' : ''}>
                     <summary style="cursor:pointer;font-size:13px;font-weight:600;color:#cfe0ff;">
-                        决策模型判别明细（点击核验每题真实打分 · ${totalItems ? `最近共 ${totalItems} 项` : '等待首次运行'}）
+                        决策模型判别明细${totalItems ? '（最近共 ' + totalItems + ' 项）' : ''}
                     </summary>
                     ${renderTraceSection('生成前判别（场景 / 在场 / 秘密）', traces.preGen)}
                     ${renderTraceSection('生成后审计（越权 / 读心 / 串场）', traces.critic)}
+                    ${renderTraceSection('AI 回复入账（场景 / 在场 / 秘密）', traces.postGen)}
                 </details>`;
             })()}
         `;
@@ -1087,7 +1114,7 @@ export function createVeilUI(controller) {
             </div>
 
             ${controller.scanHistorySecrets ? `
-            <details class="veil-box" id="veil_history_backfill_box" ${backfillCandidates.length || backfillRunning ? 'open' : ''}>
+            <details class="veil-box" id="veil_history_backfill_box" ${backfillCandidates.length || backfillRunning || backfillStatus ? 'open' : ''}>
                 <summary style="cursor:pointer;font-size:13px;font-weight:600;color:#cfe0ff;">
                     扫描历史老秘密（补录装插件前几十楼的伏笔）
                 </summary>
@@ -1101,8 +1128,8 @@ export function createVeilUI(controller) {
                         <option value="recent_50" ${backfillMode === 'recent_50' ? 'selected' : ''}>最近 50 楼</option>
                         <option value="custom" ${backfillMode === 'custom' ? 'selected' : ''}>自定义楼层区间</option>
                     </select>
-                    <input class="veil-input" id="veil_backfill_start" type="number" min="1" placeholder="起始楼" style="width:84px;${backfillMode === 'custom' ? '' : 'display:none;'}" />
-                    <input class="veil-input" id="veil_backfill_end" type="number" min="1" placeholder="结束楼" style="width:84px;${backfillMode === 'custom' ? '' : 'display:none;'}" />
+                    <input class="veil-input" id="veil_backfill_start" type="number" min="1" max="${escHtml(state.chatFloors)}" step="1" aria-label="起始楼" placeholder="起始楼" value="${escHtml(backfillRange.start)}" style="width:84px;${backfillMode === 'custom' ? '' : 'display:none;'}" />
+                    <input class="veil-input" id="veil_backfill_end" type="number" min="1" max="${escHtml(state.chatFloors)}" step="1" aria-label="结束楼" placeholder="结束楼" value="${escHtml(backfillRange.end)}" style="width:84px;${backfillMode === 'custom' ? '' : 'display:none;'}" />
                     <button type="button" class="veil-btn primary" id="veil_backfill_run_btn" ${backfillRunning || readOnly || state.isDemoSandbox ? 'disabled' : ''}>${backfillRunning ? '扫描中…' : '开始扫描'}</button>
                     ${backfillRunning ? '<button type="button" class="veil-btn danger" id="veil_backfill_cancel_btn">取消扫描</button>' : ''}
                 </div>
@@ -1114,9 +1141,10 @@ export function createVeilUI(controller) {
                                 .map(
                                     (item, idx) => `<label style="display:flex;gap:8px;align-items:flex-start;padding:8px;border:1px solid rgba(130,156,220,0.2);border-radius:8px;background:#101522;">
                                         <input type="checkbox" data-backfill-idx="${idx}" checked style="margin-top:3px;" />
-                                        <div style="font-size:12px;line-height:1.45;">
+                                        <div class="veil-backfill-copy">
                                             <div><strong>${escHtml(item.title)}</strong> <span class="veil-badge ok">${Math.round((item.confidence || 0) * 100)}%</span> ${item.covert ? '<span class="veil-badge warn">隐蔽/幕后</span>' : ''}</div>
                                             <div style="color:#9eb0d8;margin-top:2px;">${escHtml(item.truth)}</div>
+                                            <div style="color:#b8c7eb;margin-top:3px;">当年知情：${escHtml(item.knownCharNames?.join('、') || '未确认')}</div>
                                         </div>
                                     </label>`,
                                 )
@@ -1347,14 +1375,28 @@ export function createVeilUI(controller) {
             refresh(true);
         });
         container.querySelector('#veil_backfill_run_btn')?.addEventListener('click', async () => {
-            if (backfillRunning || !canApply()) return;
+            if (backfillRunning || pendingLedgerActions.has(state.chatId) || !canApply()) return;
             const mode = container.querySelector('#veil_backfill_mode')?.value || 'recent_30';
             backfillMode = mode;
-            const startRaw = Number.parseInt(container.querySelector('#veil_backfill_start')?.value, 10);
-            const endRaw = Number.parseInt(container.querySelector('#veil_backfill_end')?.value, 10);
-            const startFloor = Number.isFinite(startRaw) ? Math.max(0, startRaw - 1) : undefined;
-            const endFloor = Number.isFinite(endRaw) ? Math.max(0, endRaw - 1) : undefined;
-            const scopeAtStart = state.chatId;
+            backfillRange = {
+                start: container.querySelector('#veil_backfill_start')?.value || '',
+                end: container.querySelector('#veil_backfill_end')?.value || '',
+            };
+            let range = {};
+            if (mode === 'custom') {
+                try {
+                    range = parseBackfillFloorRange(backfillRange.start, backfillRange.end, controller.getState().chatFloors);
+                } catch (error) {
+                    backfillStatus = error.message;
+                    refresh(true);
+                    return;
+                }
+            }
+            const runId = ++backfillRunId;
+            const currentScan = () => {
+                const current = controller.getState();
+                return runId === backfillRunId && current.chatId === state.chatId && current.ledger === ledger;
+            };
             backfillRunning = true;
             backfillCandidates = [];
             backfillStatus = '正在本地初筛历史楼层…';
@@ -1362,35 +1404,39 @@ export function createVeilUI(controller) {
             try {
                 const res = await controller.scanHistorySecrets({
                     mode,
-                    startFloor,
-                    endFloor,
+                    ...range,
                     onProgress: ({ batchIndex, totalBatches, screenedEvents, foundCount }) => {
-                        if (controller.getState().chatId !== scopeAtStart) return;
+                        if (!currentScan()) return;
                         backfillStatus = `扫描中：第 ${batchIndex}/${totalBatches} 批（初筛 ${screenedEvents} 段，已发现 ${foundCount} 条候选老秘密）…`;
                         const stEl = modalEl?.querySelector('#veil_backfill_status');
                         if (stEl) stEl.textContent = backfillStatus;
                     },
                 });
-                if (controller.getState().chatId !== scopeAtStart) return;
+                if (!currentScan()) return;
                 backfillCandidates = res.candidates || [];
                 backfillStatus = res.aborted
                     ? `已取消扫描（已发现 ${backfillCandidates.length} 条候选）。`
                     : backfillCandidates.length
                       ? `扫描完成（共检查 ${res.scannedFloors} 楼、初筛 ${res.screenedEvents} 段）：发现 ${backfillCandidates.length} 条候选老秘密，勾选后即可导入。`
                       : `扫描完成（共检查 ${res.scannedFloors} 楼、初筛 ${res.screenedEvents} 段）：未发现尚未记录的新老秘密。`;
+                if (res.failedBatches) {
+                    backfillStatus = res.ok
+                        ? `部分扫描失败（${res.failedBatches} 批），已获得 ${backfillCandidates.length} 条候选。`
+                        : `扫描失败（${res.failedBatches} 批无有效答卷），请重试。`;
+                }
             } catch (err) {
-                if (controller.getState().chatId === scopeAtStart) {
+                if (currentScan()) {
                     backfillStatus = `扫描失败：${err?.message || err}`;
                 }
             } finally {
-                if (controller.getState().chatId === scopeAtStart) {
+                if (currentScan()) {
                     backfillRunning = false;
                     refresh(true);
                 }
             }
         });
-        container.querySelector('#veil_backfill_import_btn')?.addEventListener('click', async () => {
-            if (!canApply() || backfillCandidates.length === 0) return;
+        bindAction('#veil_backfill_import_btn', async () => {
+            if (backfillCandidates.length === 0) return;
             const picked = [];
             container.querySelectorAll('[data-backfill-idx]').forEach((cb) => {
                 if (cb.checked) {
@@ -1399,14 +1445,11 @@ export function createVeilUI(controller) {
                 }
             });
             if (!picked.length) return;
-            try {
-                const { importedCount } = await controller.importBackfillSecrets(picked);
-                backfillCandidates = [];
-                backfillStatus = importedCount > 0 ? `已成功导入 ${importedCount} 条老秘密并自动置顶保护（可撤销）。` : '所选老秘密均已存在于当前账本中。';
-                refresh(true);
-            } catch (err) {
-                alert(err?.message || err);
-            }
+            const { importedCount } = await controller.importBackfillSecrets(picked);
+            if (!sameView()) return;
+            synchronizeModalScope();
+            backfillCandidates = [];
+            backfillStatus = importedCount > 0 ? `已成功导入 ${importedCount} 条老秘密并自动置顶保护（可撤销）。` : '所选老秘密均已存在于当前账本中。';
         });
 
         container.querySelectorAll('[data-del-fact]').forEach((btn) => {
@@ -2335,9 +2378,7 @@ export function createVeilUI(controller) {
             lastPickedWorld = '';
             wiFilterWorld = '';
             wiSearchKeyword = '';
-            backfillRunning = false;
-            backfillStatus = '';
-            backfillCandidates = [];
+            resetBackfill();
             modalDraftDirty = false;
             renderedLedger = ledger;
             renderedChatId = chatId;
