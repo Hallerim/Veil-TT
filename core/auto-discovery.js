@@ -90,7 +90,7 @@ const EXPLICIT_SPEAKER_RE =
 
 // 中文强动作/神态/生理描写引导模式（非贪婪匹配人名，仅保留明确指向有意识人物的动作/神态，杜绝物体误抓；含右引号后紧跟人物动作）
 const CN_SUBJECT_ACTION_RE =
-    /(?:^|[，,。！？!?\n\s“”"「」『』])([一-龥]{2,4}?)(?=(?:说道|笑道|冷笑|轻笑|低声|压低声音|问道|反问|追问|喊道|怒吼|咆哮|低语|喃喃|叹了口气|叹息|皱眉|皱起眉头|挑眉|抬头|低头|转身|回头|推开门|推门|走出|走进|走过来|走远|离开|停下脚步|点了点头|摇了摇头|咬牙|脸色|眼神|目光|拔剑|拔出|伸手|举起|冷声|沉声|轻声|淡淡地|平静地|紧张地|惊恐地|披着|提着|冲出|抓住|抓到|上前|淡金色的(?:眼眸|瞳仁|眸子)|深蓝色的(?:眼眸|瞳仁|眸子)|眼眸|瞳仁|眸子))/g;
+    /(?:^|[，,。！？!?；;\s“”"「」『』])((?![把将被向朝对从往在的])[一-龥]{2,4}?)(?=(?:说道|笑道|冷笑|轻笑|低声|压低声音|问道|反问|追问|喊道|怒吼|咆哮|低语|喃喃|叹了口气|叹息|皱眉|皱起眉头|挑眉|抬头|低头|转身|回头|推开门|推门|走出|走进|走过来|走远|离开|停下脚步|点了点头|摇了摇头|咬牙|脸色|眼神|目光|拔剑|拔出|伸手|举起|冷声|沉声|轻声|淡淡地|平静地|紧张地|惊恐地|披着|提着|冲出|抓住|抓到|上前|淡金色的(?:眼眸|瞳仁|眸子)|深蓝色的(?:眼眸|瞳仁|眸子)|眼眸|瞳仁|眸子))/g;
 
 // 中文定语修饰的人名模式（严格要求后接人物专属动作/神态，杜绝“的小脸。”“的时候，”等普通名词误报）
 const CN_DE_ENTITY_RE =
@@ -98,15 +98,16 @@ const CN_DE_ENTITY_RE =
 
 // 中文对话/动作对象引导模式（禁用裸单字“道/说”，彻底杜绝“梦道/剑道/甬道/传说”截断误报！）
 const CN_OBJECT_ADDRESSEE_RE =
-    /(?:(?:对|向|朝|给|和|与|跟)(?:身旁的|身边的|面前的|眼前的|一旁的|角落里的)?([一-龥]{2,4}?)(?=(?:(?:亲口|亲自|偷偷|悄悄|暗自|私下|低声|轻声|冷声|沉声|大声|微微|缓缓)?(?:说道|说了一|说了声|说[：:“"「『]|低语|承认|耳语|招手|摇头|点头|笑道|问道|提醒|保证|解释|递给|塞给|示意)))|(?:告诉|提醒|警告|询问|质问|交给|塞给|递给)([一-龥]{2,4}?)(?=[，,。！？!?\s：:的说一那这把]))/g;
+    /(?:(?:对|向|朝|给|和|与|跟)(?:身旁的|身边的|面前的|眼前的|一旁的|角落里的)?((?![把被的])[一-龥]{2,4}?)(?=(?:(?:亲口|亲自|偷偷|悄悄|暗自|私下|低声|轻声|冷声|沉声|大声|微微|缓缓)?(?:说道|说了一|说了声|说[：:“"「『]|低语|承认|耳语|招手|摇头|点头|笑道|问道|提醒|保证|解释|递给|塞给|示意)))|(?:告诉|提醒|警告|询问|质问|交给|塞给|递给)((?![把被的])[一-龥]{2,4}?)(?=[，,。！？!?；;\s：:]|$|说(?:道|了|[:：])|一[句声件张封把份条本杯块颗个]|[这那][件封张份条个本把]|把[手门纸信]))/g;
 
-const MODIFIER_NOISE_RE = /(?:亲口|亲自|低声|轻声|冷声|沉声|大声|暗自|偷偷|悄悄|私下|突然|忽然|微微|缓缓|轻轻|静静|淡淡|转身|回头|走远|离开|原本|终于|立刻|猛地|淡金|深蓝|苍白|瘦削|细瘦|宽大|厚重|冰冷|温热|起身|咧嘴|蹙眉|快步|慢步|一双|绯红|像是|仿佛|漫天|炼制|自创|百倍|重新|再次|连忙|赶紧|顺手|随手|干脆|索性|下意识|忍不住|一下|一声|一步|一眼|一口|一阵|一会|起来|下去|出来|进去|过来|过去|不住|不由|不禁|没能|无法|只能|只好|却是|便是|则是)/;
-
-// 含动态助词（了/着/过）或叠字动补（如“折了一下”“仰着头”“看一看”）的短语绝非中文具名人物
-const CLAUSE_PHRASE_NOISE_RE = /[了着过]|^([一-龥])一\1$/;
-
-// 绝对非单个具名人物的尾字（复数“们”、副词/动补助词、介词及纯空间/器物/物理量尾字，注意保留“衣/雪/风/光/影”等常见人名尾字）
-const NON_PERSON_SUFFIX_RE = /[们的了着地得过下起完住掉来去吗呢吧啊哦嘛啦压被把将向对从往在处里外内旁边间廊厅室房门窗墙灯罐瓶杯棍靴鞋服帽味感气雾声迎传刺]$/;
+const MODIFIER_WORDS = new Set([
+    '亲口', '亲自', '低声', '轻声', '冷声', '沉声', '大声', '暗自', '偷偷', '私下', '瘦削', '细瘦', '宽大', '厚重',
+    '冰冷', '温热', '像是', '炼制', '自创', '百倍', '一下', '一声', '一步', '一眼', '一口', '一阵', '一会', '起来',
+    '下去', '出来', '进去', '过来', '过去', '不住', '没能', '无法', '只能', '只好', '却是', '便是', '则是',
+]);
+const MODIFIER_PHRASE_RE = /^(?:(?:自然|平静|平淡|冷静|缓慢|飞快|认真|严肃|紧张|惊恐|轻柔|小心|轻快|郑重|悄然|猛然|突兀|生硬|很快)地|(?:微微|缓缓|轻轻|静静|淡淡|慢慢|悄悄|偷偷|下意识|忍不住|连忙|重新|顺手|随手)[一-龥]{1,4}|(?:低声|轻声|冷声|沉声|大声|亲口|突然|忽然|刚刚)(?:[地的]|[问说笑答喊道]{1,2})?)$/;
+const ACTION_PHRASE_RE = /^(?:([一-龥])[了一]\1|[仰低抬歪偏侧望眯抿咬提抱拉撑靠站坐蹲想着看笑折推握拿捏举伸抓盯垂听端摇点停等转穿披走跑跃迈眨顿闻摸拍叹说问][了着](?:[一-龥]{0,3})|[折推拉放拿看听笑喊走跑迈跳转抬低停翻摸伸退进][一-龥]{0,2}(?:一下|一声|一步|一眼|起来|下去|出来|进去|过来|过去)|(?:放在|搁在|摆在|落在|站在|坐在|望向|看向|转向)[一-龥]{0,4})$/;
+const FRAGMENT_NOISE_RE = /^(?:[我你他她它咱俺的了着把被地得][一-龥]+|[将对向朝从往在](?:纸|门|窗|桌|墙|地|远处|四周|身后|眼前)[一-龥]{0,3}|(?:窗外|门外|身后|四周|前方|远处)(?:看|望|走|瞧|张望)|(?:不|没|很|太|也|又|都|就|还|却|只|才|已|再|正)(?:[轻重低高冷热慢急]|[想问说看听站坐走笑哭忙要能会敢]|[一-龥]地)|[一二三四五六七八九十百千万半](?:[个双名位条张只件步声阵眼口次转]|[两三四五六七八九十百千万])[一-龥]{0,3}|[一-龥]+[们的了着吗呢吧啊哦嘛啦])$/;
 
 const EN_STOP_WORDS = new Set([
     'the', 'he', 'she', 'they', 'we', 'you', 'it', 'this', 'that', 'these', 'those', 'there', 'here',
@@ -163,13 +164,8 @@ export function isLikelyNonPersonNoise(name) {
     if (/^[a-zA-Z]+$/.test(clean)) {
         return clean.length < 3 || EN_STOP_WORDS.has(lower);
     }
-    if (STOP_ENTITY_WORDS.has(lower)) return true;
-    if (MODIFIER_NOISE_RE.test(lower)) return true;
-    if (CLAUSE_PHRASE_NOISE_RE.test(clean)) return true;
-    // 剔除以代词、数词、虚词或明显动作副词开头的伪主语（如“我压”“他轻”“五转剑”“地提醒”）
-    if (/^[我你他她它咱俺的了着在把被对向从与和将不没很太更最也又都就还却只才已仍再正地得一二三四五六七八九十百千万半带]/.test(clean)) return true;
-    if (NON_PERSON_SUFFIX_RE.test(clean)) return true;
-    return false;
+    return STOP_ENTITY_WORDS.has(lower) || MODIFIER_WORDS.has(lower) ||
+        MODIFIER_PHRASE_RE.test(lower) || ACTION_PHRASE_RE.test(lower) || FRAGMENT_NOISE_RE.test(lower);
 }
 
 function isValidEntityName(name, playerAliases = new Set(), ignoredSet = new Set()) {
@@ -195,6 +191,20 @@ function countOccurrences(haystack, needle) {
     return count;
 }
 
+const WORD_SEGMENTER = typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter('zh', { granularity: 'word' })
+    : null;
+
+function indexWordMentions(text, record) {
+    for (const { segment, index, isWordLike } of WORD_SEGMENTER?.segment(text) || []) {
+        if (isWordLike) record(segment, index);
+    }
+    // 分词器可能拆开独立出现的生僻人名，额外保留标点或空白界定的短词。
+    for (const match of text.matchAll(/[\p{L}\p{N}·]+/gu)) {
+        if (match[0].length >= 2 && match[0].length <= 20) record(match[0], match.index);
+    }
+}
+
 /**
  * 第一阶段：MVU 角色名录优先 + 本地粗召回候选实体（供语义实体门禁核验，也支撑长局 LRU 换位）
  */
@@ -208,18 +218,21 @@ export function proposeEntityCandidates({
     mvuDirectory = null,
     maxCandidates = 6,
 }) {
-    const ignoredSet = new Set(
-        [...(ignoredNames || []), ...(rejectedNames || [])]
-            .map(normalizeCharacterName)
-            .filter(Boolean),
-    );
+    const userIgnored = new Set((ignoredNames || []).map(normalizeCharacterName).filter(Boolean));
+    const ignoredSet = new Set([...userIgnored, ...(rejectedNames || []).map(normalizeCharacterName)]);
     const playerAliases = extractPlayerSelfAliases(chat, playerName);
     for (const pa of mvuDirectory?.playerAliases || []) {
         const cleanP = normalizeCharacterName(pa);
         if (cleanP) playerAliases.add(cleanP);
     }
 
-    const roster = mvuDirectory?.available && Array.isArray(mvuDirectory.characters) ? mvuDirectory.characters : [];
+    const roster = mvuDirectory?.available && Array.isArray(mvuDirectory.characters)
+        ? mvuDirectory.characters.filter((entry) => {
+            const key = normalizeCharacterName(entry?.name);
+            return key && !playerAliases.has(key);
+        })
+        : [];
+    const hasUsableRoster = roster.some((entry) => !entry.archived && !userIgnored.has(normalizeCharacterName(entry.name)));
     const rosterNameCounts = new Map();
     const rosterAliasCounts = new Map();
     for (const entry of roster) {
@@ -242,10 +255,9 @@ export function proposeEntityCandidates({
         (!rosterNameCounts.has(normalizeCharacterName(name)) &&
             tracked.some((c) => (c.aliases || []).some((alias) => sameName(alias, name))));
 
-    const recent = (chat || []).slice(-12);
+    const recent = (chat || []).filter((msg) => msg && !msg.is_system).slice(-12);
     const cleanedEntries = [];
     for (const msg of recent) {
-        if (!msg || msg.is_system) continue;
         const cleaned = cleanMessageText(msg.mes ?? msg.content ?? '');
         cleanedEntries.push({ msg, cleaned });
     }
@@ -254,12 +266,28 @@ export function proposeEntityCandidates({
 
     const candidateScores = new Map();
     const mvuMetaByName = new Map(); // name -> { aliases, location, presentHint }
+    const mentionOffsets = new Map();
+    const directCandidates = new Map();
+    let messageOffset = 0;
 
-    const addScore = (name, delta) => {
+    const recordMention = (name, index) => {
+        const key = normalizeCharacterName(name);
+        if (!mentionOffsets.has(key)) mentionOffsets.set(key, new Map());
+        mentionOffsets.get(key).set(messageOffset + index, name);
+    };
+    const addScore = (name, delta, index) => {
         const clean = String(name || '').trim();
-        if (!isValidEntityName(clean, playerAliases, ignoredSet)) return;
-        if (isTracked(clean)) return;
+        if (!isValidEntityName(clean, playerAliases, ignoredSet)) return false;
+        if (isTracked(clean)) return true;
+        if (index == null) {
+            const key = normalizeCharacterName(clean);
+            if (!directCandidates.has(key)) directCandidates.set(key, new Set());
+            directCandidates.get(key).add(clean);
+        } else if (hasUsableRoster) {
+            recordMention(clean, index);
+        }
         candidateScores.set(clean, (candidateScores.get(clean) || 0) + delta);
+        return true;
     };
 
     // 0. MVU 联动零误差人物发现：仅激活近期正文提及或 MVU 明确在当前地点的角色，绝不把未出场的几十个远方角色一次性塞爆热路径！
@@ -268,7 +296,7 @@ export function proposeEntityCandidates({
             const clean = String(mc?.name || '').trim();
             if (!clean) continue;
             const key = normalizeCharacterName(clean);
-            if (ignoredSet.has(key) || STOP_ENTITY_WORDS.has(key) || playerAliases.has(key) || isTracked(clean)) continue;
+            if (userIgnored.has(key) || isTracked(clean)) continue;
             const aliases = uniqueRosterAliases(mc);
             if (aliases.some(isTracked)) continue;
 
@@ -314,10 +342,12 @@ export function proposeEntityCandidates({
             }
         }
         if (!cleaned) continue;
+        if (hasUsableRoster) indexWordMentions(cleaned, recordMention);
         const folded = foldTraditionalChars(cleaned);
+        const nameOffset = (match, candidate) => match.index + match[0].length - candidate.length;
         const originalName = (match, candidate) => {
-            const end = match.index + match[0].length;
-            return cleaned.slice(end - candidate.length, end);
+            const start = nameOffset(match, candidate);
+            return cleaned.slice(start, start + candidate.length);
         };
 
         EXPLICIT_SPEAKER_RE.lastIndex = 0;
@@ -330,36 +360,52 @@ export function proposeEntityCandidates({
         }
 
         CN_SUBJECT_ACTION_RE.lastIndex = 0;
+        const subjectSpans = [];
         while ((m = CN_SUBJECT_ACTION_RE.exec(folded)) !== null) {
             const timePrefix = TIME_SUBJECT_PREFIX_RE.exec(m[1])?.[0] || '';
-            addScore(originalName(m, m[1]).slice(timePrefix.length), 2);
+            const name = originalName(m, m[1]).slice(timePrefix.length);
+            const start = nameOffset(m, m[1]) + timePrefix.length;
+            if (addScore(name, 2, start)) subjectSpans.push({ start, end: start + name.length });
         }
 
         CN_DE_ENTITY_RE.lastIndex = 0;
         while ((m = CN_DE_ENTITY_RE.exec(folded)) !== null) {
             const cand = originalName(m, m[1]);
-            if (countOccurrences(combinedText, cand) >= 2) addScore(cand, 2);
+            if (hasUsableRoster || countOccurrences(combinedText, cand) >= 2) {
+                addScore(cand, 2, nameOffset(m, m[1]));
+            }
         }
 
         CN_OBJECT_ADDRESSEE_RE.lastIndex = 0;
         while ((m = CN_OBJECT_ADDRESSEE_RE.exec(folded)) !== null) {
+            // 避免从已识别的主语姓名中间另抓一个称呼。
+            if (subjectSpans.some(({ start, end }) => start <= m.index && m.index < end)) continue;
             const cand = m[1] || m[2];
-            if (cand) addScore(originalName(m, cand), 2);
+            if (cand) addScore(originalName(m, cand), 2, nameOffset(m, cand));
         }
 
         EN_SUBJECT_ACTION_RE.lastIndex = 0;
         while ((m = EN_SUBJECT_ACTION_RE.exec(cleaned)) !== null) {
-            addScore(m[1], 2);
+            addScore(m[1], 2, m.index);
         }
 
         EN_OBJECT_ADDRESSEE_RE.lastIndex = 0;
         while ((m = EN_OBJECT_ADDRESSEE_RE.exec(cleaned)) !== null) {
-            addScore(m[1], 2);
+            addScore(m[1], 2, nameOffset(m, m[1]));
         }
+        messageOffset += cleaned.length + 1;
     }
 
     const rawRanked = [...candidateScores.entries()]
-        .filter(([, score]) => score >= 2)
+        .filter(([name, score]) => {
+            if (score < 2) return false;
+            if (!hasUsableRoster || mvuMetaByName.has(name)) return true;
+            const key = normalizeCharacterName(name);
+            const mentions = mentionOffsets.get(key);
+            const explicitForms = directCandidates.get(key);
+            if (explicitForms && [...explicitForms].some((form) => equivalentCharacterNames(form, name))) return true;
+            return mentions && [...mentions.values()].filter((form) => equivalentCharacterNames(form, name)).length >= 2;
+        })
         .sort((a, b) => b[1] - a[1]);
 
     const variantsByKey = new Map();
@@ -728,6 +774,34 @@ function isNearDuplicateTruth(a, b) {
     return union > 0 && inter / union >= 0.55;
 }
 
+function formatAutoSecretTitle(truth) {
+    const leadingPunctuation = /^[\p{P}\s]+/u;
+    const body = truth.replace(leadingPunctuation, '')
+        .replace(/^(?:(?:就在|正值|正当)[^，,。]{2,16}[，,]|(?:与此同时|沉默(?:了)?许久后|过了一会儿|片刻之后|没过多久|几乎同一刻|紧接着|随后|突然|忽然)[，,]\s*)+/u, '')
+        .replace(leadingPunctuation, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const chars = Array.from(body);
+    const maxLength = 24;
+    if (chars.length <= 16) return body.replace(/[\p{P}\s]+$/u, '');
+
+    const isPause = (ch) => /[，,。！？!?；;：:、…]/u.test(ch);
+    const cut = chars.findIndex((ch, i) => i >= 6 && i <= maxLength && isPause(ch));
+    if (cut >= 0) {
+        const rest = chars.slice(cut).join('').replace(leadingPunctuation, '');
+        return chars.slice(0, cut).join('').replace(/[\p{P}\s]+$/u, '') + (rest ? '…' : '');
+    }
+    if (chars.length <= maxLength) return body.replace(/[\p{P}\s]+$/u, '');
+    const prefix = chars.slice(0, maxLength).join('');
+    let wordEnd = prefix.lastIndexOf(' ');
+    for (const { index, segment, isWordLike } of WORD_SEGMENTER?.segment(body) || []) {
+        const end = index + segment.length;
+        if (end > prefix.length) break;
+        if (isWordLike) wordEnd = end;
+    }
+    return (wordEnd >= 8 ? body.slice(0, wordEnd) : prefix).trimEnd() + '…';
+}
+
 /**
  * 评估自动私密事件探针，生成可随分支账本回滚的 autoFacts 与初始知情权分配
  */
@@ -811,15 +885,10 @@ export function evaluateAutoSecretDetections({
         // 即使当前所有已追踪角色都在场，高置信私密事件 (>= 0.85) 或背身隐秘动作 (isCovertMain) 也值得记录，以防在场或新入场角色全知读心
         if (!isMw && !isCovertMain && !hasAbsentChar && p < 0.85) continue;
 
-        // 自动清理前导时间/过渡状语，让面板标题一眼能看懂具体发生了什么秘密
-        const titleBody = cleanTruth
-            .replace(/^(?:(?:就在|正值|正当)[^，,。]{2,16}[，,]|与此同时[，,]|沉默(?:了)?许久后[，,]|过了一会儿[，,]|片刻之后[，,]|没过多久[，,]|几乎同一刻[，,]|紧接着[，,]|随后[，,]|突然[，,]|忽然[，,])+/g, '')
-            .replace(/[“"”‘'’\s]+/g, '')
-            .trim();
-        const titleCore = (titleBody.length >= 6 ? titleBody : cleanTruth.replace(/[“"”‘'’\s]+/g, '')).slice(0, 16);
+        const titleCore = formatAutoSecretTitle(cleanTruth);
         const fact = normalizeFact({
             id: factId,
-            title: `${isMw ? '幕后事件' : '私密事件'}：${titleCore}${titleBody.length > 16 ? '…' : ''}`,
+            title: titleCore ? `${isMw ? '幕后事件' : '私密事件'}：${titleCore}` : isMw ? '幕后事件' : '私密事件',
             publicLabel: isMw ? '另一处发生的不明动静' : '某件私下发生的异常之事',
             truth: cleanTruth,
             clues: [],

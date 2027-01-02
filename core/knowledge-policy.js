@@ -425,7 +425,7 @@ export function getAllowedProjectionForCharacter(fact, rawBelief, { tone, privat
 export function getApprovedCluesTextForCritic(fact, rawBelief) {
     const nf = normalizeFact(fact);
     const b = normalizeBelief(rawBelief);
-    if (b.awareness === 'unaware' || b.awareness === 'false_belief') return [];
+    if (nf.archived || b.awareness === 'unaware' || b.awareness === 'false_belief') return [];
     return nf.clues
         .filter((c) => b.acquiredClueIds.includes(c.id) || c.level <= b.maxClueLevel)
         .map((c) => c.text);
@@ -438,7 +438,7 @@ export function getApprovedCluesTextForCritic(fact, rawBelief) {
  */
 export function needsCriticAudit(fact, rawBelief) {
     const nf = normalizeFact(fact);
-    if (nf.sensitivity === 'public') return false;
+    if (nf.archived || nf.sensitivity === 'public') return false;
     const b = normalizeBelief(rawBelief);
     return !(b.awareness === 'known' && b.knowsTruth === true);
 }

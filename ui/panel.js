@@ -4,11 +4,10 @@
  */
 
 import { getBelief } from '../core/epistemic-engine.js';
-import { isLikelyNonPersonNoise } from '../core/auto-discovery.js';
 import { openWorldInfoEntryInTT, resolveSidecarMetaForChat, scanWorldInfoSpoilerRisks } from '../core/worldinfo-bridge.js';
 import { isLocalEndpoint, RECOMMENDED_DECISION_MODELS, resolveActualRequestTarget } from '../core/decisions-client.js';
 
-const STYLE_ID = 'veil_tt_styles_v21';
+const STYLE_ID = 'veil_tt_styles_v22';
 const DRAWER_ID = 'veil_tt_drawer_card';
 const MODAL_ID = 'veil_tt_workbench_modal';
 const WAND_ITEM_ID = 'veil_wand_menu_item';
@@ -287,6 +286,39 @@ function injectStyles() {
             vertical-align: middle;
         }
         #${MODAL_ID} table.veil-table th { background: #141927; color: #bfd0f5; }
+        #${MODAL_ID} .veil-matrix-scroll {
+            max-width: 100%;
+            overflow-x: auto;
+            overscroll-behavior-x: contain;
+            -webkit-overflow-scrolling: touch;
+        }
+        #${MODAL_ID} .veil-matrix-fact { min-width: 220px; overflow-wrap: anywhere; }
+        #${MODAL_ID} .veil-matrix-character { min-width: 144px; }
+        #${MODAL_ID} .veil-matrix-identity,
+        #${MODAL_ID} .veil-matrix-actions {
+            display: flex;
+            flex-wrap: nowrap;
+            align-items: center;
+            gap: 5px;
+            white-space: nowrap;
+        }
+        #${MODAL_ID} .veil-matrix-name {
+            max-width: 16rem;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            color: #e9eefb;
+        }
+        #${MODAL_ID} .veil-matrix-actions { margin-top: 4px; }
+        #${MODAL_ID} .veil-matrix-actions .veil-btn {
+            flex: 0 0 auto;
+            min-width: 28px;
+            min-height: 32px;
+            padding: 3px 6px;
+            font-size: 11px;
+        }
+        #${MODAL_ID} .veil-matrix-source { font-size: 10.5px; color: #a9d5ff; }
+        #${MODAL_ID} .veil-matrix-source.roster { color: #95edb7; }
+        #${MODAL_ID} .veil-roster-preview { margin: 8px 0; overflow-wrap: anywhere; }
         .veil-cell-group { display: inline-flex; gap: 4px; align-items: center; }
         .veil-pill {
             display: inline-block;
@@ -377,6 +409,7 @@ function injectStyles() {
                 overflow-x: auto;
                 -webkit-overflow-scrolling: touch;
             }
+            #${MODAL_ID} .veil-matrix-fact { min-width: 156px; }
         }
     `;
     document.head.appendChild(style);
@@ -673,6 +706,27 @@ export function createVeilUI(controller) {
         });
     }
 
+    function renderRosterPreview(state) {
+        if (!controller.previewExternalRoster) return '';
+        const preview = state.rosterPreview;
+        const ready = state.ledgerLoadState === 'READY' && !state.isDemoSandbox;
+        return `<div class="veil-roster-preview">
+            <button type="button" class="veil-btn" data-sync-roster ${ready ? '' : 'disabled'}>同步外部名录预览</button>
+            ${preview ? `<details open>
+                <summary>${escHtml(preview.sources.join(' · ') || '未检测到外部名录')} · ${preview.names.length} 人</summary>
+                <div>${escHtml(preview.names.join('、') || '暂无可用角色')}</div>
+            </details>` : ''}
+        </div>`;
+    }
+
+    function bindRosterPreview(container) {
+        container.querySelector('[data-sync-roster]')?.addEventListener('click', () => {
+            controller.previewExternalRoster();
+            refresh(true);
+            container.querySelector('[data-sync-roster]')?.focus();
+        });
+    }
+
     function renderOverviewTab(container) {
         const state = controller.getState();
         const sc = state.scene;
@@ -738,6 +792,7 @@ export function createVeilUI(controller) {
                         <button type="button" class="veil-btn" id="veil_btn_reset_breaker">重置熔断</button>
                         ${diagnostics ? '<button type="button" class="veil-btn" id="veil_copy_diagnostics">复制诊断信息</button>' : ''}
                     </div>
+                    ${renderRosterPreview(state)}
                     ${diagnostics ? `<div class="veil-mini-row" style="margin-top:8px;">
                         <span>协议 ${escHtml(diagnostics.connection.protocolMode)} · 秘密 ${diagnostics.ledger.activeFacts} 活跃 / ${diagnostics.ledger.archivedFacts} 已归档 · 世界书 ${diagnostics.worldInfo.worlds} 本</span>
                         <span id="veil_diagnostics_status" role="status"></span>
@@ -766,6 +821,7 @@ export function createVeilUI(controller) {
             </div>
         `;
 
+        bindRosterPreview(container);
         container.querySelector('#veil_copy_diagnostics')?.addEventListener('click', async (ev) => {
             const status = container.querySelector('#veil_diagnostics_status');
             try {
@@ -818,13 +874,9 @@ export function createVeilUI(controller) {
         const ledger = state.ledger;
         const chars = ledger?.characters || [];
         const facts = ledger?.facts || [];
+        const scrollLeft = container.querySelector('.veil-matrix-scroll')?.scrollLeft || 0;
         const readOnly = state.ledgerLoadState === 'LOAD_FAILED' && !state.isDemoSandbox;
         const mergeableChars = chars.filter((ch) => !ch.isPlayer);
-        const noiseChars = chars.filter((ch) => {
-            if (!ch.autoDiscovered || ch.isPlayer || !isLikelyNonPersonNoise(ch.name)) return false;
-            const maps = [ledger?.beliefs, ledger?.manualOverrides];
-            return !maps.some((map) => Object.entries(map || {}).some(([k, b]) => k.startsWith(`${ch.id}::`) && b?.locked));
-        });
         const mergeDisabled = readOnly || mergeableChars.length < 2;
         const mergeOptions = mergeableChars.map((ch) =>
             `<option value="${escHtml(ch.id)}">${escHtml(ch.name)}${ch.aliases?.length ? `（${escHtml(ch.aliases.slice(0, 2).join('、'))}）` : ''}</option>`
@@ -851,22 +903,17 @@ export function createVeilUI(controller) {
         const headerCells = chars
             .map(
                 (c) => `
-                <th>
-                    <div>
-                        ${escHtml(c.name)}
-                        ${c.discoveredByMvu ? ' <span style="font-size:10px;color:#7ee0a8;">MVU</span>' : c.autoDiscovered ? ' <span style="font-size:10px;color:#8ec5ff;">自动</span>' : ''}
+                <th scope="col" class="veil-matrix-character">
+                    <div class="veil-matrix-identity">
+                        <span class="veil-matrix-name" title="${escHtml(c.name)}">${escHtml(c.name)}</span>
+                        ${c.discoveredByMvu ? '<span class="veil-matrix-source roster">名录</span>' : c.autoDiscovered ? '<span class="veil-matrix-source">自动</span>' : ''}
                     </div>
-                    ${
-                        Array.isArray(c.aliases) && c.aliases.length > 0
-                            ? `<div style="font-size:10.5px;color:#8f9fc2;font-weight:400;margin-top:2px;">外号：${escHtml(c.aliases.slice(0, 4).join('、'))}</div>`
-                            : ''
-                    }
-                    <div style="margin-top:4px;display:flex;gap:4px;align-items:center;flex-wrap:wrap;">
-                        <button type="button" class="veil-btn" style="padding:2px 6px;font-size:11px;" data-toggle-pres="${escHtml(c.id)}" ${readOnly ? 'disabled' : ''}>
+                    <div class="veil-matrix-actions">
+                        <button type="button" class="veil-btn" data-toggle-pres="${escHtml(c.id)}" aria-pressed="${Boolean(c.present)}" ${readOnly ? 'disabled' : ''}>
                             ${c.present ? '在场' : '离场'}
                         </button>
-                        <button type="button" class="veil-btn" style="padding:2px 6px;font-size:11px;" data-edit-alias="${escHtml(c.id)}" title="设置该角色的外号/别名（逗号分隔）" ${readOnly ? 'disabled' : ''}>外号</button>
-                        <button type="button" class="veil-btn danger" style="padding:2px 5px;font-size:11px;" data-del-char="${escHtml(c.id)}" ${readOnly ? 'disabled' : ''}>×</button>
+                        <button type="button" class="veil-btn" data-edit-alias="${escHtml(c.id)}" title="${escHtml(c.aliases?.length ? `外号：${c.aliases.join('、')}` : '设置外号')}" ${readOnly ? 'disabled' : ''}>外号</button>
+                        <button type="button" class="veil-btn danger" data-del-char="${escHtml(c.id)}" aria-label="删除 ${escHtml(c.name)}" ${readOnly ? 'disabled' : ''}>×</button>
                     </div>
                 </th>`,
             )
@@ -894,7 +941,7 @@ export function createVeilUI(controller) {
                     .join('');
                 return `
                     <tr>
-                        <td>
+                        <td class="veil-matrix-fact">
                             <div style="display:flex;justify-content:space-between;gap:6px;align-items:flex-start;">
                                 <div>
                                     <strong>${escHtml(f.title)}</strong>
@@ -915,7 +962,9 @@ export function createVeilUI(controller) {
             })
             .join('');
 
+        const activeFactIds = new Set(facts.filter((fact) => !fact.archived).map((fact) => fact.id));
         const logsHtml = (ledger?.historyLog || [])
+            .filter((change) => activeFactIds.has(change.factId))
             .slice(0, 10)
             .map(
                 (h) =>
@@ -936,17 +985,18 @@ export function createVeilUI(controller) {
                         <button type="button" class="veil-btn" id="veil_export_json">导出备份</button>
                         <button type="button" class="veil-btn" id="veil_import_btn" ${readOnly ? 'disabled' : ''}>导入备份</button>
                         <input type="file" id="veil_import_file" accept=".json,application/json" style="display:none;" />
-                        ${noiseChars.length ? `<button type="button" class="veil-btn" id="veil_prune_noise_chars" ${readOnly ? 'disabled' : ''}>清理 ${noiseChars.length} 个疑似误抓词</button>` : ''}
+                        ${state.prunableCharacterCount ? `<button type="button" class="veil-btn" id="veil_prune_noise_chars" ${readOnly ? 'disabled' : ''}>清理 ${state.prunableCharacterCount} 个疑似误抓词</button>` : ''}
                         ${state.canUndoLedger ? '<button type="button" class="veil-btn primary" id="veil_undo_ledger">撤销上次账本操作</button>' : ''}
                         <button type="button" class="veil-btn danger" id="veil_clear_ledger" ${readOnly ? 'disabled' : ''}>${pendingConfirmAction === 'clear_ledger' ? '确认清空？' : '清空当前'}</button>
                     </div>
                 </div>
+                ${renderRosterPreview(state)}
                 ${
-                    chars.length && facts.length
-                        ? `<div style="overflow-x:auto;">
+                    chars.length || facts.length
+                        ? `<div class="veil-matrix-scroll" role="region" aria-label="知情权矩阵" tabindex="0">
                             <table class="veil-table">
-                                <thead><tr><th style="min-width:220px;">秘密</th>${headerCells}</tr></thead>
-                                <tbody>${rowsHtml}</tbody>
+                                <thead><tr><th scope="col" class="veil-matrix-fact">秘密</th>${headerCells}</tr></thead>
+                                <tbody>${rowsHtml || '<tr><td>暂无秘密</td></tr>'}</tbody>
                             </table>
                            </div>`
                         : '<div style="color:#8d9ec4;padding:8px 0;">开启「全自动反全知」后，开始对话会自动识别出场人物与私密事件；也可在下方手动补充或点击「试玩演示剧本」。</div>'
@@ -1010,12 +1060,19 @@ export function createVeilUI(controller) {
             ${logsHtml ? `<div class="veil-box"><h4>当前分支认知变化记录</h4>${logsHtml}</div>` : ''}
         `;
 
+        const matrix = container.querySelector('.veil-matrix-scroll');
+        if (matrix) matrix.scrollLeft = scrollLeft;
+        bindRosterPreview(container);
         container.querySelector('#veil_retry_load_ep')?.addEventListener('click', async () => {
             await controller.retryLoadLedger();
             refresh(true);
         });
         container.querySelector('#veil_prune_noise_chars')?.addEventListener('click', async () => {
-            await controller.pruneNoiseCharacters?.();
+            try {
+                await controller.pruneNoiseCharacters();
+            } catch (error) {
+                alert(error.message);
+            }
             refresh(true);
         });
         container.querySelector('#veil_load_demo')?.addEventListener('click', async () => {
@@ -1027,7 +1084,11 @@ export function createVeilUI(controller) {
             refresh(true);
         });
         container.querySelector('#veil_undo_ledger')?.addEventListener('click', async () => {
-            await controller.undoLastLedgerReplace();
+            try {
+                await controller.undoLastLedgerReplace();
+            } catch (error) {
+                alert(error.message);
+            }
             refresh(true);
         });
         container.querySelector('#veil_export_json')?.addEventListener('click', () => {

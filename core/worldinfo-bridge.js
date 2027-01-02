@@ -563,7 +563,7 @@ export function auditNativeWorldInfoActivation(activationBatch, ledger, sidecarM
           ? activationBatch
           : [];
 
-    const profiles = (ledger?.facts || []).filter((fact) => fact.sensitivity !== 'public').map(spoilerProfile);
+    const profiles = (ledger?.facts || []).filter((fact) => fact && !fact.archived && fact.sensitivity !== 'public').map(spoilerProfile);
     const presentChars = (ledger?.characters || []).filter((c) => !c.isPlayer && c.present);
     if (entries.length === 0 || profiles.length === 0 || presentChars.length === 0) {
         return { warnings, checkedEntries: entries.length, timestamp: Date.now() };

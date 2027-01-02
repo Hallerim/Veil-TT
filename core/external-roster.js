@@ -73,6 +73,14 @@ function readRosterRows(container) {
     return [];
 }
 
+function readOptional(reader) {
+    try {
+        return reader();
+    } catch {
+        return null;
+    }
+}
+
 function addRosterPeople(people, container, options = {}) {
     const { source, playerName, playerAliases = new Set(), present = null } = options;
     const rows = typeof container === 'string' && present === true
@@ -100,7 +108,7 @@ function addRosterPeople(people, container, options = {}) {
             aliases: [...new Set([...(existing?.aliases || []), ...deriveBuiltInAliases(name), ...aliases])]
                 .filter((alias) => alias !== name).slice(0, 8),
             location: existing?.location || readLocation(row) || readLocation(scene),
-            presentHint: existing?.presentHint ?? hint,
+            presentHint: present ?? existing?.presentHint ?? hint,
             archived: false,
             important: existing?.important || ownField(row, ['important']) === true,
             source,
@@ -195,9 +203,7 @@ function parsePresenceText(raw) {
  */
 export function extractBaiBaiBookDirectory(win = globalThis, options = {}) {
     const empty = { available: false, source: 'baibai', currentLocation: '', playerAliases: [], characters: [] };
-    try {
-        const api = win?.STBaiBaiBook;
-        const snapshot = api?.getSnapshot?.() ?? api?.getSummary?.();
+    const read = (snapshot) => {
         if (!snapshot || typeof snapshot !== 'object') return empty;
         const layers = [snapshot, snapshot.data, snapshot.summary, snapshot.data?.summary];
         const people = new Map();
@@ -210,7 +216,8 @@ export function extractBaiBaiBookDirectory(win = globalThis, options = {}) {
             for (const field of ['npcs', 'characters', 'npcList', 'roster', '人物', '角色']) {
                 addRosterPeople(people, ownField(layer, [field]), { source: 'baibai', playerName, playerAliases: playerNames });
             }
-            addRosterPeople(people, ownField(layer, ['presentCharacters', 'charactersPresent', '在场人物']), { source: 'baibai', playerName, present: true });
+            addRosterPeople(people, ownField(layer, ['presentCharacters', 'charactersPresent', '在场人物']),
+                { source: 'baibai', playerName, playerAliases: playerNames, present: true });
         }
         let playerAliases = [...playerNames];
         const characters = [...people.values()].map((person) => ({
@@ -222,8 +229,8 @@ export function extractBaiBaiBookDirectory(win = globalThis, options = {}) {
         // 若柏宝书还挂载了自定义变量树 (snap.vars)，顺手用安全只读白名单补扫一遍
         if (snap.vars && typeof snap.vars === 'object' && !Array.isArray(snap.vars) && Object.keys(snap.vars).length > 0) {
             const fakeWin = { SillyTavern: { getContext: () => ({ chatMetadata: { variables: { stat_data: snap.vars } } }) } };
-            const fromVars = extractMvuCharacterDirectory(fakeWin, [], { inferPresence: options.inferPresence });
-            if (fromVars.available) {
+            const fromVars = readOptional(() => extractMvuCharacterDirectory(fakeWin, [], { inferPresence: options.inferPresence }));
+            if (fromVars?.available) {
                 currentLocation ||= fromVars.currentLocation;
                 playerAliases = [...new Set([...playerAliases, ...fromVars.playerAliases])];
                 for (const vc of fromVars.characters || []) {
@@ -242,9 +249,16 @@ export function extractBaiBaiBookDirectory(win = globalThis, options = {}) {
             playerAliases,
             characters,
         };
-    } catch {
-        return empty;
-    }
+    };
+    const primary = readOptional(() => read(win?.STBaiBaiBook?.getSnapshot?.()));
+    if (primary?.characters.length) return primary;
+    const fallback = readOptional(() => read(win?.STBaiBaiBook?.getSummary?.()));
+    if (!fallback?.available) return primary || empty;
+    return {
+        ...fallback,
+        currentLocation: primary?.currentLocation || fallback.currentLocation,
+        playerAliases: [...new Set([...(primary?.playerAliases || []), ...fallback.playerAliases])],
+    };
 }
 
 /**
@@ -403,18 +417,20 @@ export function extractAcuDatabaseDirectory(win = globalThis, options = {}) {
  * 3. 从记忆增强表格 (window.stMemoryEnhancement) 或聊天记录 dataTable 提取人物与地点
  */
 export function extractMemoryTableDirectory(win = globalThis, chat = [], options = {}) {
-    const empty = { available: false, source: 'memory_table', currentLocation: '', playerAliases: [], characters: [] };
-    try {
-        const api = win?.stMemoryEnhancement;
-        let sheets = unpackRosterTables(api?.ext_getAllTables?.());
-        if (!sheets.length) sheets = unpackRosterTables(api?.ext_exportAllTablesAsJson?.());
-        for (let i = chat.length - 1; !sheets.length && i >= Math.max(0, chat.length - 12); i--) {
-            sheets = unpackRosterTables(chat[i]?.dataTable ?? chat[i]?.extra?.dataTable);
-        }
-        return extractDirectoryFromTableSheets(sheets, 'memory_table', options);
-    } catch {
-        return empty;
+    const readers = [
+        () => win?.stMemoryEnhancement?.ext_getAllTables?.(),
+        () => win?.stMemoryEnhancement?.ext_exportAllTablesAsJson?.(),
+    ];
+    for (const message of chat.slice(-12).reverse()) {
+        readers.push(() => message?.dataTable, () => message?.extra?.dataTable);
     }
+    let firstAvailable;
+    for (const read of readers) {
+        const directory = readOptional(() => extractDirectoryFromTableSheets(unpackRosterTables(read()), 'memory_table', options));
+        if (directory?.characters.length) return directory;
+        if (directory?.available) firstAvailable ||= directory;
+    }
+    return firstAvailable || extractDirectoryFromTableSheets([], 'memory_table', options);
 }
 
 /**
@@ -442,7 +458,7 @@ export function extractWTrackerDirectory(win = globalThis, chat = [], options = 
         const people = new Map();
         const playerName = cleanCell(options.playerName).toLowerCase();
         for (const candidate of candidates) {
-            const layers = readTracker(candidate());
+            const layers = readOptional(() => readTracker(candidate())) || [];
             for (const layer of layers) {
                 currentLocation ||= readLocation(layer) || readLocation(layer.scene);
                 for (const field of ['present', 'Present', 'charactersPresent', 'presentCharacters', '在场人物', '在场角色']) {
@@ -471,7 +487,7 @@ export function extractWTrackerDirectory(win = globalThis, chat = [], options = 
  * 返回结构完全向下兼容原 extractMvuCharacterDirectory，并附带 `sources` 列表供面板展示。
  */
 export function extractExternalCharacterDirectory(win = globalThis, chat = [], options = {}) {
-    const mvu = extractMvuCharacterDirectory(win, chat, { inferPresence: false });
+    const mvu = readOptional(() => extractMvuCharacterDirectory(win, chat, { inferPresence: false }));
     const sourceOptions = { ...options, inferPresence: false };
     const baibai = extractBaiBaiBookDirectory(win, sourceOptions);
     const acu = extractAcuDatabaseDirectory(win, sourceOptions);

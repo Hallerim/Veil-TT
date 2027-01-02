@@ -1,5 +1,5 @@
 /**
- * Veil-TT v0.2.1 硬核红队回归套件（覆盖 R01~R48，直接测试真实 createVeilRuntime 生命周期与核心模块）
+ * Veil-TT 红队回归套件，覆盖运行时生命周期与核心模块。
  */
 
 import test from 'node:test';
@@ -4185,7 +4185,6 @@ test('v1.2.0 候选门禁拦截繁简时间词，按完整姓名去重并保留�
         mvuDirectory: {
             available: true,
             characters: [
-                { name: '昨夜', presentHint: true },
                 { name: '玛丽亚', aliases: ['銀狐', '夜莺'], presentHint: true },
                 { name: '玛丽亚娜', aliases: ['夜莺'], presentHint: true },
             ],
@@ -5747,4 +5746,384 @@ test('旧账本一键清理疑似误抓非人名保留真实人物与锁定格�
     const restoredNames = runtime.controller.getState().ledger.characters.map((c) => c.name);
     assert.equal(restoredNames.includes('自然地'), true);
     assert.equal(restoredNames.includes('折了一下'), true);
+});
+
+test('中文实体过滤拦住动作残片并保留带易混字的人名和称谓', async () => {
+    const { isLikelyNonPersonNoise, proposeEntityCandidates } = await import('../core/auto-discovery.js');
+    const noise = [
+        '自然地', '重新', '折了一下', '仰着', '仰着头', '仰着脸', '顿了顿', '笑了笑', '看一看',
+        '连忙', '顺手', '放在桌', '把纸', '缓缓地', '下意识', '微微一笑', '将门推开', '向窗外看', '窗外看',
+    ];
+    const names = [
+        '杨过', '陆离', '来福', '周起', '莫问', '林晚晴', '陈墨瞳', '姐姐', '卫兵', '沈千帆', '苏青鸾',
+        '何来', '许声', '李步', '林天下', '和珅', '纪长去', '向问天',
+    ];
+    for (const word of noise) assert.equal(isLikelyNonPersonNoise(word), true, word);
+    for (const name of names) assert.equal(isLikelyNonPersonNoise(name), false, name);
+    const chat = [{
+        mes: '把纸折了一下低声说道。将门推开后冷笑。向窗外看低语。放在桌低声说道。' +
+            '向沈千帆低声说道。递给苏青鸾一封信。杨过推开门。和珅笑道。来福问道。姐姐回头。告诉向问天一声。顾向问天说道。',
+    }];
+    assert.deepEqual(new Set(proposeEntityCandidates({ chat, maxCandidates: 20 }).map((item) => item.name)),
+        new Set(['沈千帆', '苏青鸾', '杨过', '和珅', '来福', '姐姐', '向问天', '顾向问天']));
+});
+
+test('名录连通时只对明确发言或近期独立复现的正文生词提问', async () => {
+    const { proposeEntityCandidates, buildAutoEntityVerificationProbes } = await import('../core/auto-discovery.js');
+    const directory = { available: true, characters: [{ name: '林晚晴', presentHint: true }] };
+    const chat = [
+        { mes: '沈千帆说道：「见过。」对莫问低声说道。林青皱眉。Ann said hello.' },
+        { mes: '苏青鸾：早上好。\n{陆离}「收到。」\n沈千帆点了点头。林青梅走远。Annette smiled.' },
+        { is_system: true, mes: '对莫问低声说道。莫问笑了。' },
+    ];
+    const candidates = proposeEntityCandidates({ chat, mvuDirectory: directory, maxCandidates: 20 });
+    assert.deepEqual(new Set(candidates.map((item) => item.name)), new Set(['林晚晴', '沈千帆', '苏青鸾', '陆离']));
+    const { probeMap } = buildAutoEntityVerificationProbes(candidates);
+    assert.deepEqual(new Set(Object.entries(probeMap).filter(([key]) => key.startsWith('ad_ent_'))
+        .map(([, probe]) => probe.name)), new Set(['沈千帆', '苏青鸾', '陆离']));
+
+    const singleLine = [{ mes: '林青皱眉。' }];
+    const noPeople = { available: true, characters: [{ name: '玩家' }] };
+    assert.equal(proposeEntityCandidates({ chat: singleLine, mvuDirectory: noPeople, playerName: '玩家' })[0].name, '林青');
+    const olderMention = [{ mes: '林青皱眉。' }, ...Array.from({ length: 11 }, () => ({ mes: '雨仍在下。' })), ...singleLine];
+    assert.equal(proposeEntityCandidates({ chat: olderMention, mvuDirectory: directory })
+        .some((item) => item.name === '林青'), false);
+    const brief = [{ mes: '杨过回头。\n「杨过！」' }];
+    assert.ok(proposeEntityCandidates({ chat: brief, mvuDirectory: directory }).some((item) => item.name === '杨过'));
+});
+
+test('权威名录覆盖正文停用词和旧自动拒绝，仍尊重用户忽略和玩家身份', async () => {
+    const { proposeEntityCandidates, buildAutoEntityVerificationProbes, evaluateAutoEntityVerifications } =
+        await import('../core/auto-discovery.js');
+    const characters = ['昨夜', '自然地', '杨过', '玩家', '林晚晴'].map((name) => ({ name, presentHint: true }));
+    const candidates = proposeEntityCandidates({
+        mvuDirectory: { available: true, characters },
+        playerName: '玩家', ignoredNames: ['林晚晴'], rejectedNames: ['昨夜', '杨过'],
+    });
+    assert.deepEqual(candidates.map((item) => item.name), ['昨夜', '自然地', '杨过']);
+    assert.ok(candidates.every((item) => item.verifiedByMvu));
+    const { probeMap } = buildAutoEntityVerificationProbes(candidates);
+    assert.ok(Object.keys(probeMap).every((key) => !key.startsWith('ad_ent_')));
+    const approved = evaluateAutoEntityVerifications({ probeMap }).approvedCharacters;
+    assert.ok(approved.every((item) => item.discoveredByMvu && item.present));
+});
+
+test('自动秘密标题优先收在自然停顿，清除前导标点并保留真相原文', async () => {
+    const { evaluateAutoSecretDetections } = await import('../core/auto-discovery.js');
+    const cases = [
+        ['……「随后，」林青悄悄把密信藏进了石门后的暗匣，钥匙由守卫收好。', '私密事件：林青悄悄把密信藏进了石门后的暗匣…'],
+        ['「苏青鸾藏起密信。」', '私密事件：苏青鸾藏起密信'],
+        ['… Mira concealed the ledger beneath the farthest loose floorboard.', '私密事件：Mira concealed the…'],
+    ];
+    for (const [text, title] of cases) {
+        const { addedFacts } = evaluateAutoSecretDetections({
+            answers: { secret: { noul: 0.97 } },
+            probeMap: { secret: { scene: 'main', text } },
+        });
+        assert.equal(addedFacts[0].title, title);
+        assert.equal(addedFacts[0].truth, text);
+    }
+});
+
+test('清理保护名录及各分支的锁定格，移除角色引用并保留后续回放锚点', async () => {
+    const root = { mes: '灯刚点亮。' };
+    const unrelated = { mes: '与知情无关的场景。' };
+    const noiseNode = { mes: '确认一次在场。' };
+    const realNode = { mes: '守卫听到有效的消息。' };
+    const inactiveNode = { ...realNode, mes: '另一分支的回复。', swipe_id: 1 };
+    const chat = [root, unrelated, noiseNode, realNode];
+    const other = [root, unrelated, noiseNode, inactiveNode];
+    const { runtime, setChat } = makeRuntimeHarness({ ttStore: createMockTTStore(), initialChat: chat });
+    const ledger = createEmptyBranchLedger('chat_A');
+    ledger.characters = [
+        { id: 'noise', name: '放在桌', autoDiscovered: true },
+        { id: 'directory', name: '自然地', autoDiscovered: true, discoveredByMvu: true },
+        { id: 'manual', name: '把纸', autoDiscovered: false },
+        { id: 'locked_initial', name: '顺手', autoDiscovered: true },
+        { id: 'locked_cp', name: '重新', autoDiscovered: true },
+        { id: 'locked_override', name: '仰着脸', autoDiscovered: true },
+        { id: 'locked_branch', name: '连忙', autoDiscovered: true },
+        { id: 'guard', name: '卫兵', present: true },
+    ];
+    ledger.manualFacts = [{ id: 'letter', title: '密信位置', truth: '密信藏在桦木匣里。' }];
+    const known = { awareness: 'known', knowsTruth: true };
+    ledger.initialBeliefs = { 'locked_initial::letter': { ...known, locked: true }, 'noise::letter': known };
+    ledger.manualOverrides = { 'locked_override::letter': { belief: { ...known, locked: true } } };
+    ledger.manualPresenceOverrides = { noise: { present: true } };
+    ledger.checkpoint = { chainKey: '分支外的检查点', beliefs: { 'locked_cp::letter': { ...known, locked: true }, 'noise::letter': known },
+        presentMap: { noise: true }, verifiedPresenceIds: ['noise'] };
+    const noiseKey = makeMessageNodeKey(noiseNode, 2, chat);
+    commitNodeDelta(ledger, noiseKey, {
+        messageIndex: 2,
+        presenceUpdates: { noise: true }, beliefUpdates: { 'noise::letter': known },
+        changes: [{ charId: 'noise', factId: 'letter', to: 'known' }],
+    }, { chatArr: chat });
+    ledger.nodeDeltas[noiseKey].mergedBeliefKeys = ['noise::letter'];
+    commitNodeDelta(ledger, makeMessageNodeKey(realNode, 3, chat), {
+        messageIndex: 3,
+        beliefUpdates: { 'guard::letter': known },
+    }, { chatArr: chat });
+    commitNodeDelta(ledger, makeMessageNodeKey(inactiveNode, 3, other), {
+        messageIndex: 3,
+        beliefUpdates: { 'locked_branch::letter': { ...known, locked: true } },
+    }, { chatArr: other });
+    await runtime.loadLedgerForChat('chat_A');
+    await runtime.controller.importLedgerJson(JSON.stringify(ledger));
+    assert.equal(runtime.controller.getState().prunableCharacterCount, 1);
+    const before = JSON.parse(runtime.controller.exportLedgerJson());
+    assert.deepEqual(await runtime.controller.pruneNoiseCharacters(), { removedCount: 1, removedNames: ['放在桌'] });
+    const after = runtime.controller.getState().ledger;
+    assert.deepEqual(after.characters.map((character) => character.id), ledger.characters.slice(1).map((character) => character.id));
+    assert.doesNotMatch(JSON.stringify(after), /"noise"|noise::/u);
+    assert.match(runtime.controller.getState().lastProjection.text, /桦木匣/u);
+    setChat('chat_A', [root, noiseNode, realNode]);
+    runtime.handleHistoryStructureChanged('MESSAGE_DELETED');
+    assert.equal(getBelief(runtime.controller.getState().ledger, 'guard', 'letter').knowsTruth, true);
+    setChat('chat_A', chat);
+    assert.equal(await runtime.controller.undoLastLedgerReplace(), true);
+    const restored = JSON.parse(runtime.controller.exportLedgerJson());
+    for (const key of ['characters', 'ignoredCharacterNames', 'nodeDeltas', 'checkpoint', 'beliefs', 'manualPresenceOverrides']) {
+        assert.deepEqual(restored[key], before[key], key);
+    }
+});
+
+test('清理遵守只读护盾，撤销写入失败后可重试且不会误报成功', async () => {
+    let denyRead = false;
+    let denyWrite = false;
+    let writeCount = 0;
+    const ttStore = createMockTTStore({}, {
+        onGet(key) { if (denyRead && key.includes('/ledgers/')) throw new Error('fixture read failure'); },
+        onSet(key) {
+            if (!key.includes('/ledgers/')) return;
+            writeCount++;
+            if (denyWrite) throw new Error('fixture write failure');
+        },
+    });
+    const { runtime } = makeRuntimeHarness({ ttStore });
+    await runtime.loadLedgerForChat('chat_A');
+    await runtime.controller.importLedgerJson(JSON.stringify({
+        characters: [{ id: 'noise', name: '缓缓地', autoDiscovered: true }],
+    }));
+    await runtime.controller.pruneNoiseCharacters();
+    denyWrite = true;
+    await assert.rejects(runtime.controller.undoLastLedgerReplace(), /保存失败/u);
+    assert.equal(runtime.controller.getState().canUndoLedger, true);
+    denyWrite = false;
+    assert.equal(await runtime.controller.undoLastLedgerReplace(), true);
+    assert.equal(runtime.controller.getState().canUndoLedger, false);
+    await runtime.loadLedgerForChat('chat_A');
+    assert.equal(runtime.controller.getState().ledger.characters[0].id, 'noise');
+    denyRead = true;
+    const writesBefore = writeCount;
+    await runtime.loadLedgerForChat('chat_A');
+    assert.equal(runtime.controller.getState().ledgerLoadState, 'LOAD_FAILED');
+    assert.equal(runtime.controller.previewExternalRoster(), false);
+    await assert.rejects(runtime.controller.pruneNoiseCharacters(), /只读/u);
+    assert.equal(writeCount, writesBefore);
+});
+
+test('清理前重读名录，保护预览之后刚获名录认证的旧角色', async () => {
+    let characters = [];
+    const { runtime } = makeRuntimeHarness({
+        ttStore: createMockTTStore(),
+        hostOverrides: { extractExternalCharacterDirectory: () => ({ available: true, characters }) },
+    });
+    await runtime.loadLedgerForChat('chat_A');
+    await runtime.controller.importLedgerJson(JSON.stringify({
+        characters: [{ id: 'old_auto', name: '重新', autoDiscovered: true }],
+    }));
+    runtime.controller.previewExternalRoster();
+    assert.equal(runtime.controller.getState().prunableCharacterCount, 1);
+    characters = [{ name: '重新' }];
+    assert.deepEqual(await runtime.controller.pruneNoiseCharacters(), { removedCount: 0, removedNames: [] });
+    assert.equal(runtime.controller.getState().prunableCharacterCount, 0);
+    assert.equal(runtime.controller.getState().ledger.characters[0].id, 'old_auto');
+});
+
+test('归档跨同一秘密的分支副本隔离世界书、Critic、投影和语义总线', async () => {
+    const { auditNativeWorldInfoActivation, scanWorldInfoSpoilerRisks } = await import('../core/worldinfo-bridge.js');
+    const { canActivateSecretWorldInfo } = await import('../core/knowledge-policy.js');
+    const truth = '月桂印记封存在北岸钟塔的空心石柱中。';
+    const secret = { id: 'seal', title: '月桂印记', truth, autoDiscovered: true };
+    const chat = [{ is_user: true, mes: '守卫正在等候。' }, { mes: '抄写员翻开档案。' }];
+    const other = [chat[0], { mes: '抄写员带来档案。', swipe_id: 1 }];
+    const ledger = createEmptyBranchLedger('chat_A');
+    ledger.characters = [{ id: 'scribe', name: '抄写员', present: true }, { id: 'guard', name: '卫兵', present: true }];
+    for (const branch of [chat, other]) {
+        commitNodeDelta(ledger, makeMessageNodeKey(branch[1], 1, branch), {
+            messageIndex: 1, addedFacts: [secret],
+            beliefUpdates: { 'scribe::seal': { awareness: 'known', knowsTruth: true } },
+            changes: [{ charId: 'scribe', charName: '抄写员', factId: 'seal', factTitle: secret.title, evidence: truth }],
+        }, { chatArr: branch });
+    }
+    const entries = [{ world: '档案', uid: '1', content: truth }];
+    const binding = { '档案::1': { enabled: true, instructions: truth, chatBindings: { chat_A: { linkedFactId: 'seal' } } } };
+    const { runtime, setChat, fakeWin, prompts } = makeRuntimeHarness({ initialChat: chat, ttStore: createMockTTStore() });
+    await runtime.controller.updateSettings({ enabled: true });
+    await runtime.loadLedgerForChat('chat_A');
+    await runtime.controller.importLedgerJson(JSON.stringify(ledger));
+    const state = () => runtime.controller.getState();
+    assert.equal(auditNativeWorldInfoActivation(entries, state().ledger).warnings[0].factId, 'seal');
+    assert.equal(scanWorldInfoSpoilerRisks(entries, state().ledger.facts).length, 1);
+    assert.equal(fakeWin.VEIL.knowsTruth('scribe', 'seal'), true);
+    assert.equal(state().recentChanges.length, 1);
+
+    await runtime.controller.setFactArchived('seal', true);
+    for (const branch of [chat, other]) {
+        setChat('chat_A', branch);
+        runtime.handleHistoryStructureChanged('MESSAGE_SWIPED');
+        assert.equal(state().ledger.facts[0].archived, true);
+        assert.equal(getBelief(state().ledger, 'scribe', 'seal').knowsTruth, true);
+        assert.deepEqual(state().recentChanges, []);
+        assert.deepEqual(fakeWin.VEIL.beliefs, {});
+        assert.equal(fakeWin.VEIL.belief('scribe', 'seal'), null);
+        assert.doesNotMatch(state().lastProjection.text, /月桂印记|空心石柱/u);
+        assert.doesNotMatch(prompts.filter((item) => item.k === 'veil_epistemic_projection').at(-1).text, /月桂印记|空心石柱/u);
+        assert.deepEqual(auditNativeWorldInfoActivation(entries, state().ledger, binding, 'chat_A').warnings, []);
+        assert.deepEqual(scanWorldInfoSpoilerRisks(entries, state().ledger.facts, {}, 'chat_A'), []);
+        assert.deepEqual(buildWorldInfoSemanticProbes(entries, binding, { ledger: state().ledger, chatId: 'chat_A' }).questions, {});
+        assert.equal(canActivateSecretWorldInfo({ linkedFactId: 'seal' }, state().ledger).reason, 'linked_fact_archived');
+        assert.equal(needsCriticAudit(state().ledger.facts[0], {}), false);
+        const { questions } = buildPostGenerationCriticProbes({ assistantMessage: '卫兵打开档案。', ledger: state().ledger });
+        assert.doesNotMatch(JSON.stringify(questions), /seal|月桂印记|空心石柱/u);
+    }
+    await runtime.controller.setFactArchived('seal', false);
+    assert.equal(fakeWin.VEIL.knowsTruth('scribe', 'seal'), true);
+    assert.equal(state().recentChanges.length, 1);
+});
+
+test('诊断拒绝读取异常对象的正文，超长错误只留下固定事件码', async () => {
+    const marker = '仅用于测试的私密诊断内容';
+    let calls = 0;
+    let messageReads = 0;
+    const unusualError = Object.defineProperty(Object.create(null), 'message', {
+        get() { messageReads++; throw new Error(marker); },
+    });
+    const { runtime, setChat } = makeRuntimeHarness({
+        ttStore: createMockTTStore(),
+        decideImpl: async () => {
+            if (++calls === 1) throw unusualError;
+            return { ok: false, errorType: marker.repeat(20000), error: marker.repeat(20000) };
+        },
+    });
+    await runtime.controller.updateSettings({ enabled: true });
+    await runtime.loadLedgerForChat('chat_A');
+    for (const mes of ['翻开档案。', '查看另一份档案。']) {
+        setChat('chat_A', [{ is_user: true, mes }]);
+        assert.equal((await runtime.handlePreGeneration()).ok, false);
+        assert.doesNotMatch(runtime.controller.getState().lastError, new RegExp(marker, 'u'));
+    }
+    const report = runtime.controller.buildDiagnosticsReport();
+    assert.equal(messageReads, 0);
+    assert.equal(report.recentEvents.at(-1).reason, 'request_failed');
+    const json = JSON.stringify(report);
+    assert.doesNotMatch(json, new RegExp(marker, 'u'));
+    assert.ok(json.length < 2000);
+});
+
+test('单一名录读取失败时保留其余来源，空表和旧格式走可用后备入口', async () => {
+    const { extractExternalCharacterDirectory, extractMemoryTableDirectory } = await import('../core/external-roster.js');
+    const table = (name) => [{ name: '人物表', content: [['姓名', '在场'], [name, '在场']] }];
+    const badMvu = Object.defineProperty({}, 'roster', {
+        enumerable: true, get() { throw new Error('fixture unavailable roster'); },
+    });
+    const chat = [
+        { dataTable: table('周起') },
+        { extra: { variables: { data: { statData: badMvu } }, wtracker: { presentCharacters: ['沈千帆'] } } },
+    ];
+    const win = {
+        STBaiBaiBook: {
+            getSnapshot: () => ({ state: { location: '灯塔' }, npcs: [] }),
+            getSummary: () => ({ npcs: [{ name: '来福', present: false }], presentCharacters: ['来福'] }),
+        },
+        AutoCardUpdaterAPI: { exportTableAsJson: () => table('杨过') },
+        stMemoryEnhancement: {
+            ext_getAllTables() { throw new Error('fixture unavailable table'); },
+            ext_exportAllTablesAsJson: () => [{ name: '物品表', content: [['名称'], ['铜牌']] }],
+        },
+    };
+    const result = extractExternalCharacterDirectory(win, chat);
+    assert.deepEqual(result.sources, ['baibai', 'acu', 'memory_table', 'wtracker']);
+    assert.equal(result.currentLocation, '灯塔');
+    assert.deepEqual(result.characters.map(({ name, presentHint }) => [name, presentHint]),
+        [['来福', true], ['杨过', true], ['周起', true], ['沈千帆', true]]);
+    win.stMemoryEnhancement.ext_getAllTables = () => [{ name: '时空表', content: [['地点'], ['灯塔']] }];
+    win.stMemoryEnhancement.ext_exportAllTablesAsJson = () => table('莫问');
+    assert.equal(extractMemoryTableDirectory(win, chat).characters[0].name, '莫问');
+});
+
+test('总览和矩阵共用实时名录预览，表头区分三种来源且保留横向位置', async () => {
+    const { createVeilUI } = await import('../ui/panel.js');
+    let rosterName = '旧角色';
+    let decisions = 0;
+    let writes = 0;
+    const { runtime, setChat } = makeRuntimeHarness({
+        ttStore: createMockTTStore({}, { onSet() { writes++; } }),
+        decideImpl: async () => { decisions++; return {}; },
+        hostOverrides: {
+            extractExternalCharacterDirectory: () => ({
+                available: true, sourceLabels: ['柏宝书', 'WTracker'], characters: [{ name: rosterName }],
+            }),
+        },
+    });
+    await runtime.loadLedgerForChat('chat_A');
+    await runtime.controller.importLedgerJson(JSON.stringify({
+        characters: [
+            { id: 'roster', name: '杨过', autoDiscovered: true, discoveredByMvu: true, aliases: ['神雕侠'] },
+            { id: 'auto', name: '周起', autoDiscovered: true },
+            { id: 'manual', name: '沈千帆', autoDiscovered: false },
+        ],
+    }));
+    runtime.controller.previewExternalRoster();
+    const writesBefore = writes;
+    const snapshot = runtime.controller.exportLedgerJson();
+    const handlers = new Map();
+    const matrix = { scrollLeft: 0 };
+    const button = { addEventListener: (name, callback) => handlers.set(name, callback), focus() {} };
+    const body = {
+        querySelector(selector) {
+            if (selector === '[data-sync-roster]') return button;
+            if (selector === '.veil-matrix-scroll') return matrix;
+            return null;
+        },
+        querySelectorAll: () => [],
+    };
+    const modal = {
+        classList: { add() {}, contains: () => true },
+        querySelector: (id) => id === '#veil_tab_content' ? body : null, querySelectorAll: () => [],
+    };
+    const previous = globalThis.document;
+    globalThis.document = { getElementById: () => modal };
+    try {
+        const ui = createVeilUI(runtime.controller);
+        rosterName = '晴舟<外号>';
+        ui.openModal('overview');
+        assert.match(body.innerHTML, /旧角色/u);
+        handlers.get('click')();
+        assert.match(body.innerHTML, /柏宝书 · WTracker · 1 人/u);
+        assert.match(body.innerHTML, /晴舟&lt;外号&gt;/u);
+        ui.openModal('epistemic');
+        assert.match(body.innerHTML, /晴舟&lt;外号&gt;/u);
+        const headers = [...body.innerHTML.matchAll(/<th scope="col" class="veil-matrix-character">([\s\S]*?)<\/th>/g)]
+            .map((match) => match[1]);
+        assert.equal(headers.length, 3);
+        assert.match(headers[0], /杨过[\s\S]*名录[\s\S]*data-toggle-pres[\s\S]*data-edit-alias[\s\S]*data-del-char/u);
+        assert.match(headers[1], /周起[\s\S]*自动/u);
+        assert.match(headers[2], /沈千帆/u);
+        assert.doesNotMatch(headers[2], /veil-matrix-source/u);
+        matrix.scrollLeft = 140;
+        rosterName = '夜书';
+        handlers.get('click')();
+        assert.match(body.innerHTML, /夜书/u);
+        assert.equal(matrix.scrollLeft, 140);
+        assert.equal(runtime.controller.exportLedgerJson(), snapshot);
+        assert.equal(writes, writesBefore);
+        assert.equal(decisions, 0);
+        setChat('chat_B', []);
+        await runtime.loadLedgerForChat('chat_B');
+        assert.equal(runtime.controller.getState().rosterPreview, null);
+    } finally {
+        if (previous === undefined) delete globalThis.document;
+        else globalThis.document = previous;
+    }
 });

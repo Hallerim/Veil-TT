@@ -493,7 +493,8 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
                 }
             }
 
-            if (deltaHasStateEffect(delta)) {
+            // 清理已删除角色的数据后，保留后续有效增量依赖的原分支锚点。
+            if (delta.hasEffect === true || deltaHasStateEffect(delta)) {
                 effectiveParentKey = delta.effectiveKey || node.nodeKey;
             }
 

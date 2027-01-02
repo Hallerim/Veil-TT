@@ -35,7 +35,7 @@ function createEmptySceneSnapshot() {
     };
 }
 
-export const VEIL_VERSION = '1.4.0';
+export const VEIL_VERSION = '1.5.0';
 
 export function createSemanticBus(win = globalThis) {
     let snapshot = {
@@ -60,8 +60,11 @@ export function createSemanticBus(win = globalThis) {
             combatScore: ev.combatScore,
         }));
 
+        const activeFacts = (snapshot.ledger?.facts || []).filter((fact) => !fact.archived);
+        const activeFactIds = new Set(activeFacts.map((fact) => fact.id));
         const beliefsSummary = {};
         for (const [k, v] of Object.entries(snapshot.ledger?.beliefs || {})) {
+            if (!activeFactIds.has(k.split('::')[1])) continue;
             beliefsSummary[k] = {
                 awareness: v.awareness,
                 maxClueLevel: v.maxClueLevel,
@@ -74,7 +77,7 @@ export function createSemanticBus(win = globalThis) {
             id: c.id, name: c.name, present: Boolean(c.present),
         }));
         const aliases = (snapshot.ledger?.characters || []).map((c) => (c.aliases || []).map(normalizeQuery));
-        const facts = (snapshot.ledger?.facts || []).map((f) => ({ id: f.id, title: normalizeQuery(f.title) }));
+        const facts = activeFacts.map((f) => ({ id: f.id, title: normalizeQuery(f.title) }));
         const findCharacter = (query) => {
             const key = normalizeQuery(query);
             if (!key) return null;

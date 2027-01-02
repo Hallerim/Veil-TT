@@ -137,6 +137,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     let nativeWiAbort = null;
     let lastWiEvaluations = [];
     let linkedRoster = null;
+    let rosterPreview = null;
     let diagnosticEvents = [];
     let lastDecisionRoute = null;
     let decisionFailureCount = 0;
@@ -177,7 +178,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 }
             } else {
                 decisionFailureCount++;
-                trackRunEvent(stage, DIAGNOSTIC_FAILURES.has(result.errorType) ? result.errorType : 'request_failed');
+                const errorType = result.errorType;
+                trackRunEvent(stage, DIAGNOSTIC_FAILURES.has(errorType) ? errorType : 'request_failed');
             }
             return result;
         } catch (error) {
@@ -242,33 +244,18 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         }
     }
 
-    function collectRecentEpistemicChanges(ledgerObj, chatArr = [], limit = 10) {
-        if (!ledgerObj) return [];
-        const activeKeys = new Set(
-            computeChatChain(chatArr || [])
-                .filter(Boolean)
-                .map((n) => n.nodeKey),
-        );
-        const deltas = Object.values(ledgerObj.nodeDeltas || {});
-        const out = [];
-        for (const d of deltas) {
-            if (!d || !Array.isArray(d.changes) || d.changes.length === 0) continue;
-            if (activeKeys.size > 0 && d.nodeKey && !activeKeys.has(d.nodeKey)) continue;
-            for (const ch of d.changes) {
-                out.push({
-                    messageIndex: Number.isFinite(Number(ch.messageIndex)) ? Number(ch.messageIndex) : Number(d.messageIndex || 0),
-                    timestamp: Number(ch.timestamp || d.updatedAt || 0),
-                    charName: ch.charName || ch.charId || '角色',
-                    factTitle: ch.factTitle || ch.factId || '秘密',
-                    from: ch.from || 'unaware',
-                    to: ch.to || 'known',
-                    knowsTruth: Boolean(ch.knowsTruth),
-                    evidence: String(ch.evidence || d.evidence || '').slice(0, 60),
-                });
-            }
-        }
-        out.sort((a, b) => b.messageIndex - a.messageIndex || b.timestamp - a.timestamp);
-        return out.slice(0, limit);
+    function collectRecentEpistemicChanges(ledger) {
+        const activeFacts = new Map(ledger.facts.filter((fact) => !fact.archived).map((fact) => [fact.id, fact]));
+        return (ledger.historyLog || []).filter((change) => activeFacts.has(change.factId)).slice(0, 10)
+            .map((change) => ({
+                messageIndex: Number(change.messageIndex) || 0,
+                charName: change.charName || '角色',
+                factTitle: activeFacts.get(change.factId).title,
+                from: change.from || 'unaware',
+                to: change.to || 'known',
+                knowsTruth: Boolean(change.knowsTruth),
+                evidence: String(change.evidence || '').slice(0, 60),
+            }));
     }
 
     function buildSanitizedWorldInfoIsolationRules(wiAudit, ledger) {
@@ -378,6 +365,28 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         });
     }
 
+    function getCharacterBeliefMaps(ledger) {
+        return [ledger.initialBeliefs, ledger.beliefs, ledger.manualOverrides, ledger.checkpoint?.beliefs,
+            ...Object.values(ledger.nodeDeltas || {}).map((delta) => delta?.beliefUpdates)].filter(Boolean);
+    }
+
+    function getPrunableCharacters(ledger, roster) {
+        const candidates = ledger.characters.filter((character) => character.autoDiscovered && !character.isPlayer &&
+            !character.discoveredByMvu && !ledger.manualPresenceOverrides?.[character.id]?.locked &&
+            isLikelyNonPersonNoise(character.name));
+        if (!candidates.length) return candidates;
+
+        const lockedIds = new Set();
+        for (const map of getCharacterBeliefMaps(ledger)) {
+            for (const [key, belief] of Object.entries(map)) {
+                if (belief?.locked ?? belief?.belief?.locked) lockedIds.add(key.split('::')[0]);
+            }
+        }
+        const directoryNames = new Set((roster?.characters || []).map((entry) => normalizeCharacterName(entry.name)));
+        return candidates.filter((character) => !lockedIds.has(character.id) &&
+            !directoryNames.has(normalizeCharacterName(character.name)));
+    }
+
     function removeCharacterFromLedger(ledger, charId) {
         if (!ledger) return;
         const target = (ledger.characters || []).find((c) => c.id === charId);
@@ -393,17 +402,15 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         if (Array.isArray(ledger.checkpoint?.verifiedPresenceIds)) {
             ledger.checkpoint.verifiedPresenceIds = ledger.checkpoint.verifiedPresenceIds.filter((id) => id !== charId);
         }
-        const beliefMaps = [ledger.initialBeliefs, ledger.beliefs, ledger.manualOverrides, ledger.checkpoint?.beliefs];
         for (const delta of Object.values(ledger.nodeDeltas || {})) {
             delete delta?.presenceUpdates?.[charId];
             if (Array.isArray(delta?.changes)) delta.changes = delta.changes.filter((change) => change.charId !== charId);
             if (Array.isArray(delta?.mergedBeliefKeys)) {
                 delta.mergedBeliefKeys = delta.mergedBeliefKeys.filter((key) => !key.startsWith(`${charId}::`));
             }
-            beliefMaps.push(delta?.beliefUpdates);
         }
-        for (const map of beliefMaps) {
-            if (!map) continue;
+        ledger.historyLog = (ledger.historyLog || []).filter((change) => change.charId !== charId);
+        for (const map of getCharacterBeliefMaps(ledger)) {
             for (const k of Object.keys(map)) {
                 if (k.startsWith(`${charId}::`)) delete map[k];
             }
@@ -747,9 +754,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 await store.setJson('ledgers', key, snapshot);
                 return { ok: true };
             })
-            .catch((err) => {
-                lastError = String(err?.message || err);
-                return { ok: false, error: lastError };
+            .catch(() => {
+                const error = '账本保存失败';
+                if (chatId === currentChatId && expectedRevision === ledgerRevision) lastError = error;
+                return { ok: false, error };
             })
             .finally(() => {
                 if (persistChains.get(chatId) === thisPromise) {
@@ -892,6 +900,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         lastProjectionSwipeRules = [];
         lastWiEvaluations = [];
         linkedRoster = null;
+        rosterPreview = null;
         diagnosticEvents = [];
         lastDecisionRoute = null;
         decisionCache.clear();
@@ -908,13 +917,13 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         }
 
         const key = sanitizeStoreKey(targetChatId);
-        const res = await store.getJsonDetailed('ledgers', key);
+        const res = await store.getJsonDetailed('ledgers', key).catch(() => ({ status: 'error' }));
 
         if (myEpoch !== sessionEpoch) {
             return { status: 'stale', chatId: targetChatId };
         }
 
-        let error = res.status === 'error' ? res.error || '读取当前聊天账本失败' : '';
+        let error = res.status === 'error' ? '读取当前聊天账本失败' : '';
         let loaded;
         if (!error) {
             try {
@@ -981,6 +990,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         lastProjectionAmbient = null;
         lastProjectionSwipeRules = [];
         lastWiAudit = null;
+        lastWiEvaluations = [];
         swipeCorrections.clear();
         lastCritic = null;
         lastProjection = projection;
@@ -1164,7 +1174,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 getNodeStatus(workLedger, latestNodeKey) === NODE_STATUS.COMMITTED ||
                 Boolean(workLedger.processedKeys?.[latestNodeKey]);
 
-            const mvuDir = extractMvuDirFn(chatArr);
+            const mvuDir = readExternalRoster(chatArr);
             linkedRoster = mvuDir;
             if (syncCharacterIdentities(workLedger, mvuDir)) {
                 syncLedgerWithChat(workLedger, chatArr);
@@ -1277,7 +1287,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
             if (!result.ok) {
                 applyWorldInfoAugmentInjection('');
-                lastError = result.error || '判别失败';
+                lastError = '判别请求失败';
                 lastProjectionAmbient = extractRecentAmbientConstraints(chatArr, framed.events);
                 lastProjectionSwipeRules = getSwipeRules(chatArr, chain);
                 lastProjection = buildProjection(workLedger, {
@@ -1426,9 +1436,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             });
             notifyUI();
             return { ok: true, scene: sceneSummary, projection: lastProjection };
-        } catch (err) {
+        } catch {
             if (!isTaskValid(taskToken) || myTaskId !== preGenTaskId) return { skipped: true, reason: 'stale_or_aborted' };
-            lastError = String(err?.message || err);
+            lastError = '生成前判别失败';
             notifyUI();
             return { ok: false, error: lastError };
         } finally {
@@ -1705,7 +1715,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
                 // 2) 执行 AI 正文合法秘密传播入账（含 R27 来源归因 + MVU 空间位置与外号同步）
                 if (needIngest) {
-                    const aiMvuDir = extractMvuDirFn(chatArr);
+                    const aiMvuDir = readExternalRoster(chatArr);
                     linkedRoster = aiMvuDir;
                     const aiMvuSnap = enrichMvuSnapshotWithLocations(extractMvuFn(chatArr), aiMvuDir, ledgerBefore.characters);
                     const framedAi = buildDecisionContext({
@@ -1871,9 +1881,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 }
 
                 return { ok: true, critic: criticResult, ingested: false };
-            } catch (err) {
+            } catch {
                 if (!isTaskValid(taskToken) || myTaskId !== postGenTaskId) return { skipped: true, reason: 'stale_or_aborted' };
-                lastError = String(err?.message || err);
+                lastError = '生成后审计失败';
                 notifyUI();
                 return { ok: false, error: lastError };
             } finally {
@@ -1993,17 +2003,37 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         }
     }
 
-    function getLinkedRoster() {
-        if (linkedRoster?.available || linkedRoster?.sourceLabels?.length) return linkedRoster;
-        if (isDemoSandbox || ledgerLoadState !== 'READY' || getChatId() !== currentChatId) return null;
+    function readExternalRoster(chat) {
         try {
-            return extractMvuDirFn(getChatArray());
+            const directory = extractMvuDirFn(chat);
+            return directory && Array.isArray(directory.characters) ? directory : null;
         } catch {
             return null;
         }
     }
 
+    function canReadRoster() {
+        return !isDemoSandbox && ledgerLoadState === 'READY' && getChatId() === currentChatId;
+    }
+
+    function getLinkedRoster() {
+        return canReadRoster() ? linkedRoster || readExternalRoster(getChatArray()) : null;
+    }
+
+    const rosterSourceLabels = (roster) => roster?.sourceLabels?.length ? roster.sourceLabels : roster?.available ? ['MVU'] : [];
+
     const controller = {
+        previewExternalRoster() {
+            if (!canReadRoster()) return false;
+            linkedRoster = readExternalRoster(getChatArray());
+            rosterPreview = {
+                sources: rosterSourceLabels(linkedRoster),
+                names: (linkedRoster?.characters || []).map((character) => character.name).filter(Boolean),
+            };
+            notifyUI();
+            return true;
+        },
+
         buildDiagnosticsReport() {
             const directory = getLinkedRoster();
             const supportedSources = ['mvu', 'baibai', 'acu', 'memory_table', 'wtracker'];
@@ -2046,7 +2076,6 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         getState() {
             const roster = getLinkedRoster();
-            const liveSources = roster?.sourceLabels?.length ? roster.sourceLabels : roster?.available ? ['MVU'] : [];
             return {
                 settings,
                 hasApiKey: Boolean(secretApiKeys && secretApiKeys.trim()),
@@ -2060,10 +2089,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 lastCritic,
                 lastWiAudit,
                 lastWiEvaluations,
-                linkedSources: liveSources,
+                linkedSources: rosterSourceLabels(roster),
+                rosterPreview: canReadRoster() ? rosterPreview : null,
+                prunableCharacterCount: getPrunableCharacters(currentLedger, roster).length,
                 fetchedModels,
                 fetchedModelsEndpoint,
-                recentChanges: collectRecentEpistemicChanges(currentLedger, getChatArray(), 10),
+                recentChanges: collectRecentEpistemicChanges(currentLedger),
                 loadedWiEntries: loadedWiChatId === currentChatId ? loadedWiEntries : [],
                 loadedWiWorlds: loadedWiChatId === currentChatId ? [...loadedWiByWorld.keys()] : [],
                 availableWiWorlds,
@@ -2232,9 +2263,11 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         async undoLastLedgerReplace() {
             if (!undoLedgerBackup || isDemoSandbox) return false;
             assertLedgerEditable();
-            const restore = structuredClone(undoLedgerBackup);
-            undoLedgerBackup = null;
-            await replaceActiveLedger(restore, { saveUndo: false });
+            const backup = undoLedgerBackup;
+            const saved = await replaceActiveLedger(backup, { saveUndo: false });
+            if (!saved?.ok) throw new Error(saved?.error || '撤销未保存');
+            if (undoLedgerBackup === backup) undoLedgerBackup = null;
+            notifyUI();
             return true;
         },
 
@@ -2328,17 +2361,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         async pruneNoiseCharacters() {
             assertLedgerEditable();
-            const nextLedger = structuredClone(currentLedger);
-            const hasLockedBelief = (charId) => {
-                const maps = [nextLedger.beliefs, nextLedger.manualOverrides];
-                return maps.some((map) =>
-                    Object.entries(map || {}).some(([k, b]) => k.startsWith(`${charId}::`) && b?.locked),
-                );
-            };
-            const targets = (nextLedger.characters || []).filter(
-                (c) => c.autoDiscovered && !c.isPlayer && isLikelyNonPersonNoise(c.name) && !hasLockedBelief(c.id),
-            );
+            if (canReadRoster()) linkedRoster = readExternalRoster(getChatArray()) || linkedRoster;
+            const targets = getPrunableCharacters(currentLedger, getLinkedRoster());
             if (!targets.length) return { removedCount: 0, removedNames: [] };
+            const nextLedger = structuredClone(currentLedger);
             const removedNames = targets.map((c) => c.name);
             for (const target of targets) {
                 removeCharacterFromLedger(nextLedger, target.id);
@@ -2431,8 +2457,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             const fact = state.activeFacts.find((item) => item.id === factId);
             if (!fact || fact.archived === (archived === true)) return false;
             const records = fact.autoDiscovered
-                ? [state.checkpointBroken ? [] : next.checkpoint?.autoFacts,
-                    ...state.appliedDeltas.map(({ key }) => next.nodeDeltas[key]?.addedFacts)].flat().filter(Boolean)
+                ? [next.checkpoint?.autoFacts,
+                    ...Object.values(next.nodeDeltas || {}).map((delta) => delta?.addedFacts)].flat().filter(Boolean)
                 : next.manualFacts;
             for (const record of records.filter((item) => item.id === fact.id)) {
                 record.archived = archived === true;
