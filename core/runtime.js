@@ -66,7 +66,7 @@ import {
     loadNativeWorldInfoEntries,
     loadSingleWorldEntries,
 } from './worldinfo-bridge.js';
-import { isSafeFalseNarrative, needsCriticAudit, normalizeBelief, normalizeFact, preferMergedBelief } from './knowledge-policy.js';
+import { containsPrivateTruth, isSafeFalseNarrative, listPrivateProjectionFacts, needsCriticAudit, normalizeBelief, normalizeFact, preferMergedBelief } from './knowledge-policy.js';
 
 export const PROMPT_INJECT_KEY = 'veil_epistemic_projection';
 export const WI_AUGMENT_PROMPT_KEY = 'veil_worldinfo_augment';
@@ -74,7 +74,7 @@ export const WI_AUGMENT_PROMPT_KEY = 'veil_worldinfo_augment';
 const DIAGNOSTIC_FAILURES = new Set([
     'invalid_endpoint', 'missing_api_key', 'key_cooldown', 'safety_blocked', 'safety_cooldown',
     'breaker_open', 'aborted', 'upstream_error', 'invalid_response', 'rate_limited', 'auth_error',
-    'http_error', 'timeout', 'network_error',
+    'http_error', 'timeout', 'network_error', 'empty_response', 'non_json_response', 'response_too_large',
 ]);
 const DIAGNOSTIC_SKIPS = new Set([
     'disabled', 'demo_sandbox', 'load_failed', 'load_error', 'loading', 'secret_origin_mismatch',
@@ -150,6 +150,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
     // 并发控制与单点版本锁 (P0-F / P0-H / R12 / R13)
     let sessionEpoch = 0;
+    let ledgerLoadPromise = null;
+    let disposed = false;
     let preGenTaskId = 0;
     let postGenTaskId = 0;
     let preGenAbort = null;
@@ -192,10 +194,12 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     }
 
     async function observeGeneration(stage, operation, chat) {
+        if (disposed) return { skipped: true, reason: 'stale_disposed' };
         const chatId = getChatId();
+        const epoch = sessionEpoch;
         const previousFailureCount = decisionFailureCount;
         const result = await operation(chat);
-        if (getChatId() !== chatId || result.reason?.startsWith('stale')) return result;
+        if (epoch !== sessionEpoch || getChatId() !== chatId || result.reason?.startsWith('stale')) return result;
         const reason = DIAGNOSTIC_SKIPS.has(result.reason) ? result.reason
             : result.skipped ? 'skipped'
             : result.autoRetried ? 'l3_auto_retry'
@@ -211,6 +215,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     }
 
     function notifyUI() {
+        if (disposed) return;
         try {
             onStateChange();
         } catch {
@@ -262,6 +267,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         const warnings = Array.isArray(wiAudit?.warnings) ? wiAudit.warnings : [];
         if (warnings.length === 0 || !ledger) return [];
         const facts = ledger.facts || [];
+        const privateFacts = listPrivateProjectionFacts(ledger);
         const presentChars = (ledger.characters || []).filter((c) => !c.isPlayer && c.present);
         if (presentChars.length === 0) return [];
 
@@ -274,7 +280,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             // 按当前实时认知状态复核，若角色本轮已合法知情则不再误伤
             const stillUnauthorized = presentChars
                 .filter((c) => needsCriticAudit(fact, getBelief(ledger, c.id, fact.id)))
-                .map((c) => c.name);
+                .map((c) => containsPrivateTruth(c.name, privateFacts) ? '一名在场角色' : c.name);
             if (stillUnauthorized.length === 0) continue;
 
             const dedupKey = stillUnauthorized.join('、');
@@ -410,6 +416,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             }
         }
         ledger.historyLog = (ledger.historyLog || []).filter((change) => change.charId !== charId);
+        if (Array.isArray(ledger.checkpoint?.historyLog)) {
+            ledger.checkpoint.historyLog = ledger.checkpoint.historyLog.filter((change) => change.charId !== charId);
+        }
         for (const map of getCharacterBeliefMaps(ledger)) {
             for (const k of Object.keys(map)) {
                 if (k.startsWith(`${charId}::`)) delete map[k];
@@ -490,6 +499,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             for (const change of delta?.changes || []) {
                 if (change.charId === dup.id) Object.assign(change, { charId: primary.id, charName: primary.name });
             }
+        }
+        for (const change of workLedger.checkpoint?.historyLog || []) {
+            if (change.charId === dup.id) Object.assign(change, { charId: primary.id, charName: primary.name });
         }
         workLedger.characters.splice(workLedger.characters.indexOf(dup), 1);
         return true;
@@ -677,6 +689,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
     function buildSanitizedSwipeCorrectionRules(criticResult, ledgerObj) {
         if (!criticResult || criticResult.overallLevel !== 'L3') return [];
+        const privateFacts = listPrivateProjectionFacts(ledgerObj);
         const rules = [];
         const seen = new Set();
         for (const v of criticResult.violations || []) {
@@ -689,9 +702,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             } else if (v.kind === 'epistemic_leak' && v.charId) {
                 const ch = (ledgerObj?.characters || []).find((c) => c.id === v.charId);
                 const f = (ledgerObj?.facts || []).find((x) => x.id === v.factId);
-                const charName = ch?.name || '该角色';
+                const charName = ch?.name && !containsPrivateTruth(ch.name, privateFacts) ? ch.name : '该角色';
                 // 严格只使用脱敏公开标签，绝不反向泄露真相文本！
-                const safeTopic = isSafeFalseNarrative(f?.publicLabel, ledgerObj.facts) ? f.publicLabel : '某件未公开内幕';
+                const safeTopic = isSafeFalseNarrative(f?.publicLabel, privateFacts) ? f.publicLabel : '某件未公开内幕';
                 rule = `上一版回复中「${charName}」越权提及了其不应知晓的【${safeTopic}】。本次重生成中「${charName}」对此事必须保持完全不知情，绝不可主动提及、试探或暗示。`;
             }
             if (rule && !seen.has(rule)) {
@@ -734,8 +747,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     /**
      * 串行版本化持久化（禁止 LOAD_FAILED / 演示沙盒 / 过期 ledgerRevision 写入，写完清理键防泄漏 P0-G / P0-H / P2-01）
      */
-    function enqueuePersistLedger(chatId, ledgerObj, expectedRevision = ledgerRevision) {
-        if (!chatId || isDemoSandbox || ledgerLoadState === 'LOAD_FAILED') {
+    function enqueuePersistLedger(chatId, ledgerObj, expectedRevision = ledgerRevision, reconcile = null) {
+        if (disposed || !chatId || isDemoSandbox || ledgerLoadState !== 'READY') {
             return Promise.resolve({ skipped: true, reason: ledgerLoadState === 'LOAD_FAILED' ? 'load_failed_readonly' : 'demo_or_empty' });
         }
         const snapshot = structuredClone(ledgerObj);
@@ -746,17 +759,15 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         thisPromise = prev
             .catch(() => {})
             .then(async () => {
-                // 落盘前再次核验版本与归属，过期快照绝不覆写新账本！(P0-H / R35)
-                if (isDemoSandbox || ledgerLoadState === 'LOAD_FAILED') return { skipped: true };
-                if (chatId === currentChatId && expectedRevision !== ledgerRevision) {
-                    return { skipped: true, reason: 'stale_ledger_revision' };
-                }
+                // 快照绑定原聊天键并按提交顺序写入。切聊或试玩只影响后续提交。
+                if (disposed) return { skipped: true, reason: 'disposed' };
                 await store.setJson('ledgers', key, snapshot);
+                if (!disposed && reconcile?.(snapshot)) await store.setJson('ledgers', key, snapshot);
                 return { ok: true };
             })
             .catch(() => {
                 const error = '账本保存失败';
-                if (chatId === currentChatId && expectedRevision === ledgerRevision) lastError = error;
+                if (!disposed && chatId === currentChatId && expectedRevision === ledgerRevision) lastError = error;
                 return { ok: false, error };
             })
             .finally(() => {
@@ -830,7 +841,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             .map((k) => k.split('::')[0])
             .filter(Boolean);
         const res = await loadWiEntriesFn({ targetWorlds: [...new Set([...sidecarWorlds, ...extraTargetWorlds])] });
-        if (epoch !== sessionEpoch || targetChat !== currentChatId) return [];
+        if (epoch !== sessionEpoch || targetChat !== currentChatId || targetChat !== getChatId()) return [];
         if (res && res.available) {
             availableWiWorlds = Array.isArray(res.worlds) ? res.worlds : [];
             loadedWiByWorld.clear();
@@ -874,7 +885,14 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     /**
      * 加载指定聊天的账本（等待在途写队列完成 + 严格区分 NOT_FOUND 与 LOAD_FAILED + 返回状态供调用方中止）
      */
-    async function loadLedgerForChat(targetChatId) {
+    function loadLedgerForChat(targetChatId) {
+        const pending = readLedgerForChat(targetChatId);
+        ledgerLoadPromise = pending;
+        return pending;
+    }
+
+    async function readLedgerForChat(targetChatId) {
+        if (disposed) return { status: 'stale', chatId: targetChatId };
         sessionEpoch += 1;
         const myEpoch = sessionEpoch;
         cancelAllInFlightTasks();
@@ -927,6 +945,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         let loaded;
         if (!error) {
             try {
+                if (res.status === 'ok' && (!res.value || typeof res.value !== 'object' || Array.isArray(res.value))) {
+                    throw new Error('账本不是对象');
+                }
                 loaded = res.status === 'ok' ? migrateLedgerToV2(res.value, targetChatId) : createEmptyEpistemicLedger(targetChatId);
                 loaded.chatId = targetChatId;
                 syncLedgerWithChat(loaded, getChatArray());
@@ -967,6 +988,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
      * 统一版本化替换当前账本（清空/导入均走此入口，取消旧任务并递增版本，彻底消灭 P0-H / R35！）
      */
     async function replaceActiveLedger(nextLedger, options = {}) {
+        if (disposed) throw new Error('Veil 已卸载');
         if (!isDemoSandbox && (ledgerLoadState === 'LOADING' || getChatId() !== currentChatId)) {
             throw new Error('正在切换聊天账本，请稍后重试');
         }
@@ -977,6 +999,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         prepared.chatId = isDemoSandbox ? 'demo_sandbox' : currentChatId;
         syncLedgerWithChat(prepared, isDemoSandbox ? [] : getChatArray());
         const projection = buildProjection(prepared);
+        const previousLedger = currentLedger;
+        const previousUndo = undoLedgerBackup;
+        const previousAmbient = lastProjectionAmbient;
         sessionEpoch += 1;
         cancelAllInFlightTasks();
 
@@ -1003,8 +1028,17 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             bus.resetForChat(currentChatId, currentLedger);
         }
 
+        const epoch = sessionEpoch;
         const persisted = !isDemoSandbox ? await enqueuePersistLedger(currentChatId, currentLedger, myRev) : { ok: true };
-        notifyUI();
+        if (epoch === sessionEpoch) {
+            if (!persisted.ok) {
+                currentLedger = previousLedger;
+                undoLedgerBackup = previousUndo;
+                refreshSwipeProjection(previousLedger, previousAmbient);
+                bus.resetForChat(currentChatId, previousLedger);
+            }
+            notifyUI();
+        }
         return persisted;
     }
 
@@ -1045,9 +1079,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
     function getActiveOriginKeyWarning() {
         const currentOrigin = getOriginSafe(settings.endpoint);
         if (!currentOrigin || !secretApiKeys) return '';
-        if (!settings.secretBoundOrigin) return '已保存凭据尚未绑定有效域名，请在配置页确认。';
+        if (!settings.secretBoundOrigin) return '已保存凭据尚未绑定有效域名，请在接口配置重新填写 API Key。';
         if (currentOrigin !== settings.secretBoundOrigin && secretApiKeys) {
-            return `当前端点域名 (${currentOrigin}) 与已保存凭据绑定的域名 (${settings.secretBoundOrigin}) 不一致，请在配置页重新确认保存凭据。`;
+            return `当前端点域名 (${currentOrigin}) 与已保存凭据绑定的域名 (${settings.secretBoundOrigin}) 不一致，请在接口配置重新填写 API Key。`;
         }
         return '';
     }
@@ -1059,7 +1093,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
      * - 严禁对 AI 正文抢跑提交认知增量（P0-A / R25：preGen 仅消费用户消息！）。
      */
     async function handlePreGeneration(chatArg = null) {
-        if (!settings.enabled || isDemoSandbox || ledgerLoadState === 'LOAD_FAILED') {
+        if (!settings.enabled || isDemoSandbox || (ledgerLoadState === 'LOAD_FAILED' && getChatId() === currentChatId)) {
             clearAllPromptInjections();
             return { skipped: true, reason: isDemoSandbox ? 'demo_sandbox' : ledgerLoadState === 'LOAD_FAILED' ? 'load_failed' : 'disabled' };
         }
@@ -1073,14 +1107,23 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         }
 
         const liveChatId = getChatId();
-        if (liveChatId !== currentChatId) {
-            const loadRes = await loadLedgerForChat(liveChatId);
-            // 过期或读取失败立即中断整个调用链！(P0-F / P0-G / R12)
+        if (liveChatId !== currentChatId || ledgerLoadState === 'LOADING') {
+            const settingsAtStart = settings;
+            const tailBeforeLoad = computeChatChain(getChatArray()).filter(Boolean).at(-1)?.nodeKey;
+            const waitingForCurrentChat = liveChatId === currentChatId && ledgerLoadPromise;
+            const loadRes = await (waitingForCurrentChat || loadLedgerForChat(liveChatId));
             if (loadRes.status !== 'loaded') {
                 return { skipped: true, reason: `load_${loadRes.status}` };
             }
+            const currentTail = computeChatChain(getChatArray()).filter(Boolean).at(-1)?.nodeKey;
+            const requestedTail = Array.isArray(chatArg) ? computeChatChain(chatArg).filter(Boolean).at(-1)?.nodeKey : currentTail;
+            if (disposed || isDemoSandbox || settings !== settingsAtStart || loadRes.ledgerRevision !== ledgerRevision ||
+                (currentTail !== tailBeforeLoad && currentTail !== requestedTail)) {
+                return { skipped: true, reason: 'stale_chat_load' };
+            }
         }
 
+        if (getChatId() !== liveChatId || currentChatId !== liveChatId) return { skipped: true, reason: 'stale_chat' };
         const chatArr = Array.isArray(chatArg) ? chatArg : getChatArray();
         if (ledgerLoadState !== 'READY') return { skipped: true, reason: 'loading' };
         if (getChatId() === currentChatId) rememberUserFloors(getChatArray());
@@ -1628,7 +1671,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             const corrRules = buildSanitizedSwipeCorrectionRules(criticResult, ledgerBefore);
                             if (corrRules.length > 0) {
                                 rememberSwipeCorrection(parentUserChainKey, corrRules);
-                                retryTarget = userNode;
+                                retryTarget = { floorKey: userNode.chainKey, criticRequestId };
                             }
                         } else if (mayPublish && criticResult.passed) {
                             clearedCorrection = swipeCorrections.delete(parentUserChainKey);
@@ -1663,8 +1706,9 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 }
 
                 if (retryTarget) {
-                    const floorKey = retryTarget.chainKey;
-                    const canRetry = () => isPostCurrent() && getChatArray().length === latestIdx + 1;
+                    const { floorKey, criticRequestId } = retryTarget;
+                    const canRetry = () => isPostCurrent() && criticRequestId === latestCriticRequestId &&
+                        getChatArray().length === latestIdx + 1;
                     if (canRetry()) {
                         try {
                             const mounted = refreshSwipeProjection(ledgerBefore, prevAmbient);
@@ -1678,20 +1722,27 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                                     (workLedger.autoRetryKeys ??= []).push(floorKey);
                                     const wasReviewing = workLedger.nodeStatus[aiNodeKey] === reviewingStatus;
                                     if (wasReviewing) setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.BLOCKED_CRITIC, 'l3_auto_retry');
-                                    const saved = await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
-                                    if (!saved.ok || !canRetry()) {
-                                        if (workLedger === currentLedger && taskToken.ledgerRevision === ledgerRevision) {
-                                            workLedger.autoRetryKeys = workLedger.autoRetryKeys.filter((key) => key !== floorKey);
-                                            if (wasReviewing && workLedger.nodeStatus[aiNodeKey]?.reason === 'l3_auto_retry') {
-                                                setNodeStatus(workLedger, aiNodeKey, NODE_STATUS.PENDING, 'l3_retry_not_requested');
-                                            }
-                                            if (saved.ok) void enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
+                                    const release = (ledger) => {
+                                        ledger.autoRetryKeys = ledger.autoRetryKeys.filter((key) => key !== floorKey);
+                                        if (wasReviewing && ledger.nodeStatus[aiNodeKey]?.reason === 'l3_auto_retry') {
+                                            setNodeStatus(ledger, aiNodeKey, NODE_STATUS.PENDING, 'l3_retry_not_requested');
                                         }
-                                        if (getChatId() === taskToken.chatId) trackRunEvent('retry', saved.ok ? 'stale_reply' : 'save_failed');
-                                    } else if (await retryGeneration({ chatId: taskToken.chatId, nodeKey: aiNodeKey }) === true) {
+                                    };
+                                    const saved = await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision, (snapshot) => {
+                                        if (canRetry()) return false;
+                                        release(snapshot);
+                                        release(workLedger);
+                                        return true;
+                                    });
+                                    if (!saved.ok || !canRetry()) {
+                                        if (!saved.ok) release(workLedger);
+                                        if (isTaskValid(taskToken)) trackRunEvent('retry', saved.ok ? 'stale_reply' : 'save_failed');
+                                    } else if (await retryGeneration({ chatId: taskToken.chatId, nodeKey: aiNodeKey, isCurrent: canRetry }) === true) {
                                         return { ok: true, critic: criticResult, ingested: false, autoRetried: true };
-                                    } else if (canRetry()) {
-                                        trackRunEvent('retry', 'host_rejected');
+                                    } else if (!disposed && workLedger === currentLedger) {
+                                        release(workLedger);
+                                        await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
+                                        if (canRetry()) trackRunEvent('retry', 'host_rejected');
                                     }
                                 }
                             }
@@ -1864,19 +1915,22 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                             const liveNowChat = getChatArray();
                             const replayChat = Array.isArray(liveNowChat) && liveNowChat.length >= chatArr.length ? liveNowChat : chatArr;
                             syncLedgerWithChat(workLedger, replayChat);
-                            const postAmbient = extractRecentAmbientConstraints(replayChat, framedAi.events, aiSceneSummary);
-                            lastProjectionAmbient = postAmbient;
-                            lastProjectionSwipeRules = getSwipeRules(replayChat);
-                            lastProjection = buildProjection(workLedger, {
-                                ambientConstraints: postAmbient,
-                                swipeCorrectionRules: lastProjectionSwipeRules,
-                                worldInfoIsolationRules: buildSanitizedWorldInfoIsolationRules(lastWiAudit, workLedger),
-                            });
                             await enqueuePersistLedger(taskToken.chatId, workLedger, taskToken.ledgerRevision);
-                            if (!isTaskValid(taskToken) || myTaskId !== postGenTaskId) {
+                            if (!isPostCurrent()) {
                                 return { skipped: true, reason: 'stale_after_ai_persist' };
                             }
-                            bus.update({ chatId: taskToken.chatId, ledger: workLedger, scene: aiSceneSummary });
+                            const liveChat = getChatArray();
+                            const stillLastReply = liveChat.length === latestIdx + 1;
+                            if (stillLastReply) {
+                                lastProjectionAmbient = extractRecentAmbientConstraints(liveChat, framedAi.events, aiSceneSummary);
+                                lastProjectionSwipeRules = getSwipeRules(liveChat);
+                                lastProjection = buildProjection(workLedger, {
+                                    ambientConstraints: lastProjectionAmbient,
+                                    swipeCorrectionRules: lastProjectionSwipeRules,
+                                    worldInfoIsolationRules: buildSanitizedWorldInfoIsolationRules(lastWiAudit, workLedger),
+                                });
+                            }
+                            bus.update({ chatId: taskToken.chatId, ledger: workLedger, ...(stillLastReply ? { scene: aiSceneSummary } : {}) });
                             notifyUI();
                             return { ok: true, critic: criticResult, ingested: true, changes: delta.changes, addedFacts: autoDetAi.addedFacts };
                         }
@@ -1998,7 +2052,23 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         }
     }
 
+    async function persistLedgerEdit() {
+        if (isDemoSandbox) {
+            notifyUI();
+            return;
+        }
+        sessionEpoch += 1;
+        cancelAllInFlightTasks();
+        const pending = enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
+        refreshSwipeProjection(currentLedger);
+        bus.update({ ledger: currentLedger });
+        notifyUI();
+        const saved = await pending;
+        if (!saved.ok) throw new Error(saved.error || '账本修改未保存');
+    }
+
     function assertLedgerEditable() {
+        if (disposed) throw new Error('Veil 已卸载');
         if (isDemoSandbox) return;
         if (ledgerLoadState === 'LOAD_FAILED') throw new Error('账本处于只读保护，请先重试加载');
         if (ledgerLoadState !== 'READY' || getChatId() !== currentChatId) {
@@ -2125,6 +2195,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
 
         updateSettings(patch, newSecretApiKeys = undefined) {
             return queueSettingsWrite(async () => {
+                if (disposed) throw new Error('Veil 已卸载');
                 const cleanPatch = normalizeSettingsPatch(patch);
                 delete cleanPatch.secretBoundOrigin;
 
@@ -2151,6 +2222,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 }
 
                 await saveSettingsOnly(nextSettings);
+                if (disposed) return;
                 settings = nextSettings;
                 lastDecisionRoute = null;
                 secretApiKeys = nextSecret;
@@ -2168,20 +2240,6 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                     applyEpistemicPromptInjection(lastProjection.text);
                     if (!settings.enableWorldInfoAugment) applyWorldInfoAugmentInjection('');
                 }
-                notifyUI();
-            });
-        },
-
-        confirmBindSecretToCurrentEndpoint() {
-            return queueSettingsWrite(async () => {
-                const origin = getOriginSafe(settings.endpoint);
-                if (!origin) return;
-                const nextSettings = { ...settings, secretBoundOrigin: origin, consentAccepted: true, consentEndpointOrigin: origin };
-                if (secretApiKeys) await store.setSecret('api_keys', secretApiKeys, origin);
-                await saveSettingsOnly(nextSettings);
-                settings = nextSettings;
-                cancelAllInFlightTasks();
-                lastError = '';
                 notifyUI();
             });
         },
@@ -2220,7 +2278,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         },
 
         async retryLoadLedger() {
-            if (!currentChatId) return { status: 'error' };
+            if (disposed || isDemoSandbox || !currentChatId || getChatId() !== currentChatId) return { status: 'error' };
+            if (ledgerLoadState === 'LOADING') return ledgerLoadPromise;
             return loadLedgerForChat(currentChatId);
         },
 
@@ -2228,7 +2287,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
          * 进入/退出独立试玩沙盒（绝不触碰真实账本、真实宿主 Prompt 或真实 Sidecar，P1-T / R48）
          */
         async enterDemoSandbox() {
-            if (!isDemoSandbox && (ledgerLoadState === 'LOADING' || getChatId() !== currentChatId)) return;
+            if (disposed || isDemoSandbox || ledgerLoadState === 'LOADING' || getChatId() !== currentChatId) return;
             sessionEpoch += 1;
             cancelAllInFlightTasks();
             if (!isDemoSandbox) {
@@ -2244,7 +2303,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         },
 
         async exitDemoSandbox() {
-            if (!isDemoSandbox) return;
+            if (disposed || !isDemoSandbox) return;
             const chatId = getChatId();
             if (chatId !== currentChatId) {
                 await loadLedgerForChat(chatId);
@@ -2267,7 +2326,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         },
 
         async clearLedger() {
-            await replaceActiveLedger(createEmptyEpistemicLedger(isDemoSandbox ? 'demo_sandbox' : currentChatId));
+            const saved = await replaceActiveLedger(createEmptyEpistemicLedger(isDemoSandbox ? 'demo_sandbox' : currentChatId));
+            if (!saved?.ok) throw new Error(saved?.error || '清空账本保存失败');
         },
 
         async undoLastLedgerReplace() {
@@ -2310,6 +2370,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             if (parsed.checkpoint != null) {
                 if (!isRecord(parsed.checkpoint)) throw new Error('checkpoint 字段格式不正确');
                 assertRecords(parsed.checkpoint.autoFacts, 'checkpoint.autoFacts');
+                assertRecords(parsed.checkpoint.historyLog, 'checkpoint.historyLog');
                 if (parsed.checkpoint.verifiedPresenceIds !== undefined &&
                     !Array.isArray(parsed.checkpoint.verifiedPresenceIds)) throw new Error('检查点在场记录格式不正确');
             }
@@ -2322,7 +2383,8 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 }
             }
             const migrated = migrateLedgerToV2(parsed, isDemoSandbox ? 'demo_sandbox' : currentChatId);
-            await replaceActiveLedger(migrated);
+            const saved = await replaceActiveLedger(migrated);
+            if (!saved?.ok) throw new Error(saved?.error || '账本导入未保存');
         },
 
         async addCharacter(name, aliases = '') {
@@ -2340,11 +2402,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 initialPresent: true,
             });
             lastProjection = buildProjection(currentLedger);
-            if (!isDemoSandbox) {
-                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
-                bus.update({ ledger: currentLedger });
-            }
-            notifyUI();
+            await persistLedgerEdit();
         },
 
         async mergeCharacters(primaryId, duplicateId) {
@@ -2356,18 +2414,14 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 throw new Error('请选择两条不同的非玩家角色记录');
             }
             const persisted = await replaceActiveLedger(nextLedger);
-            if (persisted?.ok === false) throw new Error(persisted.error || '合并结果保存失败');
+            if (!persisted?.ok) throw new Error(persisted?.error || '合并结果保存失败');
         },
 
         async removeCharacter(charId) {
             assertLedgerEditable();
             removeCharacterFromLedger(currentLedger, charId);
             lastProjection = buildProjection(currentLedger);
-            if (!isDemoSandbox) {
-                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
-                bus.update({ ledger: currentLedger });
-            }
-            notifyUI();
+            await persistLedgerEdit();
         },
 
         async pruneNoiseCharacters() {
@@ -2381,7 +2435,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 removeCharacterFromLedger(nextLedger, target.id);
             }
             const persisted = await replaceActiveLedger(nextLedger);
-            if (persisted?.ok === false) throw new Error(persisted.error || '清理误抓角色保存失败');
+            if (!persisted?.ok) throw new Error(persisted?.error || '清理误抓角色保存失败');
             return { removedCount: removedNames.length, removedNames };
         },
 
@@ -2394,11 +2448,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 .filter((s) => s.length >= 1 && s.length <= 16 && s.toLowerCase() !== ch.name.toLowerCase());
             ch.aliases = [...new Set(list)].slice(0, 10);
             lastProjection = buildProjection(currentLedger);
-            if (!isDemoSandbox) {
-                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
-                bus.update({ ledger: currentLedger });
-            }
-            notifyUI();
+            await persistLedgerEdit();
         },
 
         async markAllCharactersAbsent() {
@@ -2452,11 +2502,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 };
             }
             lastProjection = buildProjection(currentLedger);
-            if (!isDemoSandbox) {
-                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
-                bus.update({ ledger: currentLedger });
-            }
-            notifyUI();
+            await persistLedgerEdit();
         },
 
         async addFact({ title, publicLabel = '', truth, levelsText = '', falseNarrative = '' }) {
@@ -2481,17 +2527,13 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             currentLedger.manualFacts.push(fact);
             currentLedger.facts.push(fact);
             lastProjection = buildProjection(currentLedger);
-            if (!isDemoSandbox) {
-                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
-                bus.update({ ledger: currentLedger });
-            }
-            notifyUI();
+            await persistLedgerEdit();
         },
 
         async setFactArchived(factId, archived) {
             assertLedgerEditable();
             const next = structuredClone(currentLedger);
-            const state = materializeLedgerState(next, getChatArray());
+            const state = materializeLedgerState(next, isDemoSandbox ? [] : getChatArray());
             const fact = state.activeFacts.find((item) => item.id === factId);
             if (!fact || fact.archived === (archived === true)) return false;
             const records = fact.autoDiscovered
@@ -2504,7 +2546,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 else delete record.restoredAt;
             }
             const saved = await replaceActiveLedger(next);
-            if (saved?.ok === false) throw new Error(saved.error || '归档状态保存失败');
+            if (!saved?.ok) throw new Error(saved?.error || '归档状态保存失败');
             return true;
         },
 
@@ -2526,11 +2568,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 }
             }
             lastProjection = buildProjection(currentLedger);
-            if (!isDemoSandbox) {
-                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
-                bus.update({ ledger: currentLedger });
-            }
-            notifyUI();
+            await persistLedgerEdit();
         },
 
         /**
@@ -2601,11 +2639,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             };
             currentLedger.beliefs[key] = structuredClone(next);
             lastProjection = buildProjection(currentLedger);
-            if (!isDemoSandbox) {
-                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
-                bus.update({ ledger: currentLedger });
-            }
-            notifyUI();
+            await persistLedgerEdit();
         },
 
         async toggleBeliefLock(charId, factId) {
@@ -2624,11 +2658,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
                 updatedAt: Date.now(),
             };
             currentLedger.beliefs[key] = structuredClone(curr);
-            if (!isDemoSandbox) {
-                await enqueuePersistLedger(currentChatId, currentLedger, ledgerRevision);
-                bus.update({ ledger: currentLedger });
-            }
-            notifyUI();
+            await persistLedgerEdit();
         },
 
         async reloadWorldInfoEntries() {
@@ -2703,7 +2733,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
             const fetchId = ++modelsFetchId;
             const tempSettings = buildTemporarySettings(tempOverrides.patch);
             const { keys, error } = resolveTemporaryKeys(tempSettings.endpoint, tempOverrides.newKey);
-            if (error) return { ok: false, models: [], decisionModels: [], error };
+            if (error) return { ok: false, models: [], decisionModels: [], errorType: 'secret_origin_mismatch', error };
 
             const res = await client.listModels({
                 settings: tempSettings,
@@ -2723,6 +2753,7 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
          * 手动立即复审当前聊天最新一条 AI 回复（不篡改已入账节点；若抓出 L3 自动挂上 Swipe 纠偏盾）
          */
         async runManualCriticNow() {
+            if (disposed) return { ok: false, error: 'Veil 已卸载' };
             if (isDemoSandbox) {
                 return { ok: false, error: '试玩沙盒模式不支持手动复审真实聊天，请先退出沙盒。' };
             }
@@ -3012,7 +3043,10 @@ export function createVeilRuntime({ store, client, bus, host = {} }) {
         handleHistoryStructureChanged,
         markStoppedAssistantMessage,
         cancelAllInFlightTasks({ invalidateSession = false } = {}) {
-            if (invalidateSession) sessionEpoch += 1;
+            if (invalidateSession) {
+                disposed = true;
+                sessionEpoch += 1;
+            }
             cancelAllInFlightTasks();
             lastWiAudit = null;
             lastWiEvaluations = [];

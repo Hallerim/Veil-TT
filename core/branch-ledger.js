@@ -139,7 +139,7 @@ export function migrateLedgerToV2(raw, chatId = 'default') {
     const rawManualFacts = Array.isArray(raw.manualFacts)
         ? raw.manualFacts
         : (Array.isArray(raw.facts) ? raw.facts : []).filter((f) => !f?.autoDiscovered);
-    base.manualFacts = rawManualFacts.map((f) => normalizeFact(f));
+    base.manualFacts = rawManualFacts.map((f) => ({ ...normalizeFact(f), autoDiscovered: false }));
     base.facts = structuredClone(base.manualFacts);
     base.ignoredCharacterNames = Array.isArray(raw.ignoredCharacterNames) ? raw.ignoredCharacterNames.map(String) : [];
     base.autoRejectedNames = Array.isArray(raw.autoRejectedNames) ? raw.autoRejectedNames.map(String) : [];
@@ -389,7 +389,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
 
     const appliedNodes = [];
     const appliedDeltas = [];
-    const activeLogs = [];
+    const activeLogs = startIdx > 0 && Array.isArray(ledger.checkpoint.historyLog) ? [...ledger.checkpoint.historyLog] : [];
     const usedDeltaKeys = new Set();
 
     // 记录被替换/编辑的同位置前缀，用于 R30 编辑父消息立刻阻断后缀重锚定
@@ -547,7 +547,7 @@ export function materializeLedgerState(ledger, chatArr = [], options = {}) {
         activeFacts: [...activeFactsMap.values()],
         appliedNodes,
         appliedDeltas,
-        activeLogs: activeLogs.filter((change) => activeFactsMap.has(change.factId)).slice(0, 60),
+        activeLogs: activeLogs.filter((change) => validCharIds.has(change.charId) && activeFactsMap.has(change.factId)).slice(0, 60),
         effectiveParentKey,
         lastChainKey: [...chainNodes].reverse().find(Boolean)?.chainKey || 'ROOT',
         checkpointBroken,
@@ -631,6 +631,7 @@ function foldOldestEffectiveDeltasIntoCheckpoint(ledger, chatArr = [], maxEffect
         effectiveParentKey: materialized.effectiveParentKey,
         autoFacts: structuredClone(foldedAutoFacts),
         beliefs: structuredClone(materialized.beliefs),
+        historyLog: structuredClone(materialized.activeLogs),
         presentMap: structuredClone(materialized.presentMap),
         verifiedPresenceIds: [...materialized.verifiedPresenceSet],
         foldedCount: (ledger.checkpoint?.foldedCount || 0) + foldCount,

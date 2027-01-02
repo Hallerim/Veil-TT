@@ -155,8 +155,8 @@ const runtime = createVeilRuntime({
         getPlayerName: getHostPlayerName,
         setExtensionPrompt: setHostExtensionPrompt,
         emitWorldInfoExtra: emitHostWorldInfoExtra,
-        retryGeneration: ({ chatId, nodeKey }) => {
-            const isCurrent = () => !disposed && stoppedChatId !== chatId && chatId === getActiveChatId() &&
+        retryGeneration: ({ chatId, nodeKey, isCurrent: isTaskCurrent }) => {
+            const isCurrent = () => isTaskCurrent() && !disposed && stoppedChatId !== chatId && chatId === getActiveChatId() &&
                 computeChatChain(getSafeChatArray()).at(-1)?.nodeKey === nodeKey;
             if (!isCurrent()) return false;
             return requestHostRegeneration(getSTContext(), globalThis.document, isCurrent);
@@ -181,25 +181,42 @@ const runtime = createVeilRuntime({
 ui = createVeilUI(runtime.controller);
 
 export async function veilGenerateInterceptor(chat, _contextSize, _abort, type) {
+    return runPreGeneration(chat, type, 'interceptor');
+}
+
+async function runPreGeneration(chat, type, source) {
     // 跳过静默生成（如总结、标题、后台变量生成）与空跑，避免干扰其他插件或浪费请求
     if (disposed || type === 'quiet' || type === 'dryRun' || type === 'impersonate') {
         return;
     }
     stoppedChatId = '';
     const canonical = getSTContext()?.chat;
-    const history = Array.isArray(canonical)
-        ? (type === 'swipe' ? canonical.slice(0, -1) : canonical)
-        : chat;
+    const messages = Array.isArray(canonical) ? canonical : Array.isArray(chat) ? chat : [];
+    const tail = messages.at(-1);
+    const replacingReply = (type === 'swipe' || type === 'regenerate') && tail && !tail.is_user && !tail.is_system;
+    const history = replacingReply ? messages.slice(0, -1) : messages;
     const tailKey = computeChatChain(history || []).filter(Boolean).at(-1)?.nodeKey || '';
     generationTailKey = tailKey;
-    const dedupKey = tailKey ? `${tailKey}::${type === 'swipe' || type === 'regenerate' ? 'regen' : 'normal'}` : '';
-    const now = Date.now();
-    if (dedupKey && dedupKey === lastPreGenTailKey && now - lastPreGenAt < 2000) {
-        return;
+    const chatId = getActiveChatId();
+    const key = JSON.stringify([chatId, tailKey, type || 'normal']);
+    const previous = preGeneration;
+    if (previous?.key === key &&
+        (previous.pending || (previous.shareable && !previous.sources.has(source)))) {
+        previous.sources.add(source);
+        return previous.promise;
     }
-    lastPreGenTailKey = dedupKey;
-    lastPreGenAt = now;
-    await runtime.handlePreGeneration(history);
+    const entry = { key, sources: new Set([source]), pending: true, shareable: false };
+    preGeneration = entry;
+    entry.promise = Promise.resolve().then(() => {
+        if (disposed || preGeneration !== entry || chatId !== getActiveChatId()) return;
+        return runtime.handlePreGeneration(history);
+    }).then((result) => {
+        entry.shareable = result?.ok === true;
+        return result;
+    }).finally(() => {
+        entry.pending = false;
+    });
+    return entry.promise;
 }
 
 globalThis.veilGenerateInterceptor = veilGenerateInterceptor;
@@ -210,9 +227,27 @@ let disposed = false;
 let postGenDebounceTimer = null;
 let stoppedChatId = '';
 let generationTailKey;
-let lastPreGenTailKey = '';
-let lastPreGenAt = 0;
+let preGeneration = null;
 const disposers = [];
+const lifecycleAbort = new AbortController();
+
+async function waitDuringInitialization(ms, ready) {
+    const { signal } = lifecycleAbort;
+    if (signal.aborted) return;
+    let timer;
+    let finish;
+    const deadline = new Promise((resolve) => {
+        finish = resolve;
+        timer = setTimeout(resolve, ms);
+        signal.addEventListener('abort', finish, { once: true });
+    });
+    try {
+        await (ready ? Promise.race([ready, deadline]) : deadline);
+    } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', finish);
+    }
+}
 
 function clearPostGenTimer() {
     clearTimeout(postGenDebounceTimer);
@@ -235,7 +270,7 @@ async function bindTTWorldInfoAudit() {
     try {
         const ready = window.__TAURITAVERN__?.ready ?? window.__TAURITAVERN_MAIN_READY__;
         if (ready && typeof ready.then === 'function') {
-            await Promise.race([ready, new Promise((r) => setTimeout(r, 3000))]);
+            await waitDuringInitialization(3000, ready);
         }
         const wiApi = window.__TAURITAVERN__?.api?.worldInfo;
         if (!disposed && typeof wiApi?.subscribeActivations === 'function') {
@@ -254,6 +289,7 @@ async function bindTTWorldInfoAudit() {
 
 function registerSlashCommand() {
     const openCallback = () => {
+        if (disposed) return '';
         ui.openModal();
         return '已打开 Veil 工作台。';
     };
@@ -292,14 +328,14 @@ async function waitForHostReady(maxWaitMs = 4000) {
     try {
         const ready = window.__TAURITAVERN__?.ready ?? window.__TAURITAVERN_MAIN_READY__;
         if (ready && typeof ready.then === 'function') {
-            await Promise.race([ready, new Promise((r) => setTimeout(r, maxWaitMs))]);
+            await waitDuringInitialization(maxWaitMs, ready);
         }
     } catch {
         // ignore
     }
     const deadline = Date.now() + Math.min(2000, maxWaitMs);
-    while (!window.__TAURITAVERN__?.api?.extension?.store && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 80));
+    while (!disposed && !window.__TAURITAVERN__?.api?.extension?.store && Date.now() < deadline) {
+        await waitDuringInitialization(80);
     }
 }
 
@@ -323,8 +359,7 @@ async function initOnce() {
             registerEvent(es, et.CHAT_CHANGED, async () => {
                 clearPostGenTimer();
                 stoppedChatId = '';
-                lastPreGenTailKey = '';
-                lastPreGenAt = 0;
+                preGeneration = null;
                 generationTailKey = undefined;
                 const result = await runtime.loadLedgerForChat(getActiveChatId());
                 if (!disposed && result.status === 'loaded') await runtime.reloadWorldInfoEntries();
@@ -336,13 +371,13 @@ async function initOnce() {
             if (et.MESSAGE_SENT) {
                 registerEvent(es, et.MESSAGE_SENT, async () => {
                     if (disposed) return;
-                    await veilGenerateInterceptor(getSafeChatArray(), 0, null, 'normal');
+                    await runPreGeneration(getSafeChatArray(), 'normal', 'message');
                 });
             }
             if (et.GENERATION_AFTER_COMMANDS) {
                 registerEvent(es, et.GENERATION_AFTER_COMMANDS, async (type, options) => {
                     if (disposed || options?._dlPreSendGate || options?.dryRun) return;
-                    await veilGenerateInterceptor(getSafeChatArray(), 0, null, type || 'regenerate');
+                    await runPreGeneration(getSafeChatArray(), type || 'normal', 'commands');
                 });
             }
         }
@@ -350,8 +385,7 @@ async function initOnce() {
             if (et[evName]) {
                 registerEvent(es, et[evName], () => {
                     clearPostGenTimer();
-                    lastPreGenTailKey = '';
-                    lastPreGenAt = 0;
+                    preGeneration = null;
                     runtime.handleHistoryStructureChanged(evName);
                 });
             }
@@ -367,6 +401,7 @@ async function initOnce() {
         }
         if (et.MESSAGE_RECEIVED) {
             registerEvent(es, et.MESSAGE_RECEIVED, (messageIndex) => {
+                preGeneration = null;
                 clearPostGenTimer();
                 const chatId = getActiveChatId();
                 const chat = getSafeChatArray();
@@ -390,8 +425,7 @@ async function initOnce() {
         if (et.GENERATION_STOPPED) {
             registerEvent(es, et.GENERATION_STOPPED, () => {
                 clearPostGenTimer();
-                lastPreGenTailKey = '';
-                lastPreGenAt = 0;
+                preGeneration = null;
                 stoppedChatId = getActiveChatId();
                 const chat = getSafeChatArray();
                 const index = chat.length - 1;
@@ -411,7 +445,10 @@ async function initOnce() {
 }
 
 function disposeVeil() {
+    if (disposed) return;
     disposed = true;
+    preGeneration = null;
+    lifecycleAbort.abort();
     clearPostGenTimer();
     runtime.cancelAllInFlightTasks({ invalidateSession: true });
     ui?.unmount?.();

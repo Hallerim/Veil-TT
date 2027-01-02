@@ -434,6 +434,10 @@ export function createVeilUI(controller) {
     let renderedChatId;
     let renderedLoadState;
     let matrixScope;
+    let modalSession = 0;
+    let modalOpener = null;
+    const pendingLedgerActions = new Set();
+    let savingSettings = false;
 
     function isUserEditingInsideModal() {
         if (!modalEl || !modalEl.classList.contains('open')) return false;
@@ -575,7 +579,7 @@ export function createVeilUI(controller) {
             el = document.createElement('div');
             el.id = MODAL_ID;
             el.innerHTML = `
-                <div class="veil-dialog" role="dialog" aria-label="Veil 工作台">
+                <div class="veil-dialog" role="dialog" aria-modal="true" aria-label="Veil 工作台">
                     <div class="veil-header">
                         <div class="veil-title-row">
                             <strong>Veil 帷幕</strong>
@@ -598,6 +602,22 @@ export function createVeilUI(controller) {
             el.addEventListener('click', (ev) => {
                 if (ev.target === el) closeModal();
             });
+            el.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Escape') {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    closeModal();
+                } else if (ev.key === 'Tab') {
+                    const controls = [...el.querySelectorAll('button, select, textarea, input, [tabindex="0"]')]
+                        .filter((control) => !control.disabled && control.getClientRects().length && control.tabIndex >= 0);
+                    const first = controls[0];
+                    const last = controls.at(-1);
+                    if (ev.shiftKey ? document.activeElement === first : document.activeElement === last) {
+                        ev.preventDefault();
+                        (ev.shiftKey ? last : first)?.focus();
+                    }
+                }
+            });
             const rememberDraft = ({ target }) => {
                 if (activeTab === 'epistemic' && ['INPUT', 'TEXTAREA'].includes(target?.tagName)) modalDraftDirty = true;
                 if (activeTab === 'worldinfo' && /^veil_wi_(?:instr|true|false|fact|thresh)$/.test(target?.id || '')) modalDraftDirty = true;
@@ -607,6 +627,7 @@ export function createVeilUI(controller) {
             el.querySelectorAll('.veil-tab').forEach((btn) => {
                 btn.addEventListener('click', () => {
                     modelFetchAbort?.abort();
+                    modalSession += 1;
                     activeTab = btn.dataset.tab;
                     pendingConfirmAction = '';
                     settingsFormDirty = false;
@@ -623,12 +644,16 @@ export function createVeilUI(controller) {
             activeTab = tab;
         }
         if (!modalEl) mountModal();
+        if (!modalEl.classList.contains('open')) modalOpener = document.activeElement;
+        modalSession += 1;
         modalEl.classList.add('open');
         pendingConfirmAction = '';
         renderModalBody();
+        modalEl.querySelector('#veil_wb_close')?.focus?.();
     }
 
     function closeModal() {
+        modalSession += 1;
         modelFetchAbort?.abort();
         const keyInput = modalEl?.querySelector('#veil_set_keys');
         if (keyInput) keyInput.value = '';
@@ -636,6 +661,8 @@ export function createVeilUI(controller) {
         settingsFormDirty = false;
         modalDraftDirty = false;
         modalEl?.classList.remove('open');
+        if (modalOpener?.isConnected) modalOpener.focus?.();
+        modalOpener = null;
     }
 
     function renderDrawer() {
@@ -887,15 +914,16 @@ export function createVeilUI(controller) {
             matrixScope?.loadState === state.ledgerLoadState;
         const scrollLeft = sameMatrixScope ? container.querySelector('.veil-matrix-scroll')?.scrollLeft || 0 : 0;
         matrixScope = { chatId: state.chatId, demo: state.isDemoSandbox, loadState: state.ledgerLoadState };
-        const readOnly = state.ledgerLoadState === 'LOAD_FAILED' && !state.isDemoSandbox;
+        const readOnly = state.ledgerLoadState !== 'READY' && !state.isDemoSandbox;
         const mergeableChars = chars.filter((ch) => !ch.isPlayer);
         const mergeDisabled = readOnly || mergeableChars.length < 2;
         const mergeOptions = mergeableChars.map((ch) =>
             `<option value="${escHtml(ch.id)}">${escHtml(ch.name)}${ch.aliases?.length ? `（${escHtml(ch.aliases.slice(0, 2).join('、'))}）` : ''}</option>`
         ).join('');
 
-        const readOnlyBanner = readOnly
-            ? `<div class="veil-alert-item" style="display:flex;justify-content:space-between;align-items:center;">
+        const readOnlyBanner = state.ledgerLoadState === 'LOADING' && !state.isDemoSandbox
+            ? '<div class="veil-alert-item" role="status">正在加载当前聊天账本…</div>'
+            : readOnly ? `<div class="veil-alert-item" style="display:flex;justify-content:space-between;align-items:center;">
                 <span>读取存档失败，当前处于只读保护，请重试加载避免覆盖原数据。</span>
                 <button type="button" class="veil-btn primary" id="veil_retry_load_ep">重试加载</button>
                </div>`
@@ -1080,14 +1108,32 @@ export function createVeilUI(controller) {
             await controller.retryLoadLedger();
             refresh(true);
         });
-        container.querySelector('#veil_prune_noise_chars')?.addEventListener('click', async () => {
-            try {
-                await controller.pruneNoiseCharacters();
-            } catch (error) {
-                alert(error.message);
-            }
-            refresh(true);
-        });
+        const scope = modalSession;
+        const sameView = () => scope === modalSession && controller.getState().chatId === state.chatId;
+        const canApply = () => {
+            const current = controller.getState();
+            return sameView() && current.ledger === ledger &&
+                (current.isDemoSandbox || current.ledgerLoadState === 'READY') && current.canEditLedger !== false;
+        };
+        const bindAction = (target, perform, { event = 'click', refreshAfter = true } = {}) => {
+            const button = typeof target === 'string' ? container.querySelector(target) : target;
+            button?.addEventListener(event, async (ev) => {
+                if (button.disabled || pendingLedgerActions.has(state.chatId) || !canApply()) return;
+                if (typeof target === 'string' && container.querySelector(target) !== button) return;
+                pendingLedgerActions.add(state.chatId);
+                button.disabled = true;
+                try {
+                    await perform(ev);
+                } catch (err) {
+                    if (sameView()) alert(err?.message || err);
+                } finally {
+                    pendingLedgerActions.delete(state.chatId);
+                    button.disabled = false;
+                    if (refreshAfter && sameView()) refresh(true);
+                }
+            });
+        };
+        bindAction('#veil_prune_noise_chars', () => controller.pruneNoiseCharacters());
         container.querySelector('#veil_load_demo')?.addEventListener('click', async () => {
             await controller.enterDemoSandbox();
             refresh(true);
@@ -1096,75 +1142,45 @@ export function createVeilUI(controller) {
             await controller.exitDemoSandbox();
             refresh(true);
         });
-        container.querySelector('#veil_undo_ledger')?.addEventListener('click', async () => {
-            try {
-                await controller.undoLastLedgerReplace();
-            } catch (error) {
-                alert(error.message);
-            }
-            refresh(true);
-        });
+        bindAction('#veil_undo_ledger', () => controller.undoLastLedgerReplace());
         container.querySelector('#veil_export_json')?.addEventListener('click', () => {
             downloadJson(controller.exportLedgerJson(), `veil-ledger-${Date.now()}.json`);
         });
         container.querySelector('#veil_import_btn')?.addEventListener('click', () => {
             container.querySelector('#veil_import_file')?.click();
         });
-        container.querySelector('#veil_import_file')?.addEventListener('change', async (ev) => {
+        bindAction('#veil_import_file', async (ev) => {
             const file = ev.target?.files?.[0];
             if (!file) return;
-            const { chatId, ledger } = state;
             ev.target.value = '';
-            try {
-                const text = await file.text();
-                const current = controller.getState();
-                if (current.chatId !== chatId || current.ledger !== ledger || current.ledgerLoadState !== 'READY') return;
-                await controller.importLedgerJson(text);
-                refresh(true);
-            } catch (err) {
-                alert(`导入失败：${err?.message || err}`);
-            }
-        });
-        container.querySelector('#veil_mark_all_absent')?.addEventListener('click', async () => {
-            const current = controller.getState();
-            if (!current.canEditLedger || current.ledger !== state.ledger || current.chatId !== state.chatId) return;
-            if (pendingConfirmAction !== 'mark_all_absent') {
-                pendingConfirmAction = 'mark_all_absent';
-                renderModalBody();
-                container.querySelector('#veil_mark_all_absent')?.focus();
-                return;
-            }
-            pendingConfirmAction = '';
-            try {
-                await controller.markAllCharactersAbsent();
-            } catch (error) {
-                alert(error.message);
-            }
-            refresh(true);
-        });
-        container.querySelector('#veil_clear_ledger')?.addEventListener('click', async () => {
-            const current = controller.getState();
-            if (current.ledgerLoadState !== 'READY' || current.ledger !== state.ledger || current.chatId !== state.chatId) return;
-            if (pendingConfirmAction !== 'clear_ledger') {
-                pendingConfirmAction = 'clear_ledger';
-                renderModalBody();
-                return;
-            }
-            pendingConfirmAction = '';
-            try {
-                await controller.clearLedger();
-                refresh(true);
-            } catch (err) {
-                alert(err?.message || err);
-            }
-        });
+            const text = await file.text();
+            if (canApply()) await controller.importLedgerJson(text);
+        }, { event: 'change' });
+        const bindConfirmation = (selector, action, perform) => {
+            bindAction(selector, async (ev) => {
+                if (ev?.detail > 1) return;
+                if (pendingConfirmAction !== action) {
+                    pendingConfirmAction = action;
+                    renderModalBody();
+                    container.querySelector(selector)?.focus?.();
+                    return;
+                }
+                pendingConfirmAction = '';
+                try {
+                    await perform();
+                } finally {
+                    if (sameView()) refresh(true);
+                }
+            }, { refreshAfter: false });
+        };
+        bindConfirmation('#veil_mark_all_absent', 'mark_all_absent', () => controller.markAllCharactersAbsent());
+        bindConfirmation('#veil_clear_ledger', 'clear_ledger', () => controller.clearLedger());
 
-        container.querySelector('#veil_add_char_btn')?.addEventListener('click', async () => {
+        bindAction('#veil_add_char_btn', async () => {
             const name = container.querySelector('#veil_new_char_name')?.value?.trim();
             const aliases = container.querySelector('#veil_new_char_alias')?.value?.trim();
             if (!name) return;
             await controller.addCharacter(name, aliases);
-            refresh(true);
         });
 
         const mergePrimary = container.querySelector('#veil_merge_primary');
@@ -1178,20 +1194,10 @@ export function createVeilUI(controller) {
             updateMergeButton();
             mergePrimary.addEventListener('change', updateMergeButton);
             mergeDuplicate.addEventListener('change', updateMergeButton);
-            mergeButton.addEventListener('click', async () => {
-                if (mergeButton.disabled) return;
-                mergeButton.disabled = true;
-                try {
-                    await controller.mergeCharacters(mergePrimary.value, mergeDuplicate.value);
-                    refresh(true);
-                } catch (err) {
-                    alert(err?.message || err);
-                    refresh(true);
-                }
-            });
+            bindAction('#veil_merge_char_btn', () => controller.mergeCharacters(mergePrimary.value, mergeDuplicate.value));
         }
 
-        container.querySelector('#veil_add_fact_btn')?.addEventListener('click', async () => {
+        bindAction('#veil_add_fact_btn', async () => {
             const title = container.querySelector('#veil_new_fact_title')?.value?.trim();
             const publicLabel = container.querySelector('#veil_new_fact_public')?.value?.trim();
             const truth = container.querySelector('#veil_new_fact_truth')?.value?.trim();
@@ -1199,78 +1205,55 @@ export function createVeilUI(controller) {
             const falseNarrative = container.querySelector('#veil_new_fact_false')?.value?.trim();
             if (!title || !truth) return;
             await controller.addFact({ title, publicLabel, truth, levelsText, falseNarrative });
-            refresh(true);
         });
 
         container.querySelectorAll('[data-toggle-pres]').forEach((btn) => {
-            btn.addEventListener('click', async () => {
-                await controller.togglePresence(btn.dataset.togglePres);
-                refresh(true);
-            });
+            bindAction(btn, () => controller.togglePresence(btn.dataset.togglePres));
         });
 
         container.querySelectorAll('[data-edit-alias]').forEach((btn) => {
-            btn.addEventListener('click', async () => {
+            bindAction(btn, async () => {
                 const cid = btn.dataset.editAlias;
                 const ch = (ledger?.characters || []).find((c) => c.id === cid);
                 if (!ch) return;
                 const currentStr = (ch.aliases || []).join('、');
                 const input = prompt(`设置「${ch.name}」的外号/别名（多个用逗号或顿号分隔）：`, currentStr);
-                if (input === null) return;
+                if (input === null || !canApply()) return;
                 await controller.updateCharacterAliases?.(cid, input);
-                refresh(true);
             });
         });
 
         container.querySelectorAll('[data-del-char]').forEach((btn) => {
-            btn.addEventListener('click', async () => {
-                if (!confirm('确认删除该追踪角色？')) return;
-                await controller.removeCharacter(btn.dataset.delChar);
-                refresh(true);
+            bindAction(btn, async () => {
+                if (confirm('确认删除该追踪角色？') && canApply()) await controller.removeCharacter(btn.dataset.delChar);
             });
         });
 
         container.querySelectorAll('[data-archive-fact]').forEach((btn) => {
-            btn.addEventListener('click', async () => {
+            bindAction(btn, async () => {
                 const fact = facts.find((item) => item.id === btn.dataset.archiveFact);
-                if (!fact) return;
-                btn.disabled = true;
-                try {
-                    await controller.setFactArchived(fact.id, !fact.archived);
-                    refresh(true);
-                } catch (err) {
-                    alert(err?.message || err);
-                    btn.disabled = false;
-                }
+                if (fact) await controller.setFactArchived(fact.id, !fact.archived);
             });
         });
 
         container.querySelectorAll('[data-del-fact]').forEach((btn) => {
-            btn.addEventListener('click', async () => {
-                if (!confirm('确认删除该秘密？')) return;
-                await controller.removeFact(btn.dataset.delFact);
-                refresh(true);
+            bindAction(btn, async () => {
+                if (confirm('确认删除该秘密？') && canApply()) await controller.removeFact(btn.dataset.delFact);
             });
         });
 
         container.querySelectorAll('[data-cycle-char]').forEach((pill) => {
-            pill.addEventListener('click', async () => {
-                if (readOnly) return;
+            bindAction(pill, async () => {
                 const charId = pill.dataset.cycleChar;
                 const factId = pill.dataset.cycleFact;
                 const curr = getBeliefModeKey(getBelief(ledger, charId, factId));
                 const next = BELIEF_CYCLE[(BELIEF_CYCLE.indexOf(curr) + 1) % BELIEF_CYCLE.length];
                 await controller.setManualBelief(charId, factId, next);
-                refresh(true);
             });
         });
 
         container.querySelectorAll('[data-lock-char]').forEach((btn) => {
-            btn.addEventListener('click', async () => {
-                if (readOnly) return;
-                await controller.toggleBeliefLock(btn.dataset.lockChar, btn.dataset.lockFact);
-                refresh(true);
-            });
+            bindAction(btn, () => controller.toggleBeliefLock(btn.dataset.lockChar, btn.dataset.lockFact));
         });
     }
 
@@ -1361,19 +1344,22 @@ export function createVeilUI(controller) {
             </div>
         `;
 
+        const criticScope = modalSession;
+        const sameCriticView = () => criticScope === modalSession && controller.getState().ledger === state.ledger;
         container.querySelector('#veil_manual_critic_btn')?.addEventListener('click', async (ev) => {
             const btn = ev.currentTarget;
+            if (btn.disabled || pendingLedgerActions.has(state.chatId) || !sameCriticView()) return;
+            pendingLedgerActions.add(state.chatId);
             btn.disabled = true;
-            btn.textContent = '复审中...';
+            btn.textContent = '复审中…';
             try {
                 const res = await controller.runManualCriticNow();
-                if (!res?.ok && res?.error) {
-                    alert(res.error);
-                }
+                if (sameCriticView() && !res?.ok && res?.error) alert(res.error);
             } catch (err) {
-                alert(err?.message || err);
+                if (sameCriticView()) alert(err?.message || err);
             } finally {
-                refresh(true);
+                pendingLedgerActions.delete(state.chatId);
+                if (sameCriticView()) refresh(true);
             }
         });
 
@@ -1777,7 +1763,6 @@ export function createVeilUI(controller) {
                 hasOriginMismatch
                     ? `<div class="veil-alert-item warn" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                         <span>${escHtml(state.lastError)}</span>
-                        <button type="button" class="veil-btn primary" id="veil_confirm_origin_btn">确认用于当前端点</button>
                        </div>`
                     : ''
             }
@@ -2059,27 +2044,35 @@ export function createVeilUI(controller) {
             });
         });
 
-        container.querySelector('#veil_confirm_origin_btn')?.addEventListener('click', async () => {
-            await controller.confirmBindSecretToCurrentEndpoint();
-            refresh(true);
-        });
-
         container.querySelector('#veil_clear_key_btn')?.addEventListener('click', async () => {
             const res = await controller.clearAllSecrets();
             lastLabOutput = res?.ok ? '已清除已保存的 API Key。' : `清除失败：${res?.error || '未知错误'}`;
             refresh(true);
         });
 
-        container.querySelector('#veil_save_settings_btn')?.addEventListener('click', async () => {
-            const { patch, newKey } = collectForm();
+        const scope = modalSession;
+        const settingsViewIsCurrent = () => scope === modalSession && activeTab === 'settings';
+        const applySettings = async (operation, doneMessage) => {
+            if (savingSettings || !settingsViewIsCurrent()) return;
+            savingSettings = true;
             try {
-                await controller.updateSettings(patch, newKey);
+                if (await operation() === false || !settingsViewIsCurrent()) return;
                 settingsFormDirty = false;
-                lastLabOutput = '配置已保存。';
+                lastLabOutput = doneMessage;
+                refresh(true);
             } catch (err) {
-                lastLabOutput = `保存失败：${err?.message || err}`;
+                if (settingsViewIsCurrent()) {
+                    lastLabOutput = `操作失败：${err?.message || err}`;
+                    const output = container.querySelector('#veil_lab_output');
+                    if (output) output.textContent = lastLabOutput;
+                }
+            } finally {
+                savingSettings = false;
             }
-            refresh(true);
+        };
+        container.querySelector('#veil_save_settings_btn')?.addEventListener('click', () => {
+            const { patch, newKey } = collectForm();
+            return applySettings(() => controller.updateSettings(patch, newKey), '配置已保存。');
         });
 
         container.querySelector('#veil_export_settings_btn')?.addEventListener('click', () => {
@@ -2091,14 +2084,11 @@ export function createVeilUI(controller) {
             const file = settingsFile.files?.[0];
             if (!file) return;
             settingsFile.value = '';
-            try {
-                await controller.importSettingsJson(await file.text());
-                settingsFormDirty = false;
-                lastLabOutput = '配置已导入。';
-            } catch (err) {
-                lastLabOutput = `导入失败：${err?.message || err}`;
-            }
-            refresh(true);
+            await applySettings(async () => {
+                const json = await file.text();
+                if (!settingsViewIsCurrent()) return false;
+                await controller.importSettingsJson(json);
+            }, '配置已导入。');
         });
 
         container.querySelector('#veil_test_ping')?.addEventListener('click', async () => {

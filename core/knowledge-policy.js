@@ -48,7 +48,7 @@ export function isTextLeakingTruth(candidateText, truthText) {
     const t = normalizeComparableText(truthText);
     if (!c || !t) return false;
     if (c === t) return true;
-    if (t.length >= 4 && c.includes(t)) return true;
+    if ((t.length >= 4 || /^\p{Script=Han}{2,}$/u.test(t)) && c.includes(t)) return true;
     if (c.length >= 6 && t.includes(c) && c.length / t.length >= 0.75) return true;
     return false;
 }
@@ -62,34 +62,59 @@ export function isTextLeakingTruth(candidateText, truthText) {
 export function isSafeFalseNarrative(text, facts = []) {
     const narrative = String(text || '').trim();
     if (!narrative || /[<>{}\p{Cc}]|https?:\/\//iu.test(narrative)) return false;
+    return !containsPrivateTruth(narrative, facts);
+}
+
+export function listPrivateProjectionFacts(ledger) {
+    const result = (ledger?.facts || []).filter((fact) => fact.archived || fact.sensitivity !== 'public');
+    const seen = new Set(result.map((fact) => JSON.stringify([fact.id, fact.truth || fact.canonicalTruth, fact.archived === true])));
+    const addArchived = (records) => {
+        if (!Array.isArray(records)) return;
+        for (const fact of records) {
+            if (!fact?.archived) continue;
+            const key = JSON.stringify([fact.id, fact.truth || fact.canonicalTruth, true]);
+            if (!seen.has(key)) {
+                seen.add(key);
+                result.push(fact);
+            }
+        }
+    };
+    addArchived(ledger?.checkpoint?.autoFacts);
+    for (const delta of Object.values(ledger?.nodeDeltas || {})) addArchived(delta?.addedFacts);
+    return result;
+}
+
+export function containsPrivateTruth(text, facts = []) {
+    const narrative = String(text || '').trim();
+    if (!narrative) return false;
     const compact = normalizeComparableText(narrative);
+    const coverWords = narrative.normalize('NFKC').toLowerCase().match(/[a-z0-9]+/g) || [];
+    const cover = ' ' + coverWords.join(' ') + ' ';
     for (const fact of facts) {
-        if (fact.sensitivity === 'public') continue;
+        if (fact.sensitivity === 'public' && !fact.archived) continue;
         const truth = String(fact.truth || fact.canonicalTruth || '').normalize('NFKC');
-        if (isTextLeakingTruth(narrative, truth)) return false;
+        if (isTextLeakingTruth(narrative, truth)) return true;
         for (const clause of truth.split(/[，。！？：；、,:.;!?\r\n]+/u)) {
             const normalized = normalizeComparableText(clause);
             if (/\p{Script=Han}/u.test(normalized)) {
-                if (normalized.length >= 2 && compact.includes(normalized)) return false;
+                if (normalized.length >= 2 && compact.includes(normalized)) return true;
                 for (const run of normalized.matchAll(/\p{Script=Han}{6,}/gu)) {
                     const chars = Array.from(run[0]);
                     for (let i = 0; i <= chars.length - 6; i++) {
-                        if (compact.includes(chars.slice(i, i + 6).join(''))) return false;
+                        if (compact.includes(chars.slice(i, i + 6).join(''))) return true;
                     }
                 }
             } else {
                 const words = clause.toLowerCase().match(/[a-z0-9]+/g) || [];
-                const coverWords = narrative.normalize('NFKC').toLowerCase().match(/[a-z0-9]+/g) || [];
-                const cover = ' ' + coverWords.join(' ') + ' ';
                 const size = Math.min(words.length, 3);
                 if (size === 1 && words[0].length < 3) continue;
                 for (let i = 0; size && i <= words.length - size; i++) {
-                    if (cover.includes(' ' + words.slice(i, i + size).join(' ') + ' ')) return false;
+                    if (cover.includes(' ' + words.slice(i, i + size).join(' ') + ' ')) return true;
                 }
             }
         }
     }
-    return true;
+    return false;
 }
 
 export function normalizeFact(raw = {}) {
@@ -106,7 +131,8 @@ export function normalizeFact(raw = {}) {
     }
 
     const clues = [];
-    let strippedLeakingClues = 0;
+    let strippedLeakingClues = Number.isSafeInteger(raw.strippedLeakingClues) && raw.strippedLeakingClues >= 0
+        ? raw.strippedLeakingClues : 0;
 
     for (let i = 0; i < rawClues.length; i++) {
         const item = rawClues[i];
@@ -368,6 +394,7 @@ export function evaluateLearningAuthorization({
 export function getAllowedProjectionForCharacter(fact, rawBelief, { tone, privateFacts = [] } = {}) {
     const nf = normalizeFact(fact);
     const b = normalizeBelief(rawBelief);
+    const otherPrivateFacts = privateFacts.filter((other) => other.id !== nf.id || other.archived);
 
     if (nf.archived || b.awareness === 'unaware') {
         return { include: false, text: '', revealsTruth: false };
@@ -382,12 +409,14 @@ export function getAllowedProjectionForCharacter(fact, rawBelief, { tone, privat
 
     if (b.awareness === 'known' && b.knowsTruth) {
         const truthText = nf.truth || (nf.clues.length > 0 ? nf.clues[nf.clues.length - 1].text : nf.publicLabel || nf.title);
-        if (!truthText) return { include: false, text: '', revealsTruth: false };
-        return { include: true, text: `已知确凿事实：${truthText}`, revealsTruth: true };
+        if (truthText && !containsPrivateTruth(truthText, otherPrivateFacts)) {
+            return { include: true, text: `已知确凿事实：${truthText}`, revealsTruth: true };
+        }
     }
 
     // fragment / suspect / known(未掌握完整真相)：严格只从 clues 中选不超过 maxClueLevel 的安全线索
     const allowedClues = nf.clues.filter((c) => {
+        if (containsPrivateTruth(c.text, otherPrivateFacts)) return false;
         if (b.acquiredClueIds.length > 0) return b.acquiredClueIds.includes(c.id) || c.level <= b.maxClueLevel;
         return c.level <= b.maxClueLevel;
     });
@@ -404,7 +433,7 @@ export function getAllowedProjectionForCharacter(fact, rawBelief, { tone, privat
     }
 
     // 无安全线索时：只允许使用已校验不含真相的 publicLabel；绝不直接输出可能泄密的内部 title！
-    if (nf.publicLabel) {
+    if (nf.publicLabel && !containsPrivateTruth(nf.publicLabel, otherPrivateFacts)) {
         const fallbackText =
             b.awareness === 'fragment'
                 ? `对「${nf.publicLabel}」察觉到些许异常，但不了解任何内情。`

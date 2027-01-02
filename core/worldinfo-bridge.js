@@ -10,8 +10,8 @@
 
 import { shortHash } from './store.js';
 import { clampProb, updateHysteresisState } from './probe-engine.js';
-import { canActivateSecretWorldInfo, getAllowedProjectionForCharacter, needsCriticAudit } from './knowledge-policy.js';
-import { getBelief } from './epistemic-engine.js';
+import { canActivateSecretWorldInfo, containsPrivateTruth, getAllowedProjectionForCharacter, listPrivateProjectionFacts, needsCriticAudit } from './knowledge-policy.js';
+import { getBelief, sanitizeProjectionText } from './epistemic-engine.js';
 
 /**
  * 计算完整世界书词条指纹（覆盖完整正文与关键触发配置，修复 P1-M 500 字截断漏检）
@@ -298,7 +298,7 @@ export function buildWorldInfoAugmentPrompt(selectedEntries = []) {
     if (!Array.isArray(selectedEntries) || selectedEntries.length === 0) return '';
     const parts = selectedEntries
         .filter((e) => e && String(e.content || '').trim())
-        .map((e) => `【${String(e.comment || e.uid || '设定')}】\n${String(e.content).trim()}`);
+        .map((e) => `【${sanitizeProjectionText(e.comment || e.uid || '设定')}】\n${sanitizeProjectionText(e.content).trim()}`);
     if (parts.length === 0) return '';
     return ['<VEIL_WORLD_INFO_AUGMENT>', ...parts, '</VEIL_WORLD_INFO_AUGMENT>'].join('\n');
 }
@@ -357,6 +357,7 @@ export function evaluateWorldInfoProbes({
     const alreadyProcessed = Boolean(nodeKey && wiProcessedNodes && wiProcessedNodes.has(nodeKey));
     const evaluations = [];
     const candidates = [];
+    const privateFacts = listPrivateProjectionFacts(ledger);
 
     for (const [qId, info] of Object.entries(probeMap)) {
         const rawP = answers?.[qId]?.noul;
@@ -373,7 +374,16 @@ export function evaluateWorldInfoProbes({
         }
 
         const effectiveMeta = { ...info.meta, staleFingerprint: info.staleFingerprint };
-        const gate = canActivateSecretWorldInfo(effectiveMeta, ledger);
+        let gate = canActivateSecretWorldInfo(effectiveMeta, ledger);
+        if (nextHys.active && gate.allowed) {
+            const payload = `${info.entry.comment || ''}\n${info.entry.content}`;
+            const covered = privateFacts.find((fact) => fact.id === effectiveMeta.linkedFactId);
+            if (containsPrivateTruth(payload, privateFacts.filter((fact) => fact !== covered))) {
+                gate = { allowed: false, reason: 'unbound_sensitive_content' };
+            } else if (covered && !effectiveMeta.requiresTruth && containsPrivateTruth(payload, [covered])) {
+                gate = canActivateSecretWorldInfo({ ...effectiveMeta, requiresTruth: true }, ledger);
+            }
+        }
 
         const active = nextHys.active && gate.allowed;
         const blockedByEpistemic = nextHys.active && !gate.allowed;

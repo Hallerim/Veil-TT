@@ -106,7 +106,8 @@ const FALLBACK_LS_PREFIX = 'veil_tt_v2_';
 
 export function getOriginSafe(urlStr) {
     try {
-        return new URL(String(urlStr || '').trim()).origin;
+        const url = new URL(String(urlStr || '').trim());
+        return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.origin : '';
     } catch {
         return '';
     }
@@ -269,8 +270,11 @@ export function createVeilStore(options = {}) {
             try {
                 if (typeof ttStore.tryGetJson === 'function') {
                     const res = await ttStore.tryGetJson({ namespace: ns, table, key });
+                    if (typeof res?.found !== 'boolean' || (res.found && !Object.hasOwn(res, 'value'))) {
+                        throw new Error('原生存储返回了无效的读取结果');
+                    }
                     lastStorageError = '';
-                    if (!res || !res.found) {
+                    if (!res.found) {
                         return { status: 'not_found', value: null, error: '' };
                     }
                     return { status: 'ok', value: res.value, error: '' };

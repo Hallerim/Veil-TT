@@ -317,7 +317,7 @@ export function parseModelsListResponse(payload) {
             map.set(cleaned, {
                 id: cleaned,
                 isDecision,
-                displayName: String(displayName || cleaned).trim(),
+                displayName: (typeof displayName === 'string' && displayName.trim()) || cleaned,
             });
         } else if (isDecision && !existing.isDecision) {
             existing.isDecision = true;
@@ -328,7 +328,7 @@ export function parseModelsListResponse(payload) {
         for (const m of payload.models) {
             if (!m || typeof m !== 'object') continue;
             const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
-            const isDec = methods.some((x) => /decision/i.test(String(x || '')));
+            const isDec = methods.some((method) => typeof method === 'string' && /decision/i.test(method));
             pushItem(typeof m.name === 'string' ? m.name.replace(/^models\//i, '') : m.id, isDec, m.displayName || m.name || m.id);
         }
     }
@@ -337,8 +337,9 @@ export function parseModelsListResponse(payload) {
             if (typeof m === 'string') pushItem(m, false, m);
             else if (m && typeof m === 'object') {
                 const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
-                const isDec = methods.some((x) => /decision/i.test(String(x || '')));
-                pushItem(m.id || m.name, isDec, m.displayName || m.id || m.name);
+                const isDec = methods.some((method) => typeof method === 'string' && /decision/i.test(method));
+                const id = typeof m.id === 'string' && m.id.trim() ? m.id : m.name;
+                pushItem(id, isDec, m.displayName || id);
             }
         }
     }
@@ -494,6 +495,51 @@ export function validateAndNormalizeAnswers(rawAnswers, requestedQuestions = {})
     };
 }
 
+const DECISION_RESPONSE_LIMIT = 1024 * 1024;
+const MODEL_LIST_RESPONSE_LIMIT = 2 * 1024 * 1024;
+const MODEL_LIST_TOTAL_LIMIT = 8 * 1024 * 1024;
+
+async function readBoundedResponse(response, signal, maxBytes) {
+    const tooLarge = () => Object.assign(new Error('响应超过大小限制'), { code: 'response_too_large' });
+    signal.throwIfAborted();
+    if (Number(response.headers?.get?.('content-length')) > maxBytes) {
+        void response.body?.cancel?.().catch(() => {});
+        throw tooLarge();
+    }
+    const reader = response.body?.getReader?.();
+    if (!reader) {
+        const text = await response.text();
+        signal.throwIfAborted();
+        const bytes = new TextEncoder().encode(text).byteLength;
+        if (bytes > maxBytes) throw tooLarge();
+        return { text, bytes };
+    }
+
+    const decoder = new TextDecoder();
+    const chunks = [];
+    let bytes = 0;
+    const stop = () => { void reader.cancel().catch(() => {}); };
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            signal.throwIfAborted();
+            if (done) break;
+            bytes += value.byteLength;
+            if (bytes > maxBytes) {
+                stop();
+                throw tooLarge();
+            }
+            chunks.push(decoder.decode(value, { stream: true }));
+        }
+        chunks.push(decoder.decode());
+        return { text: chunks.join(''), bytes };
+    } finally {
+        signal.removeEventListener('abort', stop);
+        reader.releaseLock();
+    }
+}
+
 export function createDecisionsClient(options = {}) {
     const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     const getHostHeaders = options.getHostHeaders ?? (() => {
@@ -556,9 +602,9 @@ export function createDecisionsClient(options = {}) {
     }
 
     function pickKey(keys, origin) {
-        if (!keys.length) return '';
         const now = Date.now();
         pruneCooldowns(now);
+        if (!keys.length) return keyCooldownUntil.has(`${origin}::${shortHash('')}`) ? null : '';
         for (let i = 0; i < keys.length; i++) {
             const idx = (rrCursor + i) % keys.length;
             const k = keys[idx];
@@ -573,7 +619,6 @@ export function createDecisionsClient(options = {}) {
     }
 
     function markKeyCooldown(key, ms, origin) {
-        if (!key) return;
         keyCooldownUntil.set(`${origin}::${shortHash(key)}`, Date.now() + ms);
     }
 
@@ -770,9 +815,16 @@ export function createDecisionsClient(options = {}) {
                         redirect: 'error',
                     });
 
-                    // 绝不吞掉读取响应体时的 AbortError / 超时异常！(修复 P1-S / R45)
-                    const rawText = await res.text();
-                    if (localAbort.signal.aborted) throw localAbort.signal.reason;
+                    localAbort.signal.throwIfAborted();
+                    if (res.status === 429) {
+                        const retryMs = parseRetryAfterMs(res) || 60000;
+                        if (purpose !== 'lab') markKeyCooldown(apiKey, retryMs, origin);
+                        void res.body?.cancel?.().catch(() => {});
+                        lastErrType = 'rate_limited';
+                        lastErrMsg = `429 限流（冷却 ${Math.ceil(retryMs / 1000)}s）`;
+                        break;
+                    }
+                    const { text: rawText } = await readBoundedResponse(res, localAbort.signal, DECISION_RESPONSE_LIMIT);
                     const latencyMs = Date.now() - t0;
 
                     if (res.ok) {
@@ -784,12 +836,18 @@ export function createDecisionsClient(options = {}) {
                         }
 
                         // 若同源 /proxy/ 被前端 SPA 路由兜底返回了 200 HTML 首页，立刻标记代理不可用并回退到直连！
-                        if (!data && attempt.route === 'tt-proxy' && attempts.length > 1) {
+                        const isHtml = /text\/html/i.test(res.headers?.get?.('content-type') || '') || /^\s*<(?:!doctype\s+html|html\b)/i.test(rawText);
+                        if (isHtml && attempt.route === 'tt-proxy' && attempts.length > 1) {
                             proxyUnavailableInSession = true;
                             lastErrMsg = '宿主 /proxy/ 返回非 JSON（疑似无此路由），自动回退直连';
                             continue;
                         }
 
+                        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+                            lastErrType = !rawText.trim() ? 'empty_response' : isHtml ? 'non_json_response' : 'invalid_response';
+                            lastErrMsg = !rawText.trim() ? '上游响应为空' : isHtml ? '上游返回 HTML 而非 JSON' : '响应缺少有效 JSON 对象';
+                            break;
+                        }
                         if (data?.choices?.[0]?.finish_reason === 'content_filter' || data?.promptFeedback?.blockReason ||
                             (data?.error && isLikelySafetyBlock(400, JSON.stringify(data.error)))) {
                             return reportSafetyBlock();
@@ -867,14 +925,6 @@ export function createDecisionsClient(options = {}) {
                         break;
                     }
 
-                    if (res.status === 429) {
-                        const raMs = parseRetryAfterMs(res) || 60000;
-                        if (purpose !== 'lab') markKeyCooldown(apiKey, raMs, origin);
-                        lastErrType = 'rate_limited';
-                        lastErrMsg = `429 限流（冷却 ${Math.ceil(raMs / 1000)}s）`;
-                        break;
-                    }
-
                     if (isLikelySafetyBlock(res.status, rawText)) return reportSafetyBlock();
                     if (res.status === 401 || res.status === 403) {
                         if (purpose !== 'lab') markKeyCooldown(apiKey, 60000, origin);
@@ -899,7 +949,7 @@ export function createDecisionsClient(options = {}) {
                     lastErrMsg = `上游返回 HTTP ${res.status}`;
                     break;
                 } catch (err) {
-                    if (callerAborted || signal?.aborted) {
+                    if (callerAborted || signal?.aborted || (!timedOut && err?.name === 'AbortError')) {
                         metrics.abortedCalls += 1;
                         metrics.lastErrorType = 'aborted';
                         return { ok: false, errorType: 'aborted', error: '请求已主动取消' };
@@ -912,6 +962,11 @@ export function createDecisionsClient(options = {}) {
                         } else {
                             metrics.timeoutCalls += 1;
                         }
+                        break;
+                    }
+                    if (err?.code === 'response_too_large') {
+                        lastErrType = err.code;
+                        lastErrMsg = err.message;
                         break;
                     }
                     lastErrType = 'network_error';
@@ -950,20 +1005,23 @@ export function createDecisionsClient(options = {}) {
      * 拉取远端可用模型列表（自动探测 Gemini /v1beta/models 与 OpenAI 兼容 /v1/models）
      */
     async function listModels({ settings, apiKeysOverride = undefined, signal = null } = {}) {
+        const failure = (errorType, error) => ({ ok: false, models: [], decisionModels: [], errorType, error });
+        const cancelled = () => failure('aborted', '已取消拉取');
+        if (signal?.aborted) return cancelled();
         const rawEp = String(settings?.endpoint || '').trim();
         const protocol = resolveEffectiveProtocol(rawEp, settings?.model, settings?.apiProtocol);
         const candidateUrls = deriveModelsListEndpoints(rawEp, protocol);
         if (candidateUrls.length === 0) {
-            return { ok: false, models: [], decisionModels: [], error: '请先填写有效的 API 地址（如 https://域名/v1 或 https://域名）' };
+            return failure('invalid_endpoint', '请先填写有效的 API 地址（如 https://域名/v1 或 https://域名）');
         }
         const keys = parseApiKeys(apiKeysOverride ?? settings?.apiKeys);
-        const apiKey = pickKey(keys, getOriginSafe(candidateUrls[0]));
-        if (apiKey === null) return { ok: false, models: [], decisionModels: [], error: '所有已配置凭据均处于冷却期' };
-        const cancelled = () => ({ ok: false, models: [], decisionModels: [], errorType: 'aborted', error: '已取消拉取' });
+        const origin = getOriginSafe(candidateUrls[0]);
+        const apiKey = pickKey(keys, origin);
+        if (apiKey === null) return failure('key_cooldown', '所有已配置凭据均处于冷却期');
         const customHeaders = parseCustomHeaders(settings?.customHeadersJson);
         const timeoutMs = Math.max(4000, Math.min(20000, Number(settings?.timeoutMs) || 12000));
         const t0 = Date.now();
-        let lastErr = '未获取到模型列表';
+        let lastErr = failure('invalid_models_list', '未获取到模型列表');
 
         for (const modelUrl of candidateUrls) {
             const listProtocol = /\/v1beta\/models$/i.test(new URL(modelUrl).pathname) ? 'decisions' : 'openai_chat';
@@ -986,8 +1044,15 @@ export function createDecisionsClient(options = {}) {
                         signal: localAbort.signal,
                         redirect: 'error',
                     });
-                    const rawText = await res.text();
-                    if (localAbort.signal.aborted) throw localAbort.signal.reason;
+                    localAbort.signal.throwIfAborted();
+                    if (res.status === 429) {
+                        const retryMs = parseRetryAfterMs(res) || 60000;
+                        markKeyCooldown(apiKey, retryMs, origin);
+                        void res.body?.cancel?.().catch(() => {});
+                        return failure('rate_limited', `429 限流（冷却 ${Math.ceil(retryMs / 1000)}s）`);
+                    }
+                    const { text: rawText, bytes } = await readBoundedResponse(res, localAbort.signal, MODEL_LIST_RESPONSE_LIMIT);
+                    let remainingBytes = MODEL_LIST_TOTAL_LIMIT - bytes;
                     const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
 
                     if (attempt.route === 'tt-proxy' && (res.status === 404 || res.status === 405 || res.status === 501 || res.status === 502 || (res.ok && (ct.includes('text/html') || /^\s*<!doctype\s+html/i.test(rawText))))) {
@@ -996,7 +1061,7 @@ export function createDecisionsClient(options = {}) {
                     }
 
                     if (!res.ok) {
-                        lastErr = `上游返回 HTTP ${res.status}`;
+                        lastErr = failure('http_error', `上游返回 HTTP ${res.status}`);
                         break;
                     }
 
@@ -1004,12 +1069,12 @@ export function createDecisionsClient(options = {}) {
                     try {
                         parsed = JSON.parse(rawText);
                     } catch {
-                        lastErr = '响应不是有效 JSON';
+                        lastErr = rawText.trim() ? failure('non_json_response', '响应不是有效 JSON') : failure('empty_response', '上游响应为空');
                         break;
                     }
 
                     if (parsed?.error) {
-                        lastErr = '上游返回错误对象';
+                        lastErr = failure('upstream_error', '上游返回错误对象');
                         break;
                     }
                     if (Array.isArray(parsed?.models) && parsed.nextPageToken != null && parsed.nextPageToken !== '') {
@@ -1026,8 +1091,9 @@ export function createDecisionsClient(options = {}) {
                             pageUrl.searchParams.set('pageToken', pageToken);
                             const nextUrl = attempt.route === 'direct' ? pageUrl.toString() : `/proxy/${encodeURIComponent(pageUrl)}`;
                             const pageResponse = await fetchImpl(nextUrl, { method: 'GET', headers, signal: localAbort.signal, redirect: 'error' });
-                            const page = JSON.parse(await pageResponse.text());
-                            if (localAbort.signal.aborted) throw localAbort.signal.reason;
+                            const body = await readBoundedResponse(pageResponse, localAbort.signal, Math.min(MODEL_LIST_RESPONSE_LIMIT, remainingBytes));
+                            remainingBytes -= body.bytes;
+                            const page = JSON.parse(body.text);
                             if (!pageResponse.ok || page?.error || !Array.isArray(page?.models)) {
                                 throw new Error('invalid_model_pagination');
                             }
@@ -1048,15 +1114,17 @@ export function createDecisionsClient(options = {}) {
                             latencyMs: Date.now() - t0,
                         };
                     }
-                    lastErr = '远端返回的模型列表为空';
+                    lastErr = Array.isArray(parsed?.models) || Array.isArray(parsed?.data)
+                        ? failure('empty_models_list', '远端未返回有效的模型条目')
+                        : failure('invalid_models_list', '模型列表响应缺少 models 或 data 数组');
                     break;
                 } catch (err) {
-                    if (signal?.aborted) return cancelled();
-                    lastErr = localAbort.signal.aborted ? '拉取模型超时' :
-                        paginationStarted ? '模型列表分页响应无效或超过 100 页' : '网络请求或响应体读取失败';
-                    if (paginationStarted) {
-                        return { ok: false, models: [], decisionModels: [], error: lastErr, latencyMs: Date.now() - t0 };
-                    }
+                    if (signal?.aborted || (!localAbort.signal.aborted && err?.name === 'AbortError')) return cancelled();
+                    if (err?.code === 'response_too_large') return failure(err.code, err.message);
+                    lastErr = localAbort.signal.aborted ? failure('timeout', '拉取模型超时') :
+                        paginationStarted ? failure('invalid_model_pagination', '模型列表分页响应无效或超过 100 页') :
+                            failure('network_error', '网络请求或响应体读取失败');
+                    if (paginationStarted) return { ...lastErr, latencyMs: Date.now() - t0 };
                     if (attempts.length > 1 && attempt !== attempts[attempts.length - 1]) continue;
                 } finally {
                     clearTimeout(timer);
@@ -1065,7 +1133,7 @@ export function createDecisionsClient(options = {}) {
             }
         }
 
-        return { ok: false, models: [], decisionModels: [], error: lastErr, latencyMs: Date.now() - t0 };
+        return { ...lastErr, latencyMs: Date.now() - t0 };
     }
 
     return {

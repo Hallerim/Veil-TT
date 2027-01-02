@@ -18,6 +18,8 @@ import {
     evaluateLearningAuthorization,
     getAllowedProjectionForCharacter,
     isSafeFalseNarrative,
+    containsPrivateTruth,
+    listPrivateProjectionFacts,
     normalizeBelief,
     normalizeFact,
 } from './knowledge-policy.js';
@@ -263,7 +265,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
     const characters = selectActiveProbeCharacters(allCharacters, {
         ...options, findRosterEntry, externalAbsences: conflicts,
     });
-    const privateFacts = (ledger?.facts || []).filter((f) => f.sensitivity !== 'public');
+    const privateFacts = (ledger?.facts || []).filter((f) => f.archived || f.sensitivity !== 'public');
     const recent = [options.latestText, ...(options.recentTexts || [])].map((text) => String(text || '').normalize('NFKC').toLowerCase());
     const turn = Number(options.messageIndex);
     const rank = (fact) => {
@@ -677,8 +679,8 @@ export function evaluateEpistemicDelta({
     return { changes, presenceUpdates, beliefUpdates, presenceMap: charPresence, mwPresenceMap: charMwPresence };
 }
 
-function sanitizeProjectionText(text) {
-    return String(text || '').replace(/<\/?(?:VEIL_CHARACTER_EPISTEMIC_STATE|VEIL_WORLD_INFO_AUGMENT|WORLDINFO_ISOLATION_GUARD|SWIPE_CORRECTION_GUARD)\b[^>]*>/gi, '[tag_escaped]');
+export function sanitizeProjectionText(text) {
+    return String(text || '').replace(/<\/?(?:VEIL_CHARACTER_EPISTEMIC_STATE|VEIL_WORLD_INFO_AUGMENT|WORLDINFO_ISOLATION_GUARD|SWIPE_CORRECTION_GUARD|EPISTEMIC_BOUNDARY|CRITIC_CORRECTION)\b[^>]*>/gi, '[tag_escaped]');
 }
 
 const PROJECTION_INTROS = {
@@ -695,7 +697,7 @@ const PROJECTION_INTROS = {
  */
 export function buildEpistemicProjection(ledger, options = {}) {
     const characters = (ledger?.characters || []).filter((c) => !c.isPlayer);
-    const privateFacts = (ledger?.facts || []).filter((f) => f.sensitivity !== 'public');
+    const privateFacts = listPrivateProjectionFacts(ledger);
     const facts = (ledger?.facts || []).filter((f) => !f.archived).map(normalizeFact);
     const ambient = options.ambientConstraints || {};
 
@@ -718,7 +720,7 @@ export function buildEpistemicProjection(ledger, options = {}) {
         : [];
 
     const focusChars = options.povCharacterId
-        ? characters.filter((c) => c.id === options.povCharacterId)
+        ? characters.filter((c) => c.present && c.id === options.povCharacterId)
         : characters.filter((c) => c.present);
 
     if (focusChars.length === 0 && ambientLines.length === 0 && swipeCorrectionRules.length === 0 && worldInfoIsolationRules.length === 0) {
@@ -730,6 +732,7 @@ export function buildEpistemicProjection(ledger, options = {}) {
     }
 
     const sections = [];
+    const safeIdentity = (text) => !containsPrivateTruth(text, privateFacts) ? sanitizeProjectionText(text) : '';
     let omittedPairsCount = 0;
 
     if (facts.length > 0 && focusChars.length > 0) {
@@ -745,11 +748,9 @@ export function buildEpistemicProjection(ledger, options = {}) {
                 knownLines.push(`  - ${sanitizeProjectionText(proj.text)}`);
             }
 
-            const safeName = sanitizeProjectionText(ch.name);
-            const aliasPart =
-                Array.isArray(ch.aliases) && ch.aliases.length > 0
-                    ? `（又名：${ch.aliases.slice(0, 4).map((a) => sanitizeProjectionText(a)).join('、')}）`
-                    : '';
+            const safeName = safeIdentity(ch.name) || '一名在场角色';
+            const aliases = (ch.aliases || []).map(safeIdentity).filter(Boolean).slice(0, 4);
+            const aliasPart = aliases.length ? `（又名：${aliases.join('、')}）` : '';
             if (knownLines.length > 0) {
                 sections.push(`【${safeName}${aliasPart} 当前认知边界】\n${knownLines.join('\n')}`);
             } else {
