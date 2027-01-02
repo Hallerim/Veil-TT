@@ -35,7 +35,7 @@ function createEmptySceneSnapshot() {
     };
 }
 
-export const VEIL_VERSION = '1.8.0';
+export const VEIL_VERSION = '1.8.1';
 
 export function createSemanticBus(win = globalThis) {
     let snapshot = {

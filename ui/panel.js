@@ -440,6 +440,7 @@ export function createVeilUI(controller) {
     let renderedLedger;
     let renderedChatId;
     let renderedLoadState;
+    let renderedDemoState;
     let matrixScope;
     let modalSession = 0;
     let modalOpener = null;
@@ -902,6 +903,8 @@ export function createVeilUI(controller) {
                         <div style="font-size:12px;color:#b8c7eb;margin-bottom:6px;">
                             <b>${escHtml(title)}</b>${source} · ${escHtml(time)} · ${escHtml(status)}
                             <div>${escHtml(tr.model || '—')}（${escHtml(tr.protocol || 'auto')}）· ${escHtml(tr.answeredCount)}/${escHtml(tr.totalQuestions)} 题 · ${escHtml(tr.latencyMs)}ms${tr.inputTokens ? ' · ' + escHtml(tr.inputTokens) + ' tok' : ''}${tr.cached ? ' · 命中缓存' : ''}</div>
+                            ${tr.missingCount ? '<div>缺答 ' + escHtml(tr.missingCount) + ' 题</div>' : ''}
+                            ${tr.invalidCount ? '<div>答卷无效 ' + escHtml(tr.invalidCount) + ' 题</div>' : ''}
                             ${tr.skippedByBudgetCount ? '<div>预算外未审角色–秘密组合：' + escHtml(tr.skippedByBudgetCount) + '</div>' : ''}
                             ${tr.error ? '<div class="veil-badge warn">' + escHtml(tr.error) + '</div>' : ''}
                         </div>
@@ -1139,14 +1142,18 @@ export function createVeilUI(controller) {
                         ? `<div id="veil_backfill_list" style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
                             ${backfillCandidates
                                 .map(
-                                    (item, idx) => `<label style="display:flex;gap:8px;align-items:flex-start;padding:8px;border:1px solid rgba(130,156,220,0.2);border-radius:8px;background:#101522;">
-                                        <input type="checkbox" data-backfill-idx="${idx}" checked style="margin-top:3px;" />
+                                    (item, idx) => `<div style="display:flex;gap:8px;align-items:flex-start;padding:8px;border:1px solid rgba(130,156,220,0.2);border-radius:8px;background:#101522;">
+                                        <input type="checkbox" aria-label="导入第 ${idx + 1} 条候选" data-backfill-idx="${idx}" ${item.selected === false ? '' : 'checked'} style="margin-top:3px;" />
                                         <div class="veil-backfill-copy">
                                             <div><strong>${escHtml(item.title)}</strong> <span class="veil-badge ok">${Math.round((item.confidence || 0) * 100)}%</span> ${item.covert ? '<span class="veil-badge warn">隐蔽/幕后</span>' : ''}</div>
                                             <div style="color:#9eb0d8;margin-top:2px;">${escHtml(item.truth)}</div>
                                             <div style="color:#b8c7eb;margin-top:3px;">当年知情：${escHtml(item.knownCharNames?.join('、') || '未确认')}</div>
+                                            ${item.knownCharIds?.length ? `<label class="veil-mini-row">
+                                                <input type="checkbox" data-backfill-known="${idx}" ${item.applyKnownCharacters === false ? '' : 'checked'} />
+                                                应用建议知情者（导入后可在矩阵修改）
+                                            </label>` : ''}
                                         </div>
-                                    </label>`,
+                                    </div>`,
                                 )
                                 .join('')}
                             <div class="veil-mini-row" style="margin-top:4px;">
@@ -1413,7 +1420,7 @@ export function createVeilUI(controller) {
                     },
                 });
                 if (!currentScan()) return;
-                backfillCandidates = res.candidates || [];
+                backfillCandidates = (res.candidates || []).map((candidate) => ({ ...candidate }));
                 backfillStatus = res.aborted
                     ? `已取消扫描（已发现 ${backfillCandidates.length} 条候选）。`
                     : backfillCandidates.length
@@ -1435,15 +1442,16 @@ export function createVeilUI(controller) {
                 }
             }
         });
+        const bindBackfillSelection = (attribute, field) => {
+            for (const checkbox of container.querySelectorAll('[' + attribute + ']')) {
+                const candidate = backfillCandidates[Number(checkbox.getAttribute(attribute))];
+                if (candidate) checkbox.addEventListener('change', () => { candidate[field] = checkbox.checked; });
+            }
+        };
+        bindBackfillSelection('data-backfill-idx', 'selected');
+        bindBackfillSelection('data-backfill-known', 'applyKnownCharacters');
         bindAction('#veil_backfill_import_btn', async () => {
-            if (backfillCandidates.length === 0) return;
-            const picked = [];
-            container.querySelectorAll('[data-backfill-idx]').forEach((cb) => {
-                if (cb.checked) {
-                    const idx = Number(cb.dataset.backfillIdx);
-                    if (backfillCandidates[idx]) picked.push(backfillCandidates[idx]);
-                }
-            });
+            const picked = backfillCandidates.filter((candidate) => candidate.selected !== false);
             if (!picked.length) return;
             const { importedCount } = await controller.importBackfillSecrets(picked);
             if (!sameView()) return;
@@ -2370,19 +2378,21 @@ export function createVeilUI(controller) {
     }
 
     function synchronizeModalScope() {
-        const { ledger, chatId, ledgerLoadState } = controller.getState();
-        const changed = ledger !== renderedLedger || chatId !== renderedChatId || ledgerLoadState !== renderedLoadState;
+        const { ledger, chatId, ledgerLoadState, isDemoSandbox } = controller.getState();
+        const changedChat = chatId !== renderedChatId || ledgerLoadState !== renderedLoadState || isDemoSandbox !== renderedDemoState;
+        const changed = changedChat || ledger !== renderedLedger;
         if (changed) {
             pendingConfirmAction = '';
             selectedWiEntry = '';
             lastPickedWorld = '';
             wiFilterWorld = '';
             wiSearchKeyword = '';
-            resetBackfill();
+            if (changedChat || backfillRunning) resetBackfill();
             modalDraftDirty = false;
             renderedLedger = ledger;
             renderedChatId = chatId;
             renderedLoadState = ledgerLoadState;
+            renderedDemoState = isDemoSandbox;
         }
         return changed;
     }

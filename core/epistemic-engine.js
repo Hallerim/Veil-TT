@@ -19,12 +19,13 @@ import {
     getAllowedProjectionForCharacter,
     isSafeFalseNarrative,
     containsPrivateTruth,
+    createPrivateTruthMatcher,
     listPrivateProjectionFacts,
     normalizeBelief,
     normalizeFact,
 } from './knowledge-policy.js';
 import { createEmptyBranchLedger } from './branch-ledger.js';
-import { createQuestionBudget } from './probe-engine.js';
+import { availableProbeId, createQuestionBudget } from './probe-engine.js';
 
 export const AWARENESS_LEVELS = AWARENESS_STATES;
 
@@ -327,7 +328,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
     for (const ch of characters) {
         if (count >= mainPresenceCap) break;
         if (candidateIds.has(ch.id)) continue;
-        const qId = `ep_pres_${safeProbeId(ch.id)}`;
+        const qId = availableProbeId(questions, `ep_pres_${safeProbeId(ch.id)}`);
         const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
         const lockedPresence = ledger?.manualPresenceOverrides?.[ch.id];
         const mvuCharLoc = lockedPresence?.locked && lockedPresence.present ? '' : cleanRosterLocation(findRosterEntry(ch)?.location);
@@ -360,7 +361,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
     if (hasMeanwhile) {
         for (const ch of characters) {
             if (count >= maxQuestions) break;
-            const qId = `ep_mw_pres_${safeProbeId(ch.id)}`;
+            const qId = availableProbeId(questions, `ep_mw_pres_${safeProbeId(ch.id)}`);
             const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
             const question = {
                 type: 'noul',
@@ -394,7 +395,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
             const belief = getBelief(ledger, ch.id, fact.id);
             return belief.awareness === 'known' && belief.knowsTruth === true;
         })) continue;
-        const qId = `ep_fact_${safeProbeId(fact.id)}`;
+        const qId = availableProbeId(questions, `ep_fact_${safeProbeId(fact.id)}`);
         const question = {
             type: 'choice',
             instructions: hasMeanwhile
@@ -408,7 +409,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
         count += 1;
 
         if (hasMeanwhile && count < mentionEnd) {
-            const mwId = `ep_mw_fact_${safeProbeId(fact.id)}`;
+            const mwId = availableProbeId(questions, `ep_mw_fact_${safeProbeId(fact.id)}`);
             const meanwhileQuestion = {
                 type: 'choice',
                 instructions: `仅检查 <PARALLEL_MEANWHILE_SCENE>（严禁参考主场景 <LATEST_ACTION>）：秘密「${fact.title}」（真相：${fact.truth}）在平行幕后场景中被提及或披露到了什么程度？`,
@@ -432,7 +433,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
             continue;
         }
         if (count >= maxQuestions - 1 || !probedCovers.length) break;
-        const questionId = `ep_cover_${safeProbeId(cover.eventId)}`;
+        const questionId = availableProbeId(questions, `ep_cover_${safeProbeId(cover.eventId)}`);
         const question = {
             type: 'choice',
             instructions: `主场景 [${cover.eventId}] 的这句台词是在为哪一个秘密编造直接掩饰？若未指向唯一主题、夹带真话或只是普通台词，选择 none。`,
@@ -454,7 +455,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
 
             const covers = fact.sensitivity !== 'public' && !taintedFactIds.has(fact.id) &&
                 ['unaware', 'fragment'].includes(current.awareness) ? attributedQuotes : {};
-            const qId = `ep_lrn_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
+            const qId = availableProbeId(questions, `ep_lrn_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`);
             const aliasHint = ch.aliases?.length ? `（外号/别名：${ch.aliases.join('、')}）` : '';
             const question = {
                 type: 'choice',
@@ -486,7 +487,7 @@ export function buildEpistemicUpdateProbes(ledger, options = {}) {
                 });
                 const illegalLeakers = allCharacters.filter((other) => blockedPairs.has(beliefKey(other.id, fact.id)));
                 if (authorizedHolders.length > 0 && illegalLeakers.length > 0) {
-                    const srcId = `ep_src_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
+                    const srcId = availableProbeId(questions, `ep_src_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`);
                     const fmtWithAlias = (x) => (x.aliases?.length ? `${x.name}(${x.aliases.slice(0, 2).join('/')})` : x.name);
                     const authNames = authorizedHolders.map(fmtWithAlias).join('、');
                     const leakNames = illegalLeakers.map(fmtWithAlias).join('、');
@@ -718,7 +719,8 @@ const PROJECTION_INTROS = {
 export function buildEpistemicProjection(ledger, options = {}) {
     const characters = (ledger?.characters || []).filter((c) => !c.isPlayer);
     const privateFacts = listPrivateProjectionFacts(ledger);
-    const facts = (ledger?.facts || []).filter((f) => !f.archived).map(normalizeFact);
+    const hasPrivateTruth = createPrivateTruthMatcher(privateFacts);
+    const facts = (ledger?.facts || []).filter((f) => !f.archived);
     const ambient = options.ambientConstraints || {};
 
     const ambientLines = [];
@@ -733,7 +735,7 @@ export function buildEpistemicProjection(ledger, options = {}) {
     }
 
     const safeRules = (rules) => (Array.isArray(rules) ? rules : []).slice(0, 4)
-        .filter((rule) => !containsPrivateTruth(rule, privateFacts)).map((rule) => sanitizeProjectionText(rule).slice(0, 240)).filter(Boolean);
+        .filter((rule) => !hasPrivateTruth(rule)).map((rule) => sanitizeProjectionText(rule).slice(0, 240)).filter(Boolean);
     const swipeCorrectionRules = safeRules(options.swipeCorrectionRules);
     const worldInfoIsolationRules = safeRules(options.worldInfoIsolationRules);
 
@@ -785,7 +787,7 @@ export function buildEpistemicProjection(ledger, options = {}) {
         return true;
     };
     for (const section of sections) append(blocks, section);
-    const safeIdentity = (text) => !containsPrivateTruth(text, privateFacts) ? sanitizeProjectionText(text).slice(0, 40) : '';
+    const safeIdentity = (text) => !hasPrivateTruth(text) ? sanitizeProjectionText(text).slice(0, 40) : '';
     const includedCharacters = [];
     const byCharacter = [];
     let omittedPairsCount = focusChars.length * facts.length;
@@ -810,7 +812,7 @@ export function buildEpistemicProjection(ledger, options = {}) {
                     : '只掌握有限线索或表面说法，仍不得推断未公开内情。'
                 : getAllowedProjectionForCharacter(fact, belief, { tone: options.tone, privateFacts }).text;
             if (!detail || detail.length > 360 || entry.privateMarkers.has(detail) ||
-                (options.redactPrivateTruth && !redact && containsPrivateTruth(detail, privateFacts))) continue;
+                (options.redactPrivateTruth && !redact && hasPrivateTruth(detail))) continue;
             if (append(entry.lines, '  - ' + sanitizeProjectionText(detail))) {
                 omittedPairsCount -= 1;
                 if (redact) entry.privateMarkers.add(detail);

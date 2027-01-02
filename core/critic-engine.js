@@ -11,7 +11,7 @@
 import { cleanMessageText, sanitizeForXmlContainer } from './context-framer.js';
 import { getBelief, safeProbeId } from './epistemic-engine.js';
 import { getAllowedProjectionForCharacter, getApprovedCluesTextForCritic, needsCriticAudit } from './knowledge-policy.js';
-import { createQuestionBudget } from './probe-engine.js';
+import { availableProbeId, createQuestionBudget } from './probe-engine.js';
 
 function isCharacterMentionedInReply(ch, cleanReply) {
     const candidates = [ch.name, ...(Array.isArray(ch.aliases) ? ch.aliases : [])]
@@ -192,7 +192,7 @@ export function buildPostGenerationCriticProbes({
             continue;
         }
 
-        const qId = `cr_lk_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
+        const qId = availableProbeId(questions, `cr_lk_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`);
         const approvedClues = getApprovedCluesTextForCritic(fact, belief);
         const approvedHint =
             approvedClues.length > 0
@@ -233,7 +233,7 @@ export function buildPostGenerationCriticProbes({
 
         // R23 代码级顺序式时序审计：若合法持密者也在场/出场，额外核验先后顺序！
         if (holders.length) {
-            const seqId = `cr_seq_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`;
+            const seqId = availableProbeId(questions, `cr_seq_${safeProbeId(ch.id)}_${safeProbeId(fact.id)}`);
             const names = holders.map((holder) => holder.name).join('、');
             group[seqId] = {
                 type: 'choice',

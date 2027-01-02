@@ -46,6 +46,10 @@ function normalizeComparableText(text) {
 export function isTextLeakingTruth(candidateText, truthText) {
     const c = normalizeComparableText(candidateText);
     const t = normalizeComparableText(truthText);
+    return comparableTextLeaksTruth(c, t);
+}
+
+function comparableTextLeaksTruth(c, t) {
     if (!c || !t) return false;
     if (c === t) return true;
     if ((t.length >= 4 || /^\p{Script=Han}{2,}$/u.test(t)) && c.includes(t)) return true;
@@ -84,37 +88,68 @@ export function listPrivateProjectionFacts(ledger) {
     return result;
 }
 
-export function containsPrivateTruth(text, facts = []) {
-    const narrative = String(text || '').trim();
-    if (!narrative) return false;
-    const compact = normalizeComparableText(narrative);
-    const coverWords = narrative.normalize('NFKC').toLowerCase().match(/[a-z0-9]+/g) || [];
-    const cover = ' ' + coverWords.join(' ') + ' ';
-    for (const fact of facts) {
-        if (fact.sensitivity === 'public' && !fact.archived) continue;
-        const truth = String(fact.truth || fact.canonicalTruth || '').normalize('NFKC');
-        if (isTextLeakingTruth(narrative, truth)) return true;
-        for (const clause of truth.split(/[，。！？：；、,:.;!?\r\n]+/u)) {
-            const normalized = normalizeComparableText(clause);
-            if (/\p{Script=Han}/u.test(normalized)) {
-                if (normalized.length >= 2 && compact.includes(normalized)) return true;
-                for (const run of normalized.matchAll(/\p{Script=Han}{6,}/gu)) {
-                    const chars = Array.from(run[0]);
-                    for (let i = 0; i <= chars.length - 6; i++) {
-                        if (compact.includes(chars.slice(i, i + 6).join(''))) return true;
+export function createPrivateTruthMatcher(facts = []) {
+    let profiles;
+    function buildProfiles() {
+        const truths = new Set();
+        const clauses = new Set();
+        const hanPhrases = new Set();
+        const wordPhrases = new Set();
+        for (const fact of facts) {
+            if (fact.sensitivity === 'public' && !fact.archived) continue;
+            const truth = String(fact.truth || fact.canonicalTruth || '').normalize('NFKC');
+            const compactTruth = normalizeComparableText(truth);
+            if (compactTruth) truths.add(compactTruth);
+            for (const clause of truth.split(/[，。！？：；、,:.;!?\r\n]+/u)) {
+                const normalized = normalizeComparableText(clause);
+                if (/\p{Script=Han}/u.test(normalized)) {
+                    if (normalized.length >= 2 && !/^\p{Script=Han}{6,}$/u.test(normalized)) clauses.add(normalized);
+                    for (const run of normalized.matchAll(/\p{Script=Han}{6,}/gu)) {
+                        const chars = Array.from(run[0]);
+                        for (let i = 0; i <= chars.length - 6; i++) hanPhrases.add(chars.slice(i, i + 6).join(''));
                     }
-                }
-            } else {
-                const words = clause.toLowerCase().match(/[a-z0-9]+/g) || [];
-                const size = Math.min(words.length, 3);
-                if (size === 1 && words[0].length < 3) continue;
-                for (let i = 0; size && i <= words.length - size; i++) {
-                    if (cover.includes(' ' + words.slice(i, i + size).join(' ') + ' ')) return true;
+                } else {
+                    const words = clause.toLowerCase().match(/[a-z0-9]+/g) || [];
+                    const size = Math.min(words.length, 3);
+                    if (size === 1 && words[0].length < 3) continue;
+                    for (let i = 0; size && i <= words.length - size; i++) wordPhrases.add(words.slice(i, i + size).join(' '));
                 }
             }
         }
+        return { truths, clauses, hanPhrases, wordPhrases };
     }
-    return false;
+
+    return (text) => {
+        const narrative = String(text || '').trim();
+        if (!narrative || facts.length === 0) return false;
+        const compact = normalizeComparableText(narrative);
+        if (!compact) return false;
+        profiles ??= buildProfiles();
+        if (profiles.truths.has(compact)) return true;
+        for (const truth of profiles.truths) if (comparableTextLeaksTruth(compact, truth)) return true;
+        for (const clause of profiles.clauses) if (compact.includes(clause)) return true;
+        if (profiles.hanPhrases.size) {
+            for (const run of compact.matchAll(/\p{Script=Han}{6,}/gu)) {
+                const chars = Array.from(run[0]);
+                for (let i = 0; i <= chars.length - 6; i++) {
+                    if (profiles.hanPhrases.has(chars.slice(i, i + 6).join(''))) return true;
+                }
+            }
+        }
+        if (profiles.wordPhrases.size) {
+            const words = narrative.normalize('NFKC').toLowerCase().match(/[a-z0-9]+/g) || [];
+            for (let i = 0; i < words.length; i++) {
+                for (let size = 1; size <= 3 && size <= words.length - i; size++) {
+                    if (profiles.wordPhrases.has(words.slice(i, i + size).join(' '))) return true;
+                }
+            }
+        }
+        return false;
+    };
+}
+
+export function containsPrivateTruth(text, facts = []) {
+    return createPrivateTruthMatcher(facts)(text);
 }
 
 export function normalizeFact(raw = {}) {

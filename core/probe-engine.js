@@ -15,6 +15,12 @@ export function clampProb(v) {
     return Math.min(1, Math.max(0, n));
 }
 
+export function availableProbeId(questions, preferredId) {
+    let id = preferredId;
+    for (let ordinal = 2; Object.hasOwn(questions, id); ordinal++) id = preferredId + '__' + ordinal;
+    return id;
+}
+
 export function createQuestionBudget(questions, maxChars) {
     let used = 2;
     return (group, limit = maxChars) => {

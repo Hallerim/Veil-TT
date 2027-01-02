@@ -419,8 +419,12 @@ export function validateAndNormalizeAnswers(rawAnswers, requestedQuestions = {})
     for (const qId of expectedIds) {
         const spec = requestedQuestions[qId];
         const ans = rawAnswers[qId];
-        if (!ans || typeof ans !== 'object') {
+        if (!Object.hasOwn(rawAnswers, qId) || ans == null) {
             missingIds.push(qId);
+            continue;
+        }
+        if (typeof ans !== 'object' || Array.isArray(ans)) {
+            invalidIds.push(qId);
             continue;
         }
 
@@ -463,13 +467,22 @@ export function validateAndNormalizeAnswers(rawAnswers, requestedQuestions = {})
         } else if (spec?.type === 'score') {
             const levelCount = Array.isArray(spec.criteria) && spec.criteria.length > 0 ? spec.criteria.length : null;
             const maxLevel = levelCount === null ? 254 : levelCount - 1;
-            if (!Number.isInteger(ans.score) || ans.score < 0 || ans.score > maxLevel) {
+            if (!isStrictFiniteNumber(ans.score) || ans.score < 0 || ans.score > maxLevel) {
                 invalidIds.push(qId);
                 continue;
             }
-            const probs = ans.probabilities;
-            if (probs != null && (!Array.isArray(probs) || probs.length <= ans.score || probs.length > maxLevel + 1 ||
-                (levelCount !== null && probs.length !== levelCount) || !probs.every(isProbability))) {
+            // 原生评分返回小数期望值及 0 起始的索引映射，兼容答卷使用稠密数组。
+            const rawProbs = ans.probabilities;
+            let probs = rawProbs;
+            if (rawProbs && typeof rawProbs === 'object' && !Array.isArray(rawProbs)) {
+                const keys = Object.keys(rawProbs);
+                if (keys.length <= maxLevel + 1 && keys.every((key, index) => key === String(index))) {
+                    probs = keys.map((key) => rawProbs[key]);
+                }
+            }
+            if ((!Number.isInteger(ans.score) && probs == null) ||
+                (probs != null && (!Array.isArray(probs) || probs.length <= ans.score || probs.length > maxLevel + 1 ||
+                    (levelCount !== null && probs.length !== levelCount) || !Array.from(probs).every(isProbability)))) {
                 invalidIds.push(qId);
                 continue;
             }

@@ -10,7 +10,7 @@
 
 import { shortHash } from './store.js';
 import { clampProb, updateHysteresisState } from './probe-engine.js';
-import { canActivateSecretWorldInfo, containsPrivateTruth, getAllowedProjectionForCharacter, listPrivateProjectionFacts, needsCriticAudit } from './knowledge-policy.js';
+import { canActivateSecretWorldInfo, containsPrivateTruth, createPrivateTruthMatcher, listPrivateProjectionFacts, needsCriticAudit } from './knowledge-policy.js';
 import { getBelief, sanitizeProjectionText } from './epistemic-engine.js';
 
 /**
@@ -358,6 +358,7 @@ export function evaluateWorldInfoProbes({
     const evaluations = [];
     const candidates = [];
     const privateFacts = listPrivateProjectionFacts(ledger);
+    const hasPrivateTruth = createPrivateTruthMatcher(privateFacts);
 
     for (const [qId, info] of Object.entries(probeMap)) {
         const rawP = answers?.[qId]?.noul;
@@ -378,7 +379,8 @@ export function evaluateWorldInfoProbes({
         if (nextHys.active && gate.allowed) {
             const payload = `${info.entry.comment || ''}\n${info.entry.content}`;
             const covered = privateFacts.find((fact) => fact.id === effectiveMeta.linkedFactId);
-            if (containsPrivateTruth(payload, privateFacts.filter((fact) => fact !== covered))) {
+            const leaksUnbound = covered ? containsPrivateTruth(payload, privateFacts.filter((fact) => fact !== covered)) : hasPrivateTruth(payload);
+            if (leaksUnbound) {
                 gate = { allowed: false, reason: 'unbound_sensitive_content' };
             } else if (covered && !effectiveMeta.requiresTruth && containsPrivateTruth(payload, [covered])) {
                 gate = canActivateSecretWorldInfo({ ...effectiveMeta, requiresTruth: true }, ledger);
@@ -529,8 +531,67 @@ function doesContentRevealFact(contains, profile) {
     return hits >= 2 && hits / profile.truthCore.length >= 0.4;
 }
 
+function privateSpoilerProfiles(facts) {
+    return facts.filter((fact) => fact && fact.sensitivity !== 'public' && fact.truth && !fact.archived).map(spoilerProfile);
+}
+
+export function createWorldInfoSpoilerMatcher(facts) {
+    const profiles = privateSpoilerProfiles(facts);
+    return (entry) => {
+        if (!profiles.length) return false;
+        const keys = Array.isArray(entry.key) ? entry.key : [];
+        const secondary = Array.isArray(entry.keysecondary) ? entry.keysecondary : [];
+        const contains = indexSpoilerText([entry.content, entry.comment, ...keys, ...secondary]);
+        return profiles.some((profile) => worldInfoRiskScore(contains, profile) > 0);
+    };
+}
+
+export function filterNativeWorldInfoForMainPrompt(lore, ledger, sidecarMap = {}, chatId = 'default') {
+    const privateFacts = listPrivateProjectionFacts(ledger);
+    const privateIds = new Set(privateFacts.map((fact) => fact.id));
+    const hasPrivateTruth = createPrivateTruthMatcher(privateFacts);
+    const hasSpoiler = createWorldInfoSpoilerMatcher(privateFacts);
+    let removed = 0;
+    for (const source of ['globalLore', 'characterLore', 'chatLore', 'personaLore']) {
+        const entries = lore?.[source];
+        if (!Array.isArray(entries)) continue;
+        // 宿主在事件返回后读取同一批数组。仅移除本次候选，保留原词条对象和存档。
+        let kept = 0;
+        for (let index = 0; index < entries.length; index++) {
+            const entry = entries[index];
+            const key = entry && String(entry.world || '') + '::' + String(entry.uid ?? '');
+            const meta = key && resolveSidecarMetaForChat(sidecarMap[key], chatId);
+            const blockedBinding = meta?.bindingState === 'sensitive_unbound' ||
+                (meta?.linkedFactId && privateIds.has(meta.linkedFactId) && meta.requiresTruth) ||
+                (meta?.linkedFactId && meta.sourceFingerprint && meta.sourceFingerprint !== computeWiFingerprint(entry));
+            if (blockedBinding || (entry?.content && (hasPrivateTruth(entry.content) || hasSpoiler({ content: entry.content })))) continue;
+            if (kept !== index) entries[kept] = entry;
+            kept++;
+        }
+        if (kept < entries.length) {
+            removed += entries.length - kept;
+            entries.length = kept;
+        }
+    }
+    return removed;
+}
+
+function worldInfoRiskScore(contains, profile) {
+    const { title, core, entities } = profile;
+    const titleHit = title.length >= (/^\p{Script=Han}+$/u.test(title) ? 2 : 4) &&
+        !WI_STOP_TOKENS.has(title) && contains(title);
+    const truthHit = doesContentRevealFact(contains, profile);
+    const coreHits = core.filter(contains).length;
+    const overlap = coreHits / Math.max(1, core.length);
+    const entityHits = entities.filter(contains).length;
+    if (!truthHit && !(coreHits >= 2 && overlap >= 0.40) &&
+        !(titleHit && (coreHits >= 1 || entityHits >= 1)) && entityHits < 2) return 0;
+    return (truthHit ? 4 : 0) + (titleHit ? 2 : 0) + overlap + Math.min(entityHits, 3) * 0.5;
+}
+
 export function scanWorldInfoSpoilerRisks(entries = [], facts = [], sidecarMap = {}, chatId = 'default') {
-    const profiles = facts.filter((fact) => fact && fact.sensitivity !== 'public' && fact.truth && !fact.archived).map(spoilerProfile);
+    const profiles = privateSpoilerProfiles(facts);
+    if (!profiles.length) return [];
     const risks = [];
     for (const entry of entries) {
         if (!entry) continue;
@@ -542,18 +603,11 @@ export function scanWorldInfoSpoilerRisks(entries = [], facts = [], sidecarMap =
         const contains = indexSpoilerText([entry.content, entry.comment, ...keys, ...secondary]);
         let best = null;
         for (const profile of profiles) {
-            const { fact, title, core, entities } = profile;
+            const { fact } = profile;
             if (meta?.linkedFactId === fact.id && (!meta.sourceFingerprint ||
                 meta.sourceFingerprint === (entry.fingerprint || computeWiFingerprint(entry)))) continue;
-            const titleHit = title.length >= (/^\p{Script=Han}+$/u.test(title) ? 2 : 4) &&
-                !WI_STOP_TOKENS.has(title) && contains(title);
-            const truthHit = doesContentRevealFact(contains, profile);
-            const coreHits = core.filter(contains).length;
-            const overlap = coreHits / Math.max(1, core.length);
-            const entityHits = entities.filter(contains).length;
-            if (!truthHit && !(coreHits >= 2 && overlap >= 0.40) &&
-                !(titleHit && (coreHits >= 1 || entityHits >= 1)) && entityHits < 2) continue;
-            const score = (truthHit ? 4 : 0) + (titleHit ? 2 : 0) + overlap + Math.min(entityHits, 3) * 0.5;
+            const score = worldInfoRiskScore(contains, profile);
+            if (!score) continue;
             if (!best || score > best.score) best = { key, world: entry.world, label: entry.comment || entry.uid, factId: fact.id, factTitle: fact.title, score };
         }
         if (best) risks.push(best);
@@ -573,12 +627,14 @@ export function auditNativeWorldInfoActivation(activationBatch, ledger, sidecarM
           ? activationBatch
           : [];
 
-    const profiles = (ledger?.facts || []).filter((fact) => fact && !fact.archived && fact.sensitivity !== 'public').map(spoilerProfile);
     const presentChars = (ledger?.characters || []).filter((c) => !c.isPlayer && c.present);
-    if (entries.length === 0 || profiles.length === 0 || presentChars.length === 0) {
+    if (entries.length === 0 || presentChars.length === 0) {
         return { warnings, checkedEntries: entries.length, timestamp: Date.now() };
     }
 
+    const profiles = (ledger?.facts || []).filter((fact) => fact && !fact.archived && fact.sensitivity !== 'public').map(spoilerProfile);
+    if (!profiles.length) return { warnings, checkedEntries: entries.length, timestamp: Date.now() };
+    const unauthorizedByFact = new Map();
     const loadedMap = new Map();
     for (const le of loadedEntries || []) {
         if (le) loadedMap.set(`${le.world}::${le.uid}`, le);
@@ -598,16 +654,18 @@ export function auditNativeWorldInfoActivation(activationBatch, ledger, sidecarM
         for (const profile of profiles) {
             const { fact } = profile;
             const linked = meta?.linkedFactId && meta.linkedFactId === fact.id;
-            const truthHit = doesContentRevealFact(contains, profile);
-            if (!linked && !truthHit) continue;
+            if (!linked && !doesContentRevealFact(contains, profile)) continue;
 
-            const unauthorized = presentChars.filter((c) => needsCriticAudit(fact, getBelief(ledger, c.id, fact.id)));
-            if (unauthorized.length > 0) {
-                const blockedDetails = unauthorized.map((u) => {
-                    const b = getBelief(ledger, u.id, fact.id);
-                    const proj = getAllowedProjectionForCharacter(fact, b);
-                    return `${u.name}(${b.awareness}${proj.revealsTruth ? '' : ',未获真相'})`;
+            if (!unauthorizedByFact.has(fact.id)) {
+                const blocked = presentChars.flatMap((ch) => {
+                    const belief = getBelief(ledger, ch.id, fact.id);
+                    return needsCriticAudit(fact, belief) ? [{ name: ch.name, awareness: belief.awareness }] : [];
                 });
+                unauthorizedByFact.set(fact.id, blocked);
+            }
+            const unauthorized = unauthorizedByFact.get(fact.id);
+            if (unauthorized.length > 0) {
+                const blockedDetails = unauthorized.map((ch) => `${ch.name}(${ch.awareness},未获真相)`);
                 warnings.push({
                     world: worldName,
                     uid,

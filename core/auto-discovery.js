@@ -7,6 +7,7 @@
  *  3) 自动将当下在场角色设为知情、离场角色设为未知，并随分支账本无损回滚。
  */
 
+import { availableProbeId } from './probe-engine.js';
 import { shortHash } from './store.js';
 import { cleanMessageText } from './context-framer.js';
 import { normalizeFact } from './knowledge-policy.js';
@@ -509,8 +510,8 @@ export function buildAutoEntityVerificationProbes(candidates = [], options = {})
     for (const cand of (candidates || []).slice(0, maxChecks)) {
         if (!cand?.id || !cand?.name) continue;
         const hashSuffix = shortHash(cand.name).slice(0, 8);
-        const entQId = `ad_ent_${hashSuffix}`;
-        const presQId = `ad_pres_${hashSuffix}`;
+        const entQId = availableProbeId(questions, `ad_ent_${hashSuffix}`);
+        const presQId = availableProbeId(questions, `ad_pres_${hashSuffix}`);
         const aliasHint = cand.aliases?.length ? `（别名：${cand.aliases.join('、')}）` : '';
         const locHint = cand.mvuLocation ? `【外部名录记录该角色所在地点：${cand.mvuLocation}】` : '';
 

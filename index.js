@@ -390,6 +390,9 @@ async function initOnce() {
                 });
             }
         }
+        if (et.WORLDINFO_ENTRIES_LOADED) {
+            registerEvent(es, et.WORLDINFO_ENTRIES_LOADED, runtime.handleNativeWorldInfoCandidates);
+        }
         if (et.WORLD_INFO_ACTIVATED) {
             // 原版 SillyTavern 与咕咕酒馆的原生世界书激活泄密审计入口（跳过 Veil 自身发出的批次防自回环）
             registerEvent(es, et.WORLD_INFO_ACTIVATED, (entries) => {
